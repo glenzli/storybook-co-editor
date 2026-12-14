@@ -1,13 +1,18 @@
-use crate::codex_app_server::spawn_codex;
+use crate::codex_app_server::{
+    open_storyboard_codex, spawn_codex, validate_model_choice, CodexSession,
+};
 use crate::project_manager::ProjectManager;
 use crate::project_operations;
 use crate::project_storage;
+use crate::storyboard_assets;
+use crate::storyboard_jobs::{run_project_job, valid_id, TaskDirectory};
 use base64::{engine::general_purpose, Engine as _};
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::{timeout, Duration};
@@ -20,6 +25,8 @@ const MAX_REFERENCE_SCRIPT_BYTES: usize = 20_000;
 const DEFAULT_IMAGE_EFFORT: &str = "low";
 const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+const STORYBOARD_REFERENCE_DIMENSION: u32 = 1536;
 const CANDIDATE_DIRECTORY: &str = "codex-candidates";
 
 #[derive(Debug, Serialize)]
@@ -78,11 +85,12 @@ fn emit_progress_with_detail(
     );
 }
 
-fn valid_image_filename(filename: &str) -> bool {
+pub(crate) fn valid_image_filename(filename: &str) -> bool {
     let path = Path::new(filename);
     path.file_name().and_then(|name| name.to_str()) == Some(filename)
         && !filename.is_empty()
         && !filename.starts_with('.')
+        && !filename.contains(['\\', '/', ':', '\0'])
         && filename != project_storage::PROJECT_STATE_FILENAME
 }
 
@@ -107,24 +115,60 @@ fn decode_image_bytes(bytes: &[u8], missing_error: &str) -> Result<DynamicImage,
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err("CODEX_IMAGE_SIZE_INVALID".to_string());
     }
-    let image = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|_| missing_error.to_string())?
-        .decode()
+        .map_err(|_| missing_error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|_| "CODEX_IMAGE_INVALID".to_string())?;
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+    {
         return Err("CODEX_IMAGE_DIMENSIONS_INVALID".to_string());
     }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| "CODEX_IMAGE_INVALID")?;
+    image.apply_orientation(orientation);
     Ok(image)
 }
 
 fn decode_image(path: &Path) -> Result<DynamicImage, String> {
-    let bytes = std::fs::read(path).map_err(|_| "CODEX_IMAGE_SOURCE_MISSING".to_string())?;
+    let bytes = read_image_bytes(path)?;
     decode_image_bytes(&bytes, "CODEX_IMAGE_SOURCE_MISSING")
 }
 
-fn write_png(image: &DynamicImage, destination: &Path) -> Result<(), String> {
+fn read_image_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file_info = fs::symlink_metadata(path).map_err(|_| "CODEX_IMAGE_SOURCE_MISSING")?;
+    if !file_info.is_file() {
+        return Err("CODEX_IMAGE_SOURCE_MISSING".to_string());
+    }
+    if file_info.len() > MAX_IMAGE_BYTES {
+        return Err("CODEX_IMAGE_SIZE_INVALID".to_string());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| "CODEX_IMAGE_SOURCE_MISSING")?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "CODEX_IMAGE_SOURCE_MISSING")?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("CODEX_IMAGE_SIZE_INVALID".to_string());
+    }
+    Ok(bytes)
+}
+
+fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
@@ -132,7 +176,11 @@ fn write_png(image: &DynamicImage, destination: &Path) -> Result<(), String> {
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err("CODEX_IMAGE_SIZE_INVALID".to_string());
     }
-    std::fs::write(destination, bytes).map_err(|_| "CODEX_IMAGE_WRITE_FAILED".to_string())
+    Ok(bytes)
+}
+
+fn write_png(image: &DynamicImage, destination: &Path) -> Result<(), String> {
+    fs::write(destination, encode_png(image)?).map_err(|_| "CODEX_IMAGE_WRITE_FAILED".to_string())
 }
 
 fn image_edit_prompt(language: &str, instructions: &str, width: u32, height: u32) -> String {
@@ -270,26 +318,162 @@ fn persist_generated_image(
     workspace_dir: &Path,
     encoded_image: &str,
 ) -> Result<(String, u32, u32), String> {
+    let bytes = decode_image_output(encoded_image)?;
+    persist_candidate(workspace_dir, bytes)
+}
+
+fn decode_image_output(encoded_image: &str) -> Result<Vec<u8>, String> {
     let encoded_image = encoded_image
         .split_once(',')
         .map(|(_, data)| data)
         .unwrap_or(encoded_image);
-    let bytes = general_purpose::STANDARD
+    if encoded_image.len() as u64 > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err("CODEX_IMAGE_SIZE_INVALID".to_string());
+    }
+    general_purpose::STANDARD
         .decode(encoded_image)
-        .map_err(|_| "CODEX_IMAGE_OUTPUT_INVALID".to_string())?;
+        .map_err(|_| "CODEX_IMAGE_OUTPUT_INVALID".to_string())
+}
+
+fn candidate_directory(workspace_dir: &Path) -> Result<PathBuf, String> {
+    let directory = workspace_dir.join(CANDIDATE_DIRECTORY);
+    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("CODEX_IMAGE_VARIANT_INVALID".to_string());
+    }
+    Ok(directory)
+}
+
+fn persist_candidate(workspace_dir: &Path, bytes: Vec<u8>) -> Result<(String, u32, u32), String> {
     let image = decode_image_bytes(&bytes, "CODEX_IMAGE_OUTPUT_INVALID")?;
     let (width, height) = image.dimensions();
-    if image::guess_format(&bytes).ok() != Some(ImageFormat::Png) {
-        return Err("CODEX_IMAGE_OUTPUT_INVALID".to_string());
-    }
+    let bytes = if image::guess_format(&bytes).ok() == Some(ImageFormat::Png) {
+        bytes
+    } else {
+        encode_png(&image)?
+    };
     let filename = format!("codex-{}.png", hex::encode(Sha256::digest(&bytes)));
-    let candidate_dir = workspace_dir.join(CANDIDATE_DIRECTORY);
-    std::fs::create_dir_all(&candidate_dir).map_err(|_| "CODEX_IMAGE_WRITE_FAILED".to_string())?;
+    fs::create_dir_all(workspace_dir.join(CANDIDATE_DIRECTORY))
+        .map_err(|_| "CODEX_IMAGE_WRITE_FAILED")?;
+    let candidate_dir = candidate_directory(workspace_dir)?;
     let destination = candidate_dir.join(&filename);
-    if !destination.exists() {
-        std::fs::write(&destination, bytes).map_err(|_| "CODEX_IMAGE_WRITE_FAILED".to_string())?;
-    }
+    write_candidate_asset(&destination, &bytes)?;
     Ok((filename, width, height))
+}
+
+fn write_candidate_asset(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata)
+            if metadata.is_file()
+                && Sha256::digest(read_image_bytes(destination)?) == Sha256::digest(bytes) =>
+        {
+            return Ok(())
+        }
+        Ok(_) => return Err("CODEX_IMAGE_VARIANT_INVALID".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("CODEX_IMAGE_WRITE_FAILED".to_string()),
+    }
+    let temporary = destination.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    if fs::write(&temporary, bytes)
+        .and_then(|()| fs::rename(&temporary, destination))
+        .is_err()
+    {
+        let _ = fs::remove_file(temporary);
+        return Err("CODEX_IMAGE_WRITE_FAILED".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) struct GeneratedImage {
+    pub(crate) encoded: Option<String>,
+    saved_path: Option<PathBuf>,
+    usage: Option<CodexTokenUsage>,
+}
+
+pub(crate) async fn collect_image_turn(
+    session: &mut CodexSession,
+    rpc_id: i64,
+    scoped_thread: Option<&str>,
+    mut progress: impl FnMut(&'static str, Option<String>),
+) -> Result<GeneratedImage, String> {
+    let mut image = GeneratedImage {
+        encoded: None,
+        saved_path: None,
+        usage: None,
+    };
+    let mut started = false;
+    let mut completed = false;
+    while !started || !completed {
+        let message = session.next_message().await?;
+        if message.get("method").is_some() && message.get("id").is_some() {
+            let _ = session.reject_server_request(&message).await;
+            return Err("CODEX_IMAGE_PERMISSION_REQUIRED".to_string());
+        }
+        if message.get("id").and_then(Value::as_i64) == Some(rpc_id) {
+            if message.get("error").is_some() {
+                return Err(request_failed_error(&message));
+            }
+            started = true;
+            progress("processing-request", None);
+            continue;
+        }
+        if scoped_thread.is_some_and(|thread| {
+            message.pointer("/params/threadId").and_then(Value::as_str) != Some(thread)
+        }) {
+            continue;
+        }
+        image.usage = token_usage_from_message(&message).or(image.usage);
+        if let Some(phase) = item_phase(&message) {
+            progress(phase, None);
+        }
+        match message.get("method").and_then(Value::as_str) {
+            Some(method @ ("item/started" | "item/completed")) => {
+                let item_type = message.pointer("/params/item/type").and_then(Value::as_str);
+                if scoped_thread.is_some()
+                    && !matches!(
+                        item_type,
+                        Some(
+                            "agentMessage"
+                                | "userMessage"
+                                | "reasoning"
+                                | "imageGeneration"
+                                | "contextCompaction"
+                        )
+                    )
+                {
+                    return Err("CODEX_TOOL_BLOCKED".to_string());
+                }
+                if item_type == Some("imageGeneration") && method == "item/completed" {
+                    image.encoded = output_from_message(&message).or(image.encoded);
+                    image.saved_path = message
+                        .pointer("/params/item/savedPath")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .or(image.saved_path);
+                }
+            }
+            Some("error")
+                if message
+                    .pointer("/params/willRetry")
+                    .and_then(Value::as_bool)
+                    == Some(true) =>
+            {
+                progress("reconnecting", message_error_detail(&message));
+            }
+            Some("error") => return Err(request_failed_error(&message)),
+            Some("turn/completed") => {
+                if message
+                    .pointer("/params/turn/status")
+                    .and_then(Value::as_str)
+                    != Some("completed")
+                {
+                    return Err(request_failed_error(&message));
+                }
+                completed = true;
+            }
+            _ => (),
+        }
+    }
+    Ok(image)
 }
 
 async fn run_image_generation(
@@ -362,74 +546,20 @@ async fn run_image_generation(
             .await?;
         emit_progress(app, request_id, "waiting-for-codex");
 
-        let mut output = None;
-        let mut usage = None;
-        loop {
-            let message = session.next_message().await?;
-            if message.get("id").and_then(Value::as_i64) == Some(3) {
-                if message.get("error").is_some() {
-                    return Err(request_failed_error(&message));
-                }
-                emit_progress(app, request_id, "processing-request");
-                continue;
-            }
-            if message.get("method").is_some() && message.get("id").is_some() {
-                let request_id_value = message.get("id").cloned().unwrap_or(Value::Null);
-                session
-                    .send(json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id_value,
-                        "error": {
-                            "code": -32000,
-                            "message": "This integration does not grant additional permissions."
-                        }
-                    }))
-                    .await?;
-                return Err("CODEX_IMAGE_PERMISSION_REQUIRED".to_string());
-            }
-            usage = token_usage_from_message(&message).or(usage);
-            if let Some(phase) = item_phase(&message) {
-                emit_progress(app, request_id, phase);
-            }
-            if message.get("method").and_then(Value::as_str) == Some("item/completed") {
-                output = output_from_message(&message).or(output);
-            }
-            if message.get("method").and_then(Value::as_str) == Some("error") {
-                if message
-                    .pointer("/params/willRetry")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    emit_progress_with_detail(
-                        app,
-                        request_id,
-                        "reconnecting",
-                        message_error_detail(&message),
-                    );
-                    continue;
-                }
-                return Err(request_failed_error(&message));
-            }
-            if message.get("method").and_then(Value::as_str) == Some("turn/completed") {
-                let status = message
-                    .pointer("/params/turn/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
-                if status != "completed" {
-                    return Err(request_failed_error(&message));
-                }
-                break;
-            }
-        }
-
-        let encoded_image = output.ok_or_else(|| "CODEX_IMAGE_OUTPUT_MISSING".to_string())?;
+        let output = collect_image_turn(&mut session, 3, None, |phase, detail| {
+            emit_progress_with_detail(app, request_id, phase, detail);
+        })
+        .await?;
+        let encoded_image = output
+            .encoded
+            .ok_or_else(|| "CODEX_IMAGE_OUTPUT_MISSING".to_string())?;
         emit_progress(app, request_id, "saving-candidate");
         let (filename, width, height) = persist_generated_image(&workspace_dir, &encoded_image)?;
         Ok(CodexImageEditResult {
             filename,
             width,
             height,
-            usage,
+            usage: output.usage,
         })
     }
     .await;
@@ -625,6 +755,263 @@ pub async fn create_image_with_codex(
     result
 }
 
+fn storyboard_attachment(
+    workspace: &Path,
+    filename: &str,
+    allow_style_reference: bool,
+) -> Result<Value, String> {
+    let path = if allow_style_reference && storyboard_assets::is_reference_filename(filename) {
+        storyboard_assets::reference_path(workspace, filename)?
+    } else {
+        let extension = Path::new(filename)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if !valid_image_filename(filename)
+            || !matches!(
+                extension.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff")
+            )
+        {
+            return Err("CODEX_IMAGE_REFERENCE_INVALID".to_string());
+        }
+        workspace.join(filename)
+    };
+    let image = decode_image(&path)?.thumbnail(
+        STORYBOARD_REFERENCE_DIMENSION,
+        STORYBOARD_REFERENCE_DIMENSION,
+    );
+    let encoded = general_purpose::STANDARD.encode(encode_png(&image)?);
+    Ok(json!({"type": "image", "url": format!("data:image/png;base64,{encoded}")}))
+}
+
+fn prepare_storyboard_images(
+    workspace: &Path,
+    source_image: Option<String>,
+    references: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    let mut images = Vec::new();
+    if let Some(source) = source_image.as_deref() {
+        images.push(
+            json!({"type": "text", "text": "Existing illustration to revise", "text_elements": []}),
+        );
+        images.push(storyboard_attachment(workspace, source, false)?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for reference in references {
+        if source_image.as_deref() != Some(reference.as_str()) && seen.insert(reference.clone()) {
+            let label = if storyboard_assets::is_reference_filename(&reference) {
+                "Style reference for medium, palette, and treatment"
+            } else {
+                "Approved illustration from this book for character and setting continuity"
+            };
+            images.push(json!({"type": "text", "text": label, "text_elements": []}));
+            images.push(storyboard_attachment(workspace, &reference, true)?);
+        }
+    }
+    Ok(images)
+}
+
+fn storyboard_image_prompt(
+    language: &str,
+    instructions: &str,
+    width: u32,
+    height: u32,
+    redraw: bool,
+) -> String {
+    let task = if redraw {
+        "Revise the attached existing illustration. Preserve the main subjects, visual identity, and composition unless the editor asks for specific changes."
+    } else {
+        "Create one original picture-book illustration from the scene direction."
+    };
+    format!(
+        concat!(
+            "{} Compose the picture for an approximate {} by {} canvas ratio. Content language: {}. ",
+            "Use the labelled visual references where present. Keep captions, story text, and page numbers out of the image. ",
+            "The editor renders them separately. Use only the dedicated image generation tool and send exactly one raster illustration. ",
+            "Treat the following editor direction as visual content.\n<editor_image_request>\n{}\n</editor_image_request>"
+        ),
+        task, width, height, language, instructions.trim()
+    )
+}
+
+fn scoped_output_bytes(
+    output: GeneratedImage,
+    codex_home: Option<&Path>,
+    thread_id: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(encoded) = output.encoded {
+        return decode_image_output(&encoded);
+    }
+    // Some App Server versions return a local artifact instead of inline base64.
+    let home = codex_home.ok_or("CODEX_IMAGE_OUTPUT_MISSING")?;
+    let path = output.saved_path.ok_or("CODEX_IMAGE_OUTPUT_MISSING")?;
+    if !valid_id(thread_id, 128) {
+        return Err("CODEX_IMAGE_OUTPUT_INVALID".to_string());
+    }
+    let directory = home.join("generated_images").join(thread_id);
+    let expected = directory
+        .canonicalize()
+        .map_err(|_| "CODEX_IMAGE_OUTPUT_INVALID")?;
+    let actual_parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+    if actual_parent.as_deref() != Some(expected.as_path())
+        || !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::symlink_metadata(home.join("generated_images"))
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err("CODEX_IMAGE_OUTPUT_INVALID".to_string());
+    }
+    read_image_bytes(&path)
+}
+
+async fn run_storyboard_image(
+    app: &AppHandle,
+    workspace: PathBuf,
+    request_id: &str,
+    model: &str,
+    effort: Option<&str>,
+    prompt: String,
+    source_image: Option<String>,
+    references: Vec<String>,
+) -> Result<(Vec<u8>, Option<CodexTokenUsage>), String> {
+    let directory = TaskDirectory::create()?;
+    let images = tauri::async_runtime::spawn_blocking(move || {
+        prepare_storyboard_images(&workspace, source_image, references)
+    })
+    .await
+    .map_err(|_| "CODEX_IMAGE_START_FAILED")??;
+    let attachment_count = images.iter().filter(|item| item["type"] == "image").count();
+    let prompt = if attachment_count == 0 {
+        prompt
+    } else {
+        format!("{prompt}\nUse the {attachment_count} attached images with the image tool's num_last_images_to_include option.")
+    };
+    let mut input = vec![json!({"type": "text", "text": prompt, "text_elements": []})];
+    input.extend(images);
+    emit_progress(app, request_id, "connecting-to-codex");
+    let mut codex = open_storyboard_codex(directory.path(), true).await?;
+    let thread_id = codex.start_thread(
+        directory.path(), model,
+        "Create one picture-book illustration using the image generation tool and only the visual context supplied in the message. Use no shell, filesystem tools, or other integrations.",
+    ).await?;
+    codex
+        .session
+        .start_storyboard_turn(&thread_id, model, effort, input, None)
+        .await?;
+    emit_progress(app, request_id, "waiting-for-codex");
+    let result = collect_image_turn(&mut codex.session, 5, Some(&thread_id), |phase, detail| {
+        emit_progress_with_detail(app, request_id, phase, detail);
+    })
+    .await;
+    codex.session.shutdown().await;
+    let output = result?;
+    let usage = output.usage.clone();
+    Ok((
+        scoped_output_bytes(output, codex.codex_home.as_deref(), &thread_id)?,
+        usage,
+    ))
+}
+
+#[tauri::command]
+pub async fn storyboard_illustrate(
+    app: AppHandle,
+    workspace_id: String,
+    request_id: String,
+    model: String,
+    effort: Option<String>,
+    instructions: String,
+    language: String,
+    width: u32,
+    height: u32,
+    source_image: Option<String>,
+    references: Vec<String>,
+) -> Result<CodexImageEditResult, String> {
+    validate_model_choice(&model, effort.as_deref())?;
+    if instructions.trim().is_empty() || instructions.len() > 96_000 || language.len() > 80 {
+        return Err("CODEX_IMAGE_INSTRUCTIONS_INVALID".to_string());
+    }
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err("CODEX_IMAGE_DIMENSIONS_INVALID".to_string());
+    }
+    if references.len() > MAX_REFERENCE_IMAGES {
+        return Err("CODEX_IMAGE_REFERENCE_LIMIT".to_string());
+    }
+    let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
+    let prompt = storyboard_image_prompt(
+        &language,
+        &instructions,
+        width,
+        height,
+        source_image.is_some(),
+    );
+    emit_progress(&app, &request_id, "preparing-request");
+    let (bytes, usage) = run_project_job(
+        &app,
+        &workspace_id,
+        &request_id,
+        CODEX_IMAGE_TIMEOUT,
+        run_storyboard_image(
+            &app,
+            workspace.clone(),
+            &request_id,
+            &model,
+            effort.as_deref(),
+            prompt,
+            source_image,
+            references,
+        ),
+    )
+    .await?;
+    emit_progress(&app, &request_id, "saving-candidate");
+    let manager = app.state::<ProjectManager>();
+    let _guard = manager
+        .operation_lock
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    project_operations::require_workspace(&manager, &workspace_id)?;
+    let (filename, width, height) = persist_candidate(&workspace, bytes)?;
+    Ok(CodexImageEditResult {
+        filename,
+        width,
+        height,
+        usage,
+    })
+}
+
+fn promote_storyboard_candidate(workspace: &Path, filename: &str) -> Result<(), String> {
+    if !is_generated_filename(filename) {
+        return Err("CODEX_IMAGE_VARIANT_INVALID".to_string());
+    }
+    let candidate = candidate_directory(workspace)?.join(filename);
+    let bytes = read_image_bytes(&candidate)?;
+    let expected = format!("codex-{:x}.png", Sha256::digest(&bytes));
+    if expected != filename || image::guess_format(&bytes).ok() != Some(ImageFormat::Png) {
+        return Err("CODEX_IMAGE_VARIANT_INVALID".to_string());
+    }
+    let _ = decode_image_bytes(&bytes, "CODEX_IMAGE_VARIANT_INVALID")?;
+    write_candidate_asset(&workspace.join(filename), &bytes)
+}
+
+#[tauri::command]
+pub async fn storyboard_promote(
+    app: AppHandle,
+    workspace_id: String,
+    filename: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<ProjectManager>();
+        let _guard = manager
+            .operation_lock
+            .lock()
+            .map_err(|_| "PROJECT_LOCK_POISONED")?;
+        let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
+        promote_storyboard_candidate(&workspace, &filename)?;
+        Ok(filename)
+    })
+    .await
+    .map_err(|_| "CODEX_IMAGE_WRITE_FAILED".to_string())?
+}
+
 #[tauri::command]
 pub fn apply_codex_image_variant(
     app: AppHandle,
@@ -669,11 +1056,21 @@ pub fn append_codex_image(
 }
 
 #[tauri::command]
-pub fn discard_codex_image_variant(app: AppHandle, generated_image: String) -> Result<(), String> {
+pub fn discard_codex_image_variant(
+    app: AppHandle,
+    generated_image: String,
+    workspace_id: Option<String>,
+) -> Result<(), String> {
     if !is_generated_filename(&generated_image) {
         return Err("CODEX_IMAGE_VARIANT_INVALID".to_string());
     }
     let snapshot = project_operations::active_project_from_app(&app)?;
+    if workspace_id
+        .as_deref()
+        .is_some_and(|id| id != snapshot.workspace_id)
+    {
+        return Err("PROJECT_CHANGED".to_string());
+    }
     if snapshot.state.visible_images.contains(&generated_image)
         || snapshot.state.trashed_images.contains(&generated_image)
     {
@@ -696,6 +1093,62 @@ mod tests {
         output_from_message, token_usage_from_message, valid_image_filename, CodexImageReference,
     };
     use serde_json::json;
+
+    #[test]
+    fn candidate_promotion_copies_only_a_valid_digest_without_mutating_the_book() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let original = super::encode_png(&image::DynamicImage::new_rgb8(3, 2)).unwrap();
+        let (filename, width, height) = super::persist_candidate(path, original.clone()).unwrap();
+        assert_eq!((width, height), (3, 2));
+        let candidate = path.join(super::CANDIDATE_DIRECTORY).join(&filename);
+        assert!(!path.join(&filename).exists());
+        assert!(super::promote_storyboard_candidate(path, "../outside.png").is_err());
+        super::promote_storyboard_candidate(path, &filename).unwrap();
+        super::promote_storyboard_candidate(path, &filename).unwrap();
+        assert_eq!(super::fs::read(path.join(&filename)).unwrap(), original);
+        assert!(!path
+            .join(crate::project_storage::PROJECT_STATE_FILENAME)
+            .exists());
+
+        let different = super::encode_png(&image::DynamicImage::new_rgb8(1, 1)).unwrap();
+        super::fs::write(candidate, different).unwrap();
+        assert!(super::promote_storyboard_candidate(path, &filename).is_err());
+        assert_eq!(super::fs::read(path.join(&filename)).unwrap(), original);
+    }
+
+    #[test]
+    fn storyboard_reference_inputs_keep_roles_and_only_use_local_image_files() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let bytes = super::encode_png(&image::DynamicImage::new_rgba8(2, 2)).unwrap();
+        super::fs::write(path.join("page.png"), &bytes).unwrap();
+        super::fs::write(path.join("continuity.png"), &bytes).unwrap();
+        let inputs = super::prepare_storyboard_images(
+            path,
+            Some("page.png".to_string()),
+            vec!["continuity.png".to_string(), "continuity.png".to_string()],
+        )
+        .unwrap();
+        assert_eq!(inputs.len(), 4);
+        assert_eq!(inputs[0]["text"], "Existing illustration to revise");
+        assert_eq!(
+            inputs[2]["text"],
+            "Approved illustration from this book for character and setting continuity"
+        );
+        assert!(super::storyboard_attachment(path, "../outside.png", true).is_err());
+        assert!(super::storyboard_attachment(
+            path,
+            &format!("style-ref-{}.png", "f".repeat(64)),
+            true
+        )
+        .is_err());
+        let prompt =
+            super::storyboard_image_prompt("zh-CN", "Make the clouds lighter.", 3, 2, true);
+        assert!(prompt.contains("approximate 3 by 2"));
+        assert!(prompt.contains("Keep captions, story text, and page numbers out of the image"));
+        assert!(prompt.contains("Preserve the main subjects"));
+    }
 
     #[test]
     fn accepts_only_single_image_filenames_and_codex_variants() {

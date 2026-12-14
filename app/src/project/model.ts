@@ -135,12 +135,21 @@ export interface ProjectLanguage {
   publication_metadata?: PublicationMetadata;
 }
 
+export interface Storyboard {
+  page_ids: string[];
+  scenes: Record<string, string>;
+  source: string;
+  style: string;
+  references: string[];
+}
+
 export interface ProjectState {
   schema_version?: number | string;
   project_name: string;
   last_modified: string;
   visible_images: string[];
   trashed_images: string[];
+  storyboard?: Storyboard;
   source_url_map?: Record<string, string>;
   default_language?: string;
   languages?: Record<string, ProjectLanguage>;

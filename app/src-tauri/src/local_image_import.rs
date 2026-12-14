@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use uuid::Uuid;
 
-const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PIXELS: u64 = 64_000_000;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_FILES: usize = 200;
@@ -43,9 +43,9 @@ pub struct ImageImportResult {
     failures: Vec<ImportFailure>,
 }
 
-struct PreparedImage {
-    bytes: Vec<u8>,
-    extension: &'static str,
+pub(crate) struct PreparedImage {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) extension: &'static str,
     width: u32,
     height: u32,
 }
@@ -81,7 +81,7 @@ fn encode_png(image: DynamicImage) -> Result<PreparedImage, String> {
     })
 }
 
-fn prepare_image(bytes: Vec<u8>) -> Result<PreparedImage, String> {
+pub(crate) fn prepare_image(bytes: Vec<u8>) -> Result<PreparedImage, String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("IMAGE_IMPORT_TOO_LARGE".to_string());
     }
@@ -130,7 +130,7 @@ fn prepare_image(bytes: Vec<u8>) -> Result<PreparedImage, String> {
     })
 }
 
-fn prepare_file(path: &Path) -> Result<PreparedImage, String> {
+pub(crate) fn prepare_file(path: &Path) -> Result<PreparedImage, String> {
     let metadata = fs::metadata(path).map_err(|_| "IMAGE_IMPORT_READ_FAILED".to_string())?;
     if !metadata.is_file() {
         return Err("IMAGE_IMPORT_NOT_FILE".to_string());
@@ -147,7 +147,11 @@ fn prepare_file(path: &Path) -> Result<PreparedImage, String> {
     prepare_image(bytes)
 }
 
-fn prepare_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<PreparedImage, String> {
+pub(crate) fn prepare_clipboard(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<PreparedImage, String> {
     validate_dimensions(width, height)?;
     if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err("IMAGE_IMPORT_INVALID".to_string());
@@ -218,13 +222,7 @@ where
             .operation_lock
             .lock()
             .map_err(|_| "PROJECT_LOCK_POISONED")?;
-        if manager
-            .active_workspace
-            .lock()
-            .map_err(|_| "PROJECT_LOCK_POISONED")?
-            .as_deref()
-            != Some(workspace_id.as_str())
-        {
+        if manager.active_workspace.borrow().as_deref() != Some(workspace_id.as_str()) {
             return Err("IMAGE_IMPORT_PROJECT_CHANGED".to_string());
         }
         let workspace = project_storage::get_workspace_dir(&app, &workspace_id)?;
@@ -397,7 +395,8 @@ mod tests {
         };
         project_storage::save_state(&workspace.0, &state).unwrap();
         let archive = source.0.join("book.scproj");
-        crate::project_archive::write(&workspace.0, archive.to_str().unwrap(), |_, _| {}).unwrap();
+        crate::project_archive::write(&workspace.0, archive.to_str().unwrap(), &[], |_, _| {})
+            .unwrap();
         crate::project_archive::extract(archive.to_str().unwrap(), &reopened.0).unwrap();
         assert_eq!(
             project_storage::load_state(&reopened.0)

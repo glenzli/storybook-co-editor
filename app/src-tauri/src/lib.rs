@@ -1,9 +1,11 @@
 mod codex_app_server;
+mod codex_binary;
 mod codex_image_edit;
 mod codex_mcp_config;
 mod codex_polish;
 mod codex_text_design;
 mod local_image_import;
+mod local_server;
 mod mcp_server;
 mod pdf_security;
 mod project_archive;
@@ -13,11 +15,13 @@ mod project_operations;
 mod project_storage;
 mod publication_archive;
 mod publication_image;
-mod receiver;
+mod storyboard_assets;
+mod storyboard_chat;
+mod storyboard_jobs;
+mod storybook_editor_bridge;
 mod system_fonts;
 
 use project_manager::ProjectManager;
-use std::sync::Mutex;
 use tauri::Manager;
 
 #[tauri::command]
@@ -35,14 +39,14 @@ pub fn run() {
         .setup(|app| {
             app.manage(mcp_server::McpTokenState::default());
             app.manage(codex_text_design::TextDesignTasks::default());
-            app.manage(ProjectManager {
-                active_workspace: Mutex::new(None),
-                operation_lock: Mutex::new(()),
-            });
+            app.manage(ProjectManager::default());
+            app.manage(storyboard_chat::StoryboardChats::default());
+            app.manage(storyboard_jobs::StoryboardJobs::default());
+            app.manage(storybook_editor_bridge::EditorBridge::default());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                receiver::start_server(handle).await;
+                local_server::start_server(handle).await;
             });
             Ok(())
         })
@@ -67,6 +71,13 @@ pub fn run() {
             codex_image_edit::apply_codex_image_variant,
             codex_image_edit::append_codex_image,
             codex_image_edit::discard_codex_image_variant,
+            storyboard_assets::storyboard_read_source,
+            storyboard_assets::storyboard_import_reference,
+            storyboard_chat::storyboard_chat,
+            storyboard_jobs::storyboard_cancel,
+            codex_image_edit::storyboard_illustrate,
+            codex_image_edit::storyboard_promote,
+            storybook_editor_bridge::storybook_editor_reply,
             system_fonts::get_system_fonts,
             pdf_security::protect_pdf,
             publication_image::encode_publication_webp,

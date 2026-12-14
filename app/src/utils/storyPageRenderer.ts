@@ -421,24 +421,36 @@ function hasPixelAdjustments(adjustments: ProAdjustments): boolean {
     || (adjustments.selective_colors?.length ?? 0) > 0;
 }
 
-export async function renderStoryPageArtworkToCanvas(page: StoryPage): Promise<HTMLCanvasElement> {
+function boundedRasterSize(width: number, height: number, maxDimension: number): [number, number] {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error('Invalid page dimensions');
+  }
+  const ratio = Math.min(1, maxDimension / Math.max(width, height));
+  return [Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio))];
+}
+
+export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimension?: number): Promise<HTMLCanvasElement> {
   const canvas = document.createElement('canvas');
-  canvas.width = page.width;
-  canvas.height = page.height;
+  const [width, height] = maxDimension === undefined
+    ? [page.width, page.height] : boundedRasterSize(page.width, page.height, maxDimension);
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
 
   ctx.fillStyle = page.image.backgroundColor === 'transparent' ? '#ffffff' : page.image.backgroundColor;
-  ctx.fillRect(0, 0, page.width, page.height);
+  ctx.fillRect(0, 0, width, height);
 
   if (!page.image.source.startsWith('blank://')) {
     const image = await loadImage(page.image.source);
     const processed = document.createElement('canvas');
-    processed.width = image.naturalWidth;
-    processed.height = image.naturalHeight;
+    const [imageWidth, imageHeight] = maxDimension === undefined
+      ? [image.naturalWidth, image.naturalHeight] : boundedRasterSize(image.naturalWidth, image.naturalHeight, maxDimension);
+    processed.width = imageWidth;
+    processed.height = imageHeight;
     const processedCtx = processed.getContext('2d', { willReadFrequently: true });
     if (!processedCtx) throw new Error(i18n.t('errors.canvasUnavailable'));
-    processedCtx.drawImage(image, 0, 0);
+    processedCtx.drawImage(image, 0, 0, imageWidth, imageHeight);
 
     if (hasPixelAdjustments(page.image.adjustments)) {
       const imageData = processedCtx.getImageData(0, 0, processed.width, processed.height);
@@ -446,24 +458,26 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage): Promise<H
       processedCtx.putImageData(imageData, 0, 0);
     }
 
-    const containScale = Math.min(page.width / image.naturalWidth, page.height / image.naturalHeight);
+    const containScale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
     const drawWidth = image.naturalWidth * containScale * page.image.scale;
     const drawHeight = image.naturalHeight * containScale * page.image.scale;
-    const offsetX = page.width * (page.image.offsetX / 100);
-    const offsetY = page.height * (page.image.offsetY / 100);
-    const drawX = (page.width - drawWidth) / 2 + offsetX;
-    const drawY = (page.height - drawHeight) / 2 + offsetY;
+    const offsetX = width * (page.image.offsetX / 100);
+    const offsetY = height * (page.image.offsetY / 100);
+    const drawX = (width - drawWidth) / 2 + offsetX;
+    const drawY = (height - drawHeight) / 2 + offsetY;
     ctx.drawImage(processed, drawX, drawY, drawWidth, drawHeight);
   }
 
   return canvas;
 }
 
-export async function renderStoryPageToCanvas(page: StoryPage): Promise<HTMLCanvasElement> {
-  const canvas = await renderStoryPageArtworkToCanvas(page);
+export async function renderStoryPageToCanvas(page: StoryPage, maxDimension?: number): Promise<HTMLCanvasElement> {
+  const canvas = await renderStoryPageArtworkToCanvas(page, maxDimension);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
-  drawStoryPageText(ctx, page);
+  drawStoryPageText(ctx, page, maxDimension === undefined ? undefined : {
+    x: 0, y: 0, width: canvas.width, height: canvas.height,
+  });
   return canvas;
 }
 

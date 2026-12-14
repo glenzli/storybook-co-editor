@@ -114,6 +114,17 @@ export function updateProjectLanguage(
   };
 }
 
+export function updateProjectLanguageScript(
+  projectState: ProjectState,
+  language: string,
+  script: string,
+  expectedScript?: string,
+): Pick<ProjectState, 'languages'> | null {
+  if (!getProjectLanguageTags(projectState).includes(language)) return null;
+  if (expectedScript !== undefined && getProjectLanguage(projectState, language).script !== expectedScript) return null;
+  return updateProjectLanguage(projectState, language, { script });
+}
+
 export function routeProjectLanguageUpdates(
   projectState: ProjectState,
   language: string,

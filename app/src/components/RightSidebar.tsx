@@ -1,6 +1,6 @@
 import { effectsFromMode } from '../text-design/effects';
-import { useState, useEffect, useRef } from 'react';
-import { PenTool, Type, Maximize2, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, Pipette, Trash2, Copy, ClipboardPaste, Sparkles } from 'lucide-react';
+import { useState, useEffect, useId, useRef, type ReactNode } from 'react';
+import { PenTool, Type, MessageCircle, Maximize2, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, Pipette, Trash2, Copy, ClipboardPaste, Sparkles } from 'lucide-react';
 import { HexColorPicker } from 'react-colorful';
 import { useTranslation } from 'react-i18next';
 import type {
@@ -13,6 +13,7 @@ import type {
 } from '../project/model';
 import type { ProjectLanguageSeed } from '../project/languages';
 import { isPagePrintOnly, setPagePrintOnly } from '../project/pageSettings';
+import type { StudioActivity } from '../storyboard/contract';
 import {
   BUILT_IN_FONT_OPTIONS,
   getAvailableFontWeights,
@@ -108,13 +109,25 @@ function hueToHex(hue: number): string {
   return '#' + [r,g,b].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
+const sidebarTabs = [
+  { id: 'script', label: 'rightSidebar.script', Icon: PenTool },
+  { id: 'style', label: 'rightSidebar.style', Icon: Type },
+  { id: 'conversation', label: 'studio.conversationTab', Icon: MessageCircle },
+] as const;
+
+export type RightSidebarTab = typeof sidebarTabs[number]['id'];
+
 interface RightSidebarProps {
   isRightOpen: boolean;
   setIsRightOpen: (open: boolean) => void;
+  rightTab: RightSidebarTab;
+  onTabChange: (tab: RightSidebarTab, focusPanel?: boolean) => void;
+  conversation: ReactNode;
+  studioActivity: StudioActivity;
   projectState: ProjectState | null;
   updateProjectState: (updates: Partial<ProjectState>) => void;
   globalScript: string;
-  setGlobalScript: (script: string) => void;
+  setGlobalScript: (script: string, expectedScript?: string) => boolean;
   contentLanguages: string[];
   activeContentLanguage: string;
   defaultContentLanguage: string;
@@ -493,6 +506,10 @@ let clipboardAdjustments: ImageAdjustments | null = null;
 export function RightSidebar({
   isRightOpen,
   setIsRightOpen,
+  rightTab,
+  onTabChange,
+  conversation,
+  studioActivity,
   projectState,
   updateProjectState,
   globalScript,
@@ -518,7 +535,10 @@ export function RightSidebar({
   authorBounds
 }: RightSidebarProps) {
   const { t } = useTranslation();
-  const [rightTab, setRightTab] = useState<'script' | 'style'>('script');
+  const sidebarId = useId();
+  const activityId = `${sidebarId}-activity`;
+  const tabId = (tab: RightSidebarTab) => `${sidebarId}-${tab}-tab`;
+  const panelId = (tab: RightSidebarTab) => `${sidebarId}-${tab}-panel`;
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({ canvas: false, author: true, text: true, image: true });
 
   const [sidebarWidth, setSidebarWidth] = useState(() => parseInt(localStorage.getItem('rightSidebarWidth') || '380', 10));
@@ -606,8 +626,11 @@ export function RightSidebar({
     <>
           {/* Right Sidebar Toggle Button */}
           <button 
+            type="button"
             onClick={() => setIsRightOpen(!isRightOpen)}
             title={t(isRightOpen ? 'rightSidebar.collapse' : 'rightSidebar.expand')}
+            aria-expanded={isRightOpen}
+            aria-controls={sidebarId}
             style={{ right: isRightOpen ? sidebarWidth : 0 }}
             className={`absolute top-1/2 -translate-y-1/2 z-30 bg-card border border-border rounded-l-md shadow-md p-1 hover:bg-muted ${!isDraggingState ? 'transition-all duration-300' : ''}`}
           >
@@ -616,7 +639,9 @@ export function RightSidebar({
 
           {/* Right Sidebar */}
           <aside 
-            className={`relative overflow-hidden border-l border-border bg-card flex flex-col z-20 shadow-xl ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}
+            id={sidebarId}
+            inert={!isRightOpen}
+            className={`relative flex min-h-0 shrink-0 flex-col overflow-hidden border-l border-border bg-card z-20 shadow-xl ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}
             style={{ width: isRightOpen ? sidebarWidth : 0 }}
           >
             {/* Resizer Handle */}
@@ -635,34 +660,48 @@ export function RightSidebar({
               onRemove={removeContentLanguage}
             />
             {/* Tab Header */}
-            <div className="flex w-full flex-shrink-0 relative">
-              <button
-                onClick={() => setRightTab('script')}
-                className={`flex-1 py-2.5 text-sm font-medium flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
-                  rightTab === 'script' 
-                    ? 'bg-card text-foreground border-transparent' 
-                    : 'bg-muted/50 text-muted-foreground hover:text-foreground border-border'
-                }`}
-              >
-                <PenTool size={14} />
-                {t('rightSidebar.script')}
-              </button>
-              <button
-                onClick={() => setRightTab('style')}
-                className={`flex-1 py-2.5 text-sm font-medium flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
-                  rightTab === 'style' 
-                    ? 'bg-card text-foreground border-transparent' 
-                    : 'bg-muted/50 text-muted-foreground hover:text-foreground border-border'
-                }`}
-              >
-                <Type size={14} />
-                {t('rightSidebar.style')}
-              </button>
+            <div role="tablist" aria-label={t('rightSidebar.tabs')}
+              className="flex w-full shrink-0" onKeyDown={event => {
+                const current = sidebarTabs.findIndex(tab => tab.id === rightTab);
+                const last = sidebarTabs.length - 1;
+                let target: number;
+                switch (event.key) {
+                  case 'ArrowLeft': target = current === 0 ? last : current - 1; break;
+                  case 'ArrowRight': target = current === last ? 0 : current + 1; break;
+                  case 'Home': target = 0; break;
+                  case 'End': target = last; break;
+                  default: return;
+                }
+                event.preventDefault();
+                const next = sidebarTabs[target].id;
+                onTabChange(next);
+                event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus();
+              }}>
+              {sidebarTabs.map(({ id, label, Icon }) => {
+                const selected = rightTab === id;
+                const hasActivity = id === 'conversation' && studioActivity !== 'idle';
+                return (
+                  <button key={id} id={tabId(id)} role="tab" type="button"
+                    aria-selected={selected} aria-controls={panelId(id)} aria-describedby={hasActivity ? activityId : undefined}
+                    tabIndex={selected ? 0 : -1} onClick={() => onTabChange(id, true)}
+                    className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 border-b-2 py-2.5 text-sm font-medium transition-colors ${
+                      selected ? 'border-transparent bg-card text-foreground'
+                        : 'border-border bg-muted/50 text-muted-foreground hover:text-foreground'
+                    }`}>
+                    <Icon size={14} className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t(label)}</span>
+                    {hasActivity && <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${studioActivity === 'review' ? 'bg-primary' : 'bg-muted-foreground/70'}`} />}
+                  </button>
+                );
+              })}
             </div>
-
+            {studioActivity !== 'idle' && <span id={activityId} hidden>
+              {t(studioActivity === 'review' ? 'studio.activityReview' : 'studio.activityWorking')}
+            </span>}
 
             {/* Script Tab */}
-            {rightTab === 'script' && (
+            <div id={panelId('script')} role="tabpanel" aria-labelledby={tabId('script')}
+              className={rightTab === 'script' ? 'flex min-h-0 min-w-0 flex-1' : 'hidden'}>
               <ScriptPanel
                 value={globalScript}
                 onChange={setGlobalScript}
@@ -670,9 +709,11 @@ export function RightSidebar({
                 isAiAvailable={isAiAvailable}
                 contentLanguage={activeContentLanguage}
               />
-            )}
+            </div>
 
             {/* Style Tab */}
+            <div id={panelId('style')} role="tabpanel" aria-labelledby={tabId('style')}
+              className={rightTab === 'style' ? 'flex min-h-0 min-w-0 flex-1' : 'hidden'}>
             {rightTab === 'style' && (
             <div className="p-4 flex-1 flex flex-col gap-4 w-full overflow-y-auto">
               <button
@@ -1363,6 +1404,12 @@ export function RightSidebar({
 
             </div>
             )}
+            </div>
+
+            <div id={panelId('conversation')} role="tabpanel" aria-labelledby={tabId('conversation')}
+              className={rightTab === 'conversation' ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+              {conversation}
+            </div>
           </aside>
     </>
   );

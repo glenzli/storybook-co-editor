@@ -16,17 +16,27 @@ pub struct ActiveProjectSnapshot {
 #[derive(Clone, Serialize)]
 struct ExternalProjectUpdate {
     workspace_id: String,
+    base_last_modified: String,
     state: ProjectState,
     source: String,
 }
 
-fn active_workspace_id(manager: &ProjectManager) -> Result<String, String> {
+pub(crate) fn active_workspace_id(manager: &ProjectManager) -> Result<String, String> {
     manager
         .active_workspace
-        .lock()
-        .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?
+        .borrow()
         .clone()
         .ok_or_else(|| "NO_ACTIVE_PROJECT".to_string())
+}
+
+pub(crate) fn require_workspace(
+    manager: &ProjectManager,
+    expected_workspace: &str,
+) -> Result<(), String> {
+    if manager.active_workspace.borrow().as_deref() != Some(expected_workspace) {
+        return Err("PROJECT_CHANGED".to_string());
+    }
+    Ok(())
 }
 
 fn load_active_unlocked(
@@ -56,13 +66,21 @@ pub fn load_active_project(
 pub fn save_frontend_state(
     app: &AppHandle,
     manager: &ProjectManager,
+    workspace_id: Option<&str>,
+    expected_last_modified: Option<&str>,
     state: ProjectState,
 ) -> Result<(), String> {
     let _guard = manager
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    if let Some(workspace_id) = workspace_id {
+        require_workspace(manager, workspace_id)?;
+    }
     let current = load_active_unlocked(app, manager)?;
+    if expected_last_modified.is_some_and(|expected| expected != current.state.last_modified) {
+        return Err("STALE_PROJECT_STATE".to_string());
+    }
 
     let incoming_modified = DateTime::parse_from_rfc3339(&state.last_modified).ok();
     let current_modified = DateTime::parse_from_rfc3339(&current.state.last_modified).ok();
@@ -75,6 +93,16 @@ pub fn save_frontend_state(
 
     let workspace_dir = project_storage::get_workspace_dir(app, &current.workspace_id)?;
     project_storage::save_state(&workspace_dir, &state)
+}
+
+fn next_revision(previous: &str) -> String {
+    let now = Utc::now();
+    let minimum = DateTime::parse_from_rfc3339(previous)
+        .ok()
+        .and_then(|previous| previous.checked_add_signed(chrono::Duration::milliseconds(1)))
+        .map(|minimum| minimum.with_timezone(&Utc));
+    now.max(minimum.unwrap_or(now))
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn update_active_project<F>(
@@ -101,7 +129,7 @@ where
     }
 
     update(&mut snapshot.state)?;
-    snapshot.state.last_modified = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    snapshot.state.last_modified = next_revision(expected_last_modified);
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
     project_storage::save_state(&workspace_dir, &snapshot.state)?;
 
@@ -109,6 +137,7 @@ where
         EXTERNAL_PROJECT_UPDATE_EVENT,
         ExternalProjectUpdate {
             workspace_id: snapshot.workspace_id.clone(),
+            base_last_modified: expected_last_modified.to_string(),
             state: snapshot.state.clone(),
             source: source.to_string(),
         },
@@ -257,7 +286,7 @@ pub fn activate_codex_image_variant(
     {
         snapshot.state.trashed_images.push(source_image);
     }
-    snapshot.state.last_modified = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    snapshot.state.last_modified = next_revision(expected_last_modified);
     if let Err(error) = project_storage::save_state(&workspace_dir, &snapshot.state) {
         if moved_candidate {
             let _ = std::fs::rename(
@@ -274,6 +303,7 @@ pub fn activate_codex_image_variant(
         EXTERNAL_PROJECT_UPDATE_EVENT,
         ExternalProjectUpdate {
             workspace_id: snapshot.workspace_id.clone(),
+            base_last_modified: expected_last_modified.to_string(),
             state: snapshot.state.clone(),
             source: source.to_string(),
         },
@@ -306,7 +336,7 @@ pub fn append_codex_image(
     let moved_candidate = promote_codex_image_candidate(&workspace_dir, &generated_image)?;
     let page_index = snapshot.state.visible_images.len();
     snapshot.state.visible_images.push(generated_image);
-    snapshot.state.last_modified = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    snapshot.state.last_modified = next_revision(expected_last_modified);
     if let Err(error) = project_storage::save_state(&workspace_dir, &snapshot.state) {
         if moved_candidate {
             let _ = std::fs::rename(
@@ -323,6 +353,7 @@ pub fn append_codex_image(
         EXTERNAL_PROJECT_UPDATE_EVENT,
         ExternalProjectUpdate {
             workspace_id: snapshot.workspace_id,
+            base_last_modified: expected_last_modified.to_string(),
             state: snapshot.state,
             source: source.to_string(),
         },
@@ -384,6 +415,23 @@ pub fn active_project_from_app(app: &AppHandle) -> Result<ActiveProjectSnapshot,
 #[cfg(test)]
 mod tests {
     use super::validate_story_script;
+
+    #[test]
+    fn workspace_checks_reject_a_missing_or_replaced_canvas() {
+        let manager = crate::project_manager::ProjectManager::default();
+        assert_eq!(
+            super::active_workspace_id(&manager).unwrap_err(),
+            "NO_ACTIVE_PROJECT"
+        );
+        manager
+            .active_workspace
+            .send_replace(Some("actual-workspace".to_string()));
+        assert!(super::require_workspace(&manager, "actual-workspace").is_ok());
+        assert_eq!(
+            super::require_workspace(&manager, "old-workspace").unwrap_err(),
+            "PROJECT_CHANGED"
+        );
+    }
 
     #[test]
     fn accepts_supported_bilingual_tags() {

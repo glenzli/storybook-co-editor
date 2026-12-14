@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { applyProAdjustments } from '../utils/imageProcessor';
 import type { ProAdjustments } from '../utils/imageProcessor';
+import { loadPreviewImage } from '../editor/imagePreview';
 
 export interface ProImageProps extends Omit<React.CanvasHTMLAttributes<HTMLCanvasElement>, 'onLoad'> {
     src: string;
@@ -17,11 +18,11 @@ export const ProImage: React.FC<ProImageProps> = ({
     const onLoadRef = useRef(onLoad);
     const adjustmentsRef = useRef(adjustments);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         onLoadRef.current = onLoad;
     }, [onLoad]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         adjustmentsRef.current = adjustments;
     }, [adjustments]);
 
@@ -34,6 +35,8 @@ export const ProImage: React.FC<ProImageProps> = ({
         if (canvas.width !== img.width || canvas.height !== img.height) {
             canvas.width = img.width;
             canvas.height = img.height;
+        } else {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
 
         ctx.drawImage(img, 0, 0);
@@ -51,34 +54,40 @@ export const ProImage: React.FC<ProImageProps> = ({
         }
     }, []);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
+        const canvas = canvasRef.current;
         if (!src) return;
 
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
+        const cancelLoad = loadPreviewImage(src.startsWith('blank://')
+            ? "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+            : src, img => {
             imgRef.current = img;
+            onLoadRef.current?.(img);
             renderNow(img);
+        }, img => {
             onLoadRef.current?.(img);
-        };
-        img.onerror = () => {
-            onLoadRef.current?.(img);
-        };
-        
-        img.src = src.startsWith('blank://') 
-            ? "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" 
-            : src;
+        });
         
         return () => {
+            cancelLoad();
+            if (renderTimeoutRef.current !== null) {
+                cancelAnimationFrame(renderTimeoutRef.current);
+                renderTimeoutRef.current = null;
+            }
             imgRef.current = null;
+            if (canvas) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
         };
     }, [src, renderNow]);
 
     const adjString = JSON.stringify(adjustments || {});
     useEffect(() => {
         if (imgRef.current) {
-            if (renderTimeoutRef.current) cancelAnimationFrame(renderTimeoutRef.current);
+            if (renderTimeoutRef.current !== null) cancelAnimationFrame(renderTimeoutRef.current);
             renderTimeoutRef.current = requestAnimationFrame(() => {
+                renderTimeoutRef.current = null;
                 if (imgRef.current) {
                     renderNow(imgRef.current);
                 }

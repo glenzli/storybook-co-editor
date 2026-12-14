@@ -67,7 +67,7 @@
 }
 
 /* Print Export Overrides */
-body.pdf-exporting .sheet-export-target {
+.pdf-exporting .sheet-export-target {
   box-shadow: none !important;
   border: none !important;
   border-radius: 0 !important;
@@ -76,6 +76,6 @@ body.pdf-exporting .sheet-export-target {
   --tw-ring-color: transparent !important;
 }
 
-body.pdf-exporting .hide-on-export {
+.pdf-exporting .hide-on-export {
   display: none !important;
 }

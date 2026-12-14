@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { Check, Loader2, Sparkles, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
 import {
@@ -20,7 +20,7 @@ interface CodexPolishResult {
 
 interface ScriptPanelProps {
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string, expectedScript?: string) => boolean;
   onCursorChange: (pageIndex: number | null) => void;
   isAiAvailable: boolean;
   contentLanguage: string;
@@ -28,25 +28,25 @@ interface ScriptPanelProps {
 
 export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, contentLanguage }: ScriptPanelProps) {
   const { t } = useTranslation();
-  const [localValue, setLocalValue] = useState(value);
+  const [drafts, setDrafts] = useState<Record<string, { base: string; text: string }>>({});
+  const draft = drafts[contentLanguage];
+  const localValue = draft?.text ?? value;
+  const draftConflict = draft && draft.text !== value && draft.base !== value;
   const [isPolishing, setIsPolishing] = useState(false);
   const [isPolishSetupOpen, setIsPolishSetupOpen] = useState(false);
   const [models, setModels] = useState<CodexModelOption[]>([]);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
   const [polishInstructions, setPolishInstructions] = useState('');
-  const [proposal, setProposal] = useState<CodexPolishResult | null>(null);
+  const [proposal, setProposal] = useState<(CodexPolishResult & { base: string; language: string }) | null>(null);
   const [polishError, setPolishError] = useState<string | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    setLocalValue(value);
-  }, [value]);
-
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
-  }, []);
+    timeoutRef.current = null;
+  }, [value, contentLanguage]);
 
   useEffect(() => {
     if (!isPolishSetupOpen) return;
@@ -74,22 +74,36 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
     };
   }, [isPolishSetupOpen, t]);
 
-  const commitValue = (nextValue: string) => {
+  const clearDraft = () => setDrafts(current => {
+    if (!(contentLanguage in current)) return current;
+    const next = { ...current };
+    delete next[contentLanguage];
+    return next;
+  });
+
+  const commitValue = (nextValue: string, expectedScript = value) => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
     timeoutRef.current = null;
-    onChange(nextValue);
+    if (!onChange(nextValue, expectedScript)) return false;
+    clearDraft();
+    return true;
   };
 
   const handleChange = (nextValue: string) => {
-    setLocalValue(nextValue);
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    timeoutRef.current = setTimeout(() => onChange(nextValue), 1500);
+    timeoutRef.current = null;
+    if (nextValue === value) {
+      clearDraft();
+      return;
+    }
+    const base = draftConflict ? draft.base : value;
+    setDrafts(current => ({ ...current, [contentLanguage]: { base, text: nextValue } }));
+    if (base === value) timeoutRef.current = setTimeout(() => commitValue(nextValue, base), 1500);
   };
 
   const handlePolish = async () => {
     const errors = validateStoryScript(localValue);
-    if (errors.length > 0 || !localValue.trim() || !selectedModel) return;
-    commitValue(localValue);
+    if (errors.length > 0 || !localValue.trim() || !selectedModel || draftConflict || !commitValue(localValue)) return;
     setIsPolishing(true);
     setPolishError(null);
     localStorage.setItem('storybook-codex-polish-model', selectedModel);
@@ -100,7 +114,7 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
         model: selectedModel,
         instructions: polishInstructions.trim(),
       });
-      setProposal(result);
+      setProposal({ ...result, base: localValue, language: contentLanguage });
       setIsPolishSetupOpen(false);
     } catch (error) {
       setPolishError(t('ai.polishFailed', { error: localizeAppError(error) }));
@@ -111,13 +125,16 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
 
   const applyProposal = () => {
     if (!proposal || validateStoryScript(proposal.script).length > 0) return;
-    setLocalValue(proposal.script);
-    commitValue(proposal.script);
-    setProposal(null);
+    if (proposal.language === contentLanguage && localValue === proposal.base && commitValue(proposal.script, proposal.base)) {
+      setProposal(null);
+    } else {
+      setPolishError(t('rightSidebar.scriptProposalConflict'));
+    }
   };
 
   const errors = validateStoryScript(localValue);
   const proposalErrors = proposal ? validateStoryScript(proposal.script) : [];
+  const proposalConflict = proposal && (proposal.language !== contentLanguage || proposal.base !== localValue || proposal.base !== value);
   const selectedModelInfo = models.find(option => option.model === selectedModel);
   const lineCount = localValue.split('\n').length;
 
@@ -131,7 +148,7 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
           <button
             type="button"
             onClick={() => setIsPolishSetupOpen(true)}
-            disabled={!isAiAvailable || isPolishing || errors.length > 0 || !localValue.trim()}
+            disabled={!isAiAvailable || isPolishing || Boolean(draftConflict) || errors.length > 0 || !localValue.trim()}
             className="h-8 px-2.5 flex items-center gap-1.5 rounded border border-border bg-background text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0"
             title={!isAiAvailable ? t('ai.unavailable') : t('ai.polishDescription')}
           >
@@ -156,9 +173,10 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
             value={localValue}
             onChange={event => handleChange(event.target.value)}
             onBlur={() => {
-              if (localValue !== value) commitValue(localValue);
+                if (draft && !draftConflict && localValue !== value) commitValue(localValue, draft.base);
             }}
             onSelect={event => {
+                if (draftConflict) return;
               onCursorChange(getStoryPageIndexAtOffset(
                 localValue,
                 event.currentTarget.selectionStart,
@@ -172,6 +190,20 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
             wrap="off"
           />
         </div>
+
+        {draftConflict && (
+          <div role="status" className="space-y-2 rounded-md border bg-muted/40 p-2 text-xs">
+            <p>{t('rightSidebar.scriptDraftConflict')}</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="rounded border bg-background px-2 py-1 hover:bg-muted" onClick={clearDraft}>
+                {t('rightSidebar.loadLatestScript')}
+              </button>
+              <button type="button" className="rounded border bg-background px-2 py-1 hover:bg-muted" onClick={() => commitValue(draft.text, value)}>
+                {t('rightSidebar.applyScriptDraft')}
+              </button>
+            </div>
+          </div>
+        )}
 
         {errors.length > 0 && (
           <div className="bg-red-500/10 border border-red-500/30 rounded-md p-2 max-h-32 overflow-y-auto shrink-0 flex flex-col gap-1">
@@ -333,7 +365,7 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
                 <label className="text-xs font-medium mb-2">{t('ai.original')}</label>
                 <textarea
                   readOnly
-                  value={localValue}
+                  value={proposal.base}
                   className="flex-1 min-h-[220px] md:min-h-[320px] resize-none rounded border border-border bg-muted/30 p-3 font-mono text-xs text-muted-foreground outline-none"
                 />
               </div>
@@ -358,6 +390,9 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
                 {proposalErrors.length > 0 && (
                   <p className="text-xs text-red-500 mt-1">{t('ai.invalidProposal')}</p>
                 )}
+                {(proposalConflict || polishError) && (
+                  <p className="text-xs text-red-500 mt-1">{polishError || t('rightSidebar.scriptProposalConflict')}</p>
+                )}
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
                 <button
@@ -370,7 +405,7 @@ export function ScriptPanel({ value, onChange, onCursorChange, isAiAvailable, co
                 <button
                   type="button"
                   onClick={applyProposal}
-                  disabled={proposalErrors.length > 0 || !proposal.script.trim()}
+                  disabled={proposalErrors.length > 0 || !proposal.script.trim() || Boolean(proposalConflict)}
                   className="h-8 px-3 rounded bg-primary text-primary-foreground text-xs font-medium flex items-center gap-1.5 hover:bg-primary/90 disabled:opacity-50"
                 >
                   <Check size={13} />

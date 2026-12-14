@@ -62,7 +62,8 @@ export function localizeAppError(error: unknown): string {
       ? error.message
       : String(error);
   const separator = raw.indexOf('|');
-  const code = separator >= 0 ? raw.slice(0, separator) : raw;
+  const actionError = separator < 0 ? /^(STUDIO_INVALID_ACTION): (\d+)$/.exec(raw) : null;
+  const code = actionError?.[1] ?? (separator >= 0 ? raw.slice(0, separator) : raw);
   const detail = separator >= 0 ? raw.slice(separator + 1) : '';
   const key = `errors.backend.${code}`;
 

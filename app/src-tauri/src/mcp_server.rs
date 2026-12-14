@@ -1,5 +1,7 @@
 use crate::project_manager::ProjectManager;
 use crate::project_operations;
+use crate::storyboard_assets::preview_png;
+use crate::storybook_editor_bridge::{live_editor_request, EditorRequestKind};
 use axum::{
     body::Body,
     extract::State,
@@ -28,6 +30,7 @@ use rmcp::{
     },
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
@@ -144,6 +147,32 @@ struct SetPageTextPositionInput {
     offset_y: f64,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditorPreviewInput {
+    /// The workspaceId returned by get_editor_context.
+    workspace_id: String,
+    /// The lastModified returned by get_editor_context.
+    expected_last_modified: String,
+    /// The active language returned by get_editor_context.
+    language: String,
+    /// A stable page id from the context. Omit to preview the selected page.
+    page_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditorEditInput {
+    /// The workspaceId returned by get_editor_context.
+    workspace_id: String,
+    /// The lastModified returned by get_editor_context.
+    expected_last_modified: String,
+    /// The active language returned by get_editor_context.
+    language: String,
+    /// Editor actions with type paginate, edit, style, illustrate, or select. Use pageId from the context.
+    actions: Vec<Value>,
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 struct ProjectOverviewOutput {
     project_name: String,
@@ -190,6 +219,120 @@ impl StorybookMcp {
             app,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        name = "get_editor_context",
+        description = "Read the live Storybook editor canvas, including unsaved edits, active language, selected page, stable page ids, page content and styles. Use workspaceId and lastModified in subsequent calls.",
+        annotations(
+            title = "Get editor context",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_editor_context(
+        &self,
+        Parameters(_input): Parameters<EmptyInput>,
+    ) -> Result<Json<Map<String, Value>>, CallToolResult> {
+        live_editor_request(
+            &self.app,
+            EditorRequestKind::Context,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(Json)
+        .map_err(tool_error)
+    }
+
+    #[tool(
+        name = "preview_editor_page",
+        description = "Render the current edited page with illustration and text as a PNG at the revision returned by get_editor_context. Pass page_id or use the selected page.",
+        annotations(
+            title = "Preview editor page",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn preview_editor_page(
+        &self,
+        Parameters(input): Parameters<EditorPreviewInput>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        if input
+            .page_id
+            .as_deref()
+            .is_some_and(|id| !crate::storyboard_jobs::valid_id(id, 96))
+        {
+            return Err(tool_error("STORYBOARD_PAGE_INVALID".to_string()));
+        }
+        let result = live_editor_request(
+            &self.app,
+            EditorRequestKind::Preview,
+            Some(&input.workspace_id),
+            Some(&input.expected_last_modified),
+            Some(&input.language),
+            input.page_id.as_deref(),
+            None,
+        )
+        .await
+        .map_err(tool_error)?;
+        let url = result
+            .get("dataUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| tool_error("STORYBOARD_PREVIEW_INVALID".to_string()))?;
+        let png = preview_png(url).map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![ContentBlock::image(
+            png,
+            "image/png",
+        )]))
+    }
+
+    #[tool(
+        name = "edit_storybook",
+        description = "Apply a bounded batch to the live editor at the workspace and revision returned by get_editor_context. Actions: paginate (cover, author, title string or null, pages of text and scene); edit (pageId with optional text, scene, offsetX, offsetY, color, readability, strength, maxWidth, brightness, exposure, temperature, scale); style (style); illustrate (pageId, instructions); select (pageId). Use page IDs from the live context and request illustration only with user direction.",
+        annotations(
+            title = "Edit storybook",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn edit_storybook(
+        &self,
+        Parameters(input): Parameters<EditorEditInput>,
+    ) -> Result<Json<Map<String, Value>>, CallToolResult> {
+        if input.actions.is_empty()
+            || input.actions.len() > 120
+            || serde_json::to_vec(&input.actions).map_or(true, |value| value.len() > 1_536_000)
+            || input.actions.iter().any(|action| {
+                !matches!(
+                    action.get("type").and_then(Value::as_str),
+                    Some("paginate" | "edit" | "style" | "illustrate" | "select")
+                )
+            })
+        {
+            return Err(tool_error("STUDIO_INVALID_BATCH".to_string()));
+        }
+        live_editor_request(
+            &self.app,
+            EditorRequestKind::Edit,
+            Some(&input.workspace_id),
+            Some(&input.expected_last_modified),
+            Some(&input.language),
+            None,
+            Some(&input.actions),
+        )
+        .await
+        .map(Json)
+        .map_err(tool_error)
     }
 
     #[tool(
@@ -379,7 +522,7 @@ impl ServerHandler for StorybookMcp {
                 .with_description("Local tools for reading and editing the active storybook project."),
         )
         .with_instructions(
-            "Read before writing. Every mutating tool requires the exact last_modified revision returned by a preceding read. Ask the user before applying broad story or layout changes.",
+            "Use get_editor_context for current editor content and stable page ids. Pass the returned workspaceId, lastModified, and language to preview_editor_page or edit_storybook. Read again after a conflict. Use the legacy tools when you need the saved project script or legacy page layout.",
         )
     }
 
@@ -595,6 +738,16 @@ mod tests {
         generate_access_token, is_valid_token, write_token_atomically, McpTokenState, MCP_ENDPOINT,
         TOKEN_FILENAME,
     };
+
+    #[test]
+    fn live_editor_tools_register_object_output_schemas() {
+        let tools = super::StorybookMcp::tool_router().list_all();
+        for name in ["get_editor_context", "edit_storybook"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object");
+        }
+        assert!(tools.iter().any(|tool| tool.name == "preview_editor_page"));
+    }
 
     #[test]
     fn connection_constants_are_local_and_stable() {

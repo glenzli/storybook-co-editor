@@ -1,3 +1,5 @@
+use crate::storyboard_assets::{self, REFERENCE_DIRECTORY};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use uuid::Uuid;
@@ -35,6 +37,7 @@ pub fn extract(archive_path: &str, workspace_dir: &Path) -> Result<(), String> {
 pub fn write(
     workspace_dir: &Path,
     target_path: &str,
+    style_references: &[String],
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<(), String> {
     let temp_path = format!("{}.{}.tmp", target_path, Uuid::new_v4());
@@ -44,25 +47,38 @@ pub fn write(
     let options = FileOptions::<()>::default()
         .compression_method(zip::CompressionMethod::Stored)
         .unix_permissions(0o755);
+    let style_references: HashSet<_> = style_references
+        .iter()
+        .filter(|filename| storyboard_assets::is_reference_filename(filename))
+        .map(String::as_str)
+        .collect();
+
     let entries: Vec<_> = WalkDir::new(workspace_dir)
         .into_iter()
         .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let relative = entry.path().strip_prefix(workspace_dir).ok()?;
+            let name = relative.to_string_lossy().replace('\\', "/");
+            if name.contains(".DS_Store")
+                || name == "codex-candidates"
+                || name.starts_with("codex-candidates/")
+            {
+                return None;
+            }
+            if let Some(filename) = name
+                .strip_prefix(REFERENCE_DIRECTORY)
+                .and_then(|value| value.strip_prefix('/'))
+            {
+                if !entry.file_type().is_file() || !style_references.contains(filename) {
+                    return None;
+                }
+            }
+            Some((entry, name))
+        })
         .collect();
     let total = entries.len();
-
-    for (index, entry) in entries.into_iter().enumerate() {
+    for (index, (entry, name)) in entries.into_iter().enumerate() {
         let path = entry.path();
-        let name = path
-            .strip_prefix(workspace_dir)
-            .map_err(|error| error.to_string())?;
-        let name = name.to_string_lossy().replace('\\', "/");
-        if name.contains(".DS_Store") {
-            continue;
-        }
-        if name == "codex-candidates" || name.starts_with("codex-candidates/") {
-            continue;
-        }
-
         let result = if path.is_file() {
             zip.start_file(&name, options)
                 .map_err(|error| format!("Failed to start zip file {}: {}", name, error))
@@ -113,8 +129,10 @@ mod tests {
         let archive = root.join("project.scproj");
         fs::create_dir_all(source.join("trash")).unwrap();
         fs::create_dir_all(source.join("codex-candidates")).unwrap();
-        fs::write(source.join("project.json"), br#"{"schema_version":2}"#).unwrap();
+        let fixture = include_bytes!("../../../fixtures/project-v2.json");
+        fs::write(source.join("project.json"), fixture).unwrap();
         fs::write(source.join("cover.png"), b"image-bytes").unwrap();
+        fs::write(source.join("page-1.png"), b"page-bytes").unwrap();
         fs::write(source.join("trash").join("old.png"), b"trash-bytes").unwrap();
         fs::write(
             source.join("codex-candidates").join("preview.png"),
@@ -123,17 +141,25 @@ mod tests {
         .unwrap();
 
         let mut final_progress = None;
-        write(&source, archive.to_str().unwrap(), |current, total| {
+        write(&source, archive.to_str().unwrap(), &[], |current, total| {
             final_progress = Some((current, total));
         })
         .unwrap();
         fs::create_dir_all(&extracted).unwrap();
         extract(archive.to_str().unwrap(), &extracted).unwrap();
 
+        assert_eq!(fs::read(extracted.join("project.json")).unwrap(), fixture);
+        let state = crate::project_storage::load_state(&extracted).unwrap();
         assert_eq!(
-            fs::read(extracted.join("project.json")).unwrap(),
-            br#"{"schema_version":2}"#
+            state.schema_version,
+            Some(crate::project_model::ProjectSchemaVersion::Legacy(2))
         );
+        assert!(state.storyboard.is_none());
+        assert_eq!(state.visible_images, ["cover.png", "page-1.png"]);
+        assert!(state
+            .story_script(Some("en"))
+            .unwrap()
+            .contains("First page"));
         assert_eq!(
             fs::read(extracted.join("cover.png")).unwrap(),
             b"image-bytes"
@@ -143,7 +169,7 @@ mod tests {
             b"trash-bytes"
         );
         assert!(!extracted.join("codex-candidates").exists());
-        assert!(final_progress.is_some());
+        assert!(final_progress.is_some_and(|(current, total)| current == total));
 
         fs::remove_dir_all(root).unwrap();
     }

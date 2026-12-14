@@ -1,13 +1,45 @@
+use crate::codex_binary::codex_candidates;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
+use toml_edit::{InlineTable, Value as TomlValue};
+use uuid::Uuid;
+
+const MAX_MESSAGE_BYTES: u64 = 72 * 1024 * 1024;
+const MAX_TEXT_MESSAGE_BYTES: u64 = 12 * 1024 * 1024;
+const ISOLATION_ERROR: &str = "CODEX_ISOLATION_UNAVAILABLE";
+const DISABLED_FEATURES: &[&str] = &[
+    "apply_patch_freeform",
+    "apps",
+    "browser_use",
+    "code_mode",
+    "computer_use",
+    "default_mode_request_user_input",
+    "goals",
+    "hooks",
+    "memories",
+    "mentions_v2",
+    "multi_agent",
+    "plugins",
+    "remote_control",
+    "remote_plugin",
+    "search_tool",
+    "shell_snapshot",
+    "shell_tool",
+    "skill_mcp_dependency_install",
+    "skill_search",
+    "tool_search",
+    "undo",
+    "view_image",
+];
 
 pub(crate) struct CodexSession {
     child: Child,
     stdin: tokio::process::ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    stdout: BufReader<ChildStdout>,
+    message_limit: u64,
 }
 
 impl CodexSession {
@@ -27,16 +59,19 @@ impl CodexSession {
 
     pub(crate) async fn next_message(&mut self) -> Result<Value, String> {
         loop {
-            let line = self
-                .lines
-                .next_line()
+            let mut line = Vec::new();
+            let size = (&mut self.stdout)
+                .take(self.message_limit + 1)
+                .read_until(b'\n', &mut line)
                 .await
-                .map_err(|_| "CODEX_PROTOCOL_ERROR".to_string())?
-                .ok_or_else(|| "CODEX_PROTOCOL_ERROR".to_string())?;
-            if line.trim().is_empty() {
+                .map_err(|_| "CODEX_PROTOCOL_ERROR")?;
+            if size == 0 || size as u64 > self.message_limit {
+                return Err("CODEX_PROTOCOL_ERROR".to_string());
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            return serde_json::from_str(&line).map_err(|_| "CODEX_PROTOCOL_ERROR".to_string());
+            return serde_json::from_slice(&line).map_err(|_| "CODEX_PROTOCOL_ERROR".to_string());
         }
     }
 
@@ -57,11 +92,16 @@ impl CodexSession {
     }
 
     pub(crate) async fn initialize(&mut self) -> Result<(), String> {
+        self.initialize_with_capabilities(false).await.map(|_| ())
+    }
+
+    async fn initialize_with_capabilities(&mut self, experimental: bool) -> Result<Value, String> {
         self.send(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
+                "capabilities": {"experimentalApi": experimental},
                 "clientInfo": {
                     "name": "storybook_co_editor",
                     "title": "Storybook Co-Editor",
@@ -70,12 +110,74 @@ impl CodexSession {
             }
         }))
         .await?;
-        self.response(1).await?;
+        let response = if experimental {
+            self.protected_response(1).await?
+        } else {
+            self.response(1).await?
+        };
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "initialized"
         }))
-        .await
+        .await?;
+        Ok(response)
+    }
+
+    pub(crate) async fn reject_server_request(&mut self, message: &Value) -> Result<(), String> {
+        if let (Some(_), Some(id)) = (message.get("method"), message.get("id")) {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": "The storybook session does not grant tool permissions."}
+            }))
+            .await?;
+            return Err("CODEX_TOOL_BLOCKED".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn protected_response(&mut self, id: i64) -> Result<Value, String> {
+        loop {
+            let message = self.next_message().await?;
+            self.reject_server_request(&message).await?;
+            if message.get("id").and_then(Value::as_i64) != Some(id) {
+                continue;
+            }
+            return message
+                .get("result")
+                .cloned()
+                .ok_or_else(|| "CODEX_REQUEST_FAILED".to_string());
+        }
+    }
+
+    pub(crate) async fn call(
+        &mut self,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        self.protected_response(id).await
+    }
+
+    pub(crate) async fn start_storyboard_turn(
+        &mut self,
+        thread_id: &str,
+        model: &str,
+        effort: Option<&str>,
+        input: Vec<Value>,
+        output_schema: Option<Value>,
+    ) -> Result<(), String> {
+        let mut params = json!({"threadId": thread_id, "input": input, "model": model});
+        if let Some(effort) = effort {
+            params["effort"] = json!(effort);
+        }
+        if let Some(output_schema) = output_schema {
+            params["outputSchema"] = output_schema;
+        }
+        self.send(json!({"jsonrpc": "2.0", "id": 5, "method": "turn/start", "params": params}))
+            .await
     }
 
     pub(crate) async fn shutdown(&mut self) {
@@ -83,51 +185,743 @@ impl CodexSession {
     }
 }
 
-fn codex_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("STORYBOOK_CODEX_BIN") {
-        candidates.push(PathBuf::from(path));
-    }
-    candidates.push(PathBuf::from("codex"));
-    #[cfg(target_os = "macos")]
-    {
-        candidates.push(PathBuf::from(
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-        ));
-        candidates.push(PathBuf::from(
-            "/Applications/Codex.app/Contents/Resources/codex",
-        ));
-    }
-    candidates
+async fn available_codex_binaries() -> Result<Vec<PathBuf>, String> {
+    tokio::task::spawn_blocking(codex_candidates)
+        .await
+        .map_err(|_| "CODEX_START_FAILED".to_string())
 }
 
 pub(crate) async fn spawn_codex(work_dir: &Path) -> Result<CodexSession, String> {
-    for binary in codex_candidates() {
-        let spawned = Command::new(&binary)
-            .arg("app-server")
-            .current_dir(work_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
+    let binaries = available_codex_binaries().await?;
+    spawn_configured_codex(&binaries, work_dir, &[], MAX_MESSAGE_BYTES, None)
+}
 
-        let Ok(mut child) = spawned else {
-            continue;
-        };
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill().await;
-            continue;
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill().await;
-            continue;
-        };
-        return Ok(CodexSession {
-            child,
-            stdin,
-            lines: BufReader::new(stdout).lines(),
-        });
+fn spawn_configured_codex(
+    binaries: &[PathBuf],
+    work_dir: &Path,
+    config: &[String],
+    message_limit: u64,
+    instruction_profile: Option<&str>,
+) -> Result<CodexSession, String> {
+    for binary in binaries {
+        let command = app_server_command_with_profile(binary, config, instruction_profile);
+        if let Ok(session) = spawn_session(command, work_dir, message_limit) {
+            return Ok(session);
+        }
     }
     Err("CODEX_NOT_FOUND".to_string())
+}
+
+#[cfg(test)]
+fn app_server_command(binary: &Path, config: &[String]) -> Command {
+    app_server_command_with_profile(binary, config, None)
+}
+
+fn app_server_command_with_profile(
+    binary: &Path,
+    config: &[String],
+    instruction_profile: Option<&str>,
+) -> Command {
+    let mut command = if let Some(profile) = instruction_profile {
+        let mut sandbox = Command::new("/usr/bin/sandbox-exec");
+        sandbox.arg("-p").arg(profile).arg(binary);
+        sandbox
+    } else {
+        Command::new(binary)
+    };
+    command.arg("app-server");
+    for override_value in config {
+        command.arg("-c").arg(override_value);
+    }
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn codex_home_for_instruction_mask() -> Result<PathBuf, String> {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+        .filter(|home| home.is_absolute())
+        .ok_or(ISOLATION_ERROR)?;
+    Ok(home.canonicalize().unwrap_or(home))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_global_instruction_profile(home: &Path) -> Result<String, String> {
+    // App Server handles sign-in against its usual home. The project instruction
+    // byte limit does not apply to these two process-global instruction files.
+    let mut paths = Vec::new();
+    for name in ["AGENTS.override.md", "AGENTS.md"] {
+        let path = home.join(name);
+        if let Ok(resolved) = path.canonicalize() {
+            if resolved != path {
+                paths.push(resolved);
+            }
+        }
+        paths.push(path);
+    }
+    let mut profile = String::from("(version 1)(allow default)(deny file-read-data");
+    for path in paths {
+        let path = path.to_str().ok_or(ISOLATION_ERROR)?;
+        if path.chars().any(char::is_control) {
+            return Err(ISOLATION_ERROR.to_string());
+        }
+        let literal = serde_json::to_string(path).map_err(|_| ISOLATION_ERROR)?;
+        profile.push_str(&format!(" (literal {literal})"));
+    }
+    profile.push(')');
+    Ok(profile)
+}
+
+pub(crate) fn spawn_session(
+    mut command: Command,
+    work_dir: &Path,
+    message_limit: u64,
+) -> Result<CodexSession, String> {
+    let mut child = command
+        .current_dir(work_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "CODEX_START_FAILED")?;
+    let stdin = child.stdin.take().ok_or("CODEX_PROTOCOL_ERROR")?;
+    let stdout = child.stdout.take().ok_or("CODEX_PROTOCOL_ERROR")?;
+    Ok(CodexSession {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        message_limit,
+    })
+}
+
+pub(crate) fn validate_model_choice(model: &str, effort: Option<&str>) -> Result<(), String> {
+    if model.trim().is_empty()
+        || model.len() > 200
+        || model.chars().any(char::is_control)
+        || effort.is_some_and(|value| {
+            value.is_empty()
+                || value.len() > 32
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err("CODEX_MODEL_INVALID".to_string());
+    }
+    Ok(())
+}
+
+fn scoped_config(profile: &str, image_generation: bool) -> Vec<String> {
+    let mut config = vec![
+        "approval_policy=\"never\"".to_string(),
+        "sandbox_mode=\"read-only\"".to_string(),
+        "web_search=\"disabled\"".to_string(),
+        "notify=[]".to_string(),
+        "project_doc_max_bytes=0".to_string(),
+        "plugins._default.enabled=false".to_string(),
+        "features.skip_host_skill_discovery=true".to_string(),
+        format!("features.image_generation={image_generation}"),
+        format!("permissions={{{profile}={{filesystem={{\":minimal\"=\"read\"}},network={{enabled=false}}}}}}"),
+    ];
+    config.extend(
+        DISABLED_FEATURES
+            .iter()
+            .map(|feature| format!("features.{feature}=false")),
+    );
+    config
+}
+
+fn disabled_mcp_override(active: &[String]) -> String {
+    let mut servers = InlineTable::new();
+    let mut disabled = InlineTable::new();
+    disabled.insert("enabled", TomlValue::from(false));
+    for name in active {
+        servers.insert(name, TomlValue::InlineTable(disabled.clone()));
+    }
+    format!("mcp_servers={servers}")
+}
+
+fn active_mcp_servers(config: &Value) -> Result<Vec<String>, String> {
+    match config.get("mcp_servers") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(servers)) => Ok(servers
+            .iter()
+            .filter(|(_, server)| server.get("enabled").and_then(Value::as_bool) != Some(false))
+            .map(|(name, _)| name.clone())
+            .collect()),
+        _ => Err(ISOLATION_ERROR.to_string()),
+    }
+}
+
+fn validate_scoped_config(
+    config: &Value,
+    profile: &str,
+    image_generation: bool,
+) -> Result<(), String> {
+    let features = config.get("features").ok_or(ISOLATION_ERROR)?;
+    let profile_config = config
+        .get("permissions")
+        .and_then(|profiles| profiles.get(profile));
+    let filesystem = profile_config
+        .and_then(|settings| settings.get("filesystem"))
+        .and_then(Value::as_object)
+        .ok_or(ISOLATION_ERROR)?;
+    let no_additional_grants = filesystem.iter().all(|(path, grant)| {
+        path == ":minimal" && grant.as_str() == Some("read")
+            || path == "glob_scan_max_depth" && grant.is_null()
+    });
+    if config.get("approval_policy").and_then(Value::as_str) != Some("never")
+        || config.get("sandbox_mode").and_then(Value::as_str) != Some("read-only")
+        || config.get("web_search").and_then(Value::as_str) != Some("disabled")
+        || config.get("project_doc_max_bytes").and_then(Value::as_u64) != Some(0)
+        || config
+            .pointer("/plugins/_default/enabled")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || profile_config
+            .and_then(|value| value.get("extends"))
+            .is_some_and(|value| !value.is_null())
+        || profile_config
+            .and_then(|value| value.pointer("/network/enabled"))
+            .and_then(Value::as_bool)
+            != Some(false)
+        || filesystem.get(":minimal").and_then(Value::as_str) != Some("read")
+        || !no_additional_grants
+        || features
+            .get("skip_host_skill_discovery")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || features.get("image_generation").and_then(Value::as_bool) != Some(image_generation)
+        || DISABLED_FEATURES
+            .iter()
+            .any(|feature| features.get(feature).and_then(Value::as_bool) != Some(false))
+    {
+        return Err(ISOLATION_ERROR.to_string());
+    }
+    Ok(())
+}
+
+async fn scoped_candidate(
+    work_dir: &Path,
+    config: &[String],
+    image_generation: bool,
+    launch: &impl Fn(&[String], u64) -> Result<CodexSession, String>,
+) -> Result<(CodexSession, Value, Option<PathBuf>), String> {
+    let limit = if image_generation {
+        MAX_MESSAGE_BYTES
+    } else {
+        MAX_TEXT_MESSAGE_BYTES
+    };
+    let mut session = launch(config, limit)?;
+    let initialized = session.initialize_with_capabilities(true).await?;
+    let codex_home = initialized
+        .get("codexHome")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let read = session
+        .call(
+            2,
+            "config/read",
+            json!({"cwd": work_dir, "includeLayers": false}),
+        )
+        .await
+        .map_err(|_| ISOLATION_ERROR)?;
+    let effective = read.get("config").cloned().ok_or(ISOLATION_ERROR)?;
+    Ok((session, effective, codex_home))
+}
+
+pub(crate) struct StoryboardCodex {
+    pub(crate) session: CodexSession,
+    pub(crate) codex_home: Option<PathBuf>,
+    profile: String,
+}
+
+pub(crate) async fn open_storyboard_codex(
+    work_dir: &Path,
+    image_generation: bool,
+) -> Result<StoryboardCodex, String> {
+    let binaries = available_codex_binaries().await?;
+    #[cfg(target_os = "macos")]
+    let expected_home = codex_home_for_instruction_mask()?;
+    #[cfg(target_os = "macos")]
+    let instruction_profile = Some(macos_global_instruction_profile(&expected_home)?);
+    #[cfg(not(target_os = "macos"))]
+    let instruction_profile: Option<String> = None;
+    let mut codex = prepare_storyboard_codex(work_dir, image_generation, |config, limit| {
+        spawn_configured_codex(
+            &binaries,
+            work_dir,
+            config,
+            limit,
+            instruction_profile.as_deref(),
+        )
+    })
+    .await?;
+    #[cfg(target_os = "macos")]
+    if !codex.codex_home.as_ref().is_some_and(|home| {
+        home == &expected_home || home.canonicalize().ok().as_ref() == Some(&expected_home)
+    }) {
+        return Err(ISOLATION_ERROR.to_string());
+    }
+    codex.check_account().await?;
+    Ok(codex)
+}
+
+async fn prepare_storyboard_codex(
+    work_dir: &Path,
+    image_generation: bool,
+    launch: impl Fn(&[String], u64) -> Result<CodexSession, String>,
+) -> Result<StoryboardCodex, String> {
+    // Codex owns the account and its credential store. These overrides apply only to this process.
+    let profile = format!("storybook_read_{}", Uuid::new_v4().simple());
+    let mut config = scoped_config(&profile, image_generation);
+    let (mut session, mut effective, mut codex_home) =
+        scoped_candidate(work_dir, &config, image_generation, &launch).await?;
+    validate_scoped_config(&effective, &profile, image_generation)?;
+    let active = active_mcp_servers(&effective)?;
+    if !active.is_empty() {
+        // Empty tables merge into the normal config. Disable each effective entry explicitly.
+        if active.len() > 256
+            || active
+                .iter()
+                .any(|name| name.len() > 200 || name.chars().any(char::is_control))
+        {
+            return Err(ISOLATION_ERROR.to_string());
+        }
+        session.shutdown().await;
+        config.push(disabled_mcp_override(&active));
+        (session, effective, codex_home) =
+            scoped_candidate(work_dir, &config, image_generation, &launch).await?;
+        validate_scoped_config(&effective, &profile, image_generation)?;
+        if !active_mcp_servers(&effective)?.is_empty() {
+            return Err(ISOLATION_ERROR.to_string());
+        }
+    }
+    Ok(StoryboardCodex {
+        session,
+        profile,
+        codex_home,
+    })
+}
+
+impl StoryboardCodex {
+    async fn check_account(&mut self) -> Result<(), String> {
+        let account = self
+            .session
+            .call(3, "account/read", json!({"refreshToken": false}))
+            .await?;
+        if account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
+            && account.get("account").is_none_or(Value::is_null)
+        {
+            return Err("CODEX_LOGIN_REQUIRED".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_thread(
+        &mut self,
+        work_dir: &Path,
+        model: &str,
+        instructions: &str,
+    ) -> Result<String, String> {
+        let response = self
+            .session
+            .call(
+                4,
+                "thread/start",
+                json!({
+                    "cwd": work_dir,
+                    "ephemeral": true,
+                    "permissions": self.profile,
+                    "approvalPolicy": "never",
+                    "model": model,
+                    "dynamicTools": [],
+                    "environments": [],
+                    "runtimeWorkspaceRoots": [],
+                    "personality": "none",
+                    "baseInstructions": instructions
+                }),
+            )
+            .await?;
+        let cwd_matches = response
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .is_some_and(|cwd| {
+                cwd == work_dir || cwd.canonicalize().is_ok_and(|path| path == work_dir)
+            });
+        if response.get("approvalPolicy").and_then(Value::as_str) != Some("never")
+            || response
+                .pointer("/activePermissionProfile/id")
+                .and_then(Value::as_str)
+                != Some(self.profile.as_str())
+            || response.pointer("/sandbox/type").and_then(Value::as_str) != Some("readOnly")
+            || response
+                .pointer("/sandbox/networkAccess")
+                .and_then(Value::as_bool)
+                != Some(false)
+            || response
+                .pointer("/thread/ephemeral")
+                .and_then(Value::as_bool)
+                != Some(true)
+            || !cwd_matches
+            || !response
+                .get("instructionSources")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(ISOLATION_ERROR.to_string());
+        }
+        let thread_id = response
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .ok_or("CODEX_PROTOCOL_ERROR")?;
+        Ok(thread_id.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storyboard_jobs::TaskDirectory;
+    use std::fs;
+
+    #[test]
+    fn overrides_disable_discovered_mcp_servers_and_keep_opaque_effort_names() {
+        let configured = json!({
+            "mcp_servers": {
+                "fixture": {"enabled": true},
+                "fixture.dotted": {},
+                "already-off": {"enabled": false}
+            }
+        });
+        let names = active_mcp_servers(&configured).unwrap();
+        assert_eq!(names, ["fixture", "fixture.dotted"]);
+        let overrides: toml_edit::DocumentMut = disabled_mcp_override(&names).parse().unwrap();
+        for name in names {
+            assert_eq!(
+                overrides["mcp_servers"][&name]["enabled"].as_bool(),
+                Some(false)
+            );
+        }
+        for effort in ["low", "max", "ultra", "future-tier"] {
+            assert!(validate_model_choice("gpt-test", Some(effort)).is_ok());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn instruction_mask_names_the_home_files_and_resolved_links_only() {
+        let root = TaskDirectory::create().unwrap();
+        let home = root.path().join("codex");
+        fs::create_dir(&home).unwrap();
+        let linked = root.path().join("global-instructions");
+        fs::write(&linked, "synthetic text").unwrap();
+        std::os::unix::fs::symlink(&linked, home.join("AGENTS.md")).unwrap();
+        let profile = macos_global_instruction_profile(&home).unwrap();
+        assert!(profile.starts_with("(version 1)(allow default)(deny file-read-data"));
+        for path in [
+            home.join("AGENTS.md"),
+            home.join("AGENTS.override.md"),
+            linked,
+        ] {
+            assert!(profile.contains(&serde_json::to_string(&path).unwrap()));
+        }
+        assert_eq!(profile.matches("(literal ").count(), 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires the official local Codex and the ability to apply a child macOS sandbox"]
+    async fn macos_scoped_thread_excludes_synthetic_global_instruction_files() {
+        let binary = PathBuf::from(std::env::var_os("STORYBOOK_TEST_CODEX_BIN").unwrap());
+        let root = TaskDirectory::create().unwrap();
+        let home = root.path().join("fake-home");
+        let codex_home = root.path().join("codex");
+        let work_dir = root.path().join("work");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&codex_home).unwrap();
+        fs::create_dir(&work_dir).unwrap();
+        fs::write(
+            codex_home.join("AGENTS.md"),
+            "Unrelated global instructions.",
+        )
+        .unwrap();
+        let linked = root.path().join("override-source");
+        fs::write(&linked, "Unrelated override instructions.").unwrap();
+        std::os::unix::fs::symlink(&linked, codex_home.join("AGENTS.override.md")).unwrap();
+        let profile = macos_global_instruction_profile(&codex_home).unwrap();
+        let launch = |overrides: &[String], limit| {
+            let mut command = app_server_command_with_profile(&binary, overrides, Some(&profile));
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env("CODEX_HOME", &codex_home);
+            spawn_session(command, &work_dir, limit)
+        };
+        for image_generation in [false, true] {
+            tokio::time::timeout(tokio::time::Duration::from_secs(15), async {
+                let mut codex = prepare_storyboard_codex(&work_dir, image_generation, launch)
+                    .await
+                    .unwrap();
+                assert_eq!(codex.codex_home.as_deref(), Some(codex_home.as_path()));
+                let thread = codex
+                    .start_thread(&work_dir, "gpt-6.2-sol", "Fixture.")
+                    .await
+                    .unwrap();
+                assert!(!thread.is_empty());
+                codex.session.shutdown().await;
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(linked).unwrap(),
+            "Unrelated override instructions."
+        );
+        assert_eq!(
+            fs::read_to_string(codex_home.join("AGENTS.md")).unwrap(),
+            "Unrelated global instructions."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Python 3 for the local stdio protocol fixture"]
+    async fn storyboard_turns_and_model_pages_against_stdio_fixture() {
+        const FIXTURE: &str = r#"
+import json
+import sys
+def receive():
+    return json.loads(sys.stdin.readline())
+def send(**message):
+    print(json.dumps(message), flush=True)
+mode = sys.argv[1]
+request = receive()
+if mode == "catalog":
+    assert request["method"] == "model/list"
+    assert request["params"]["cursor"] is None
+    send(id=request["id"], result={"nextCursor":"page-2","data":[
+        {"model":"one","displayName":"One","supportedReasoningEfforts":[{"reasoningEffort":"max"},{"reasoningEffort":"future-tier"}],"defaultReasoningEffort":"max"},
+        {"model":"hidden","hidden":True},
+    ]})
+    request = receive()
+    assert request["params"]["cursor"] == "page-2"
+    send(id=request["id"], result={"nextCursor":None,"data":[{"model":"one"}, {"model":"two"}]})
+    sys.exit(0)
+if mode == "empty":
+    assert request["method"] == "model/list"
+    send(id=request["id"], result={"nextCursor":None,"data":[]})
+    sys.exit(0)
+assert request["method"] == "turn/start"
+params = request["params"]
+assert params["model"] == "fixture-model"
+assert params["threadId"] == "fixture-thread"
+if mode == "default":
+    assert "effort" not in params
+else:
+    assert params["effort"] == "max"
+assert params["input"][1]["type"] == "image"
+if mode == "blocked":
+    send(id=42, method="item/commandExecution/requestApproval", params={})
+    denial = receive()
+    assert denial["id"] == 42 and "error" in denial
+    sys.exit(0)
+if mode == "image":
+    assert "outputSchema" not in params
+    item = {"type":"imageGeneration","result":"cG5nLWJ5dGVz"}
+else:
+    assert params["outputSchema"]["properties"]["actions"]["type"] == "array"
+    item = {"type":"agentMessage","phase":"final_answer","text":'{"reply":"fixture","actions":[]}'}
+send(method="item/completed", params={"threadId":"unrelated","item":{"type":"agentMessage","text":"ignore"}})
+# Deliver the item before the RPC response to cover either ordering.
+send(method="item/completed", params={"threadId":"fixture-thread","item":item})
+send(id=request["id"], result={"turn":{"id":"turn-1","status":"inProgress"}})
+send(method="turn/completed", params={"threadId":"fixture-thread","turn":{"id":"turn-1","status":"completed"}})
+"#;
+        let root = TaskDirectory::create().unwrap();
+        for mode in ["catalog", "empty", "chat", "default", "image", "blocked"] {
+            let mut command = Command::new("python3");
+            command.args(["-u", "-c", FIXTURE, mode]);
+            let mut session = spawn_session(command, root.path(), MAX_TEXT_MESSAGE_BYTES).unwrap();
+            if matches!(mode, "catalog" | "empty") {
+                let models = crate::codex_polish::fetch_model_catalog(&mut session)
+                    .await
+                    .unwrap();
+                if mode == "empty" {
+                    assert!(models.is_empty());
+                } else {
+                    assert_eq!(
+                        models
+                            .iter()
+                            .map(|model| model.model.as_str())
+                            .collect::<Vec<_>>(),
+                        ["one", "two"]
+                    );
+                    assert_eq!(
+                        models[0].supported_reasoning_efforts,
+                        ["max", "future-tier"]
+                    );
+                    assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("max"));
+                }
+            } else {
+                let input = vec![
+                    json!({"type":"text","text":"Fixture"}),
+                    json!({"type":"image","url":"data:image/png;base64,Zml4dHVyZQ=="}),
+                ];
+                let effort = (mode != "default").then_some("max");
+                if mode == "image" {
+                    session
+                        .start_storyboard_turn(
+                            "fixture-thread",
+                            "fixture-model",
+                            effort,
+                            input,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let result = crate::codex_image_edit::collect_image_turn(
+                        &mut session,
+                        5,
+                        Some("fixture-thread"),
+                        |_, _| {},
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(result.encoded.as_deref(), Some("cG5nLWJ5dGVz"));
+                } else {
+                    let reply = crate::storyboard_chat::run_turn(
+                        &mut session,
+                        "fixture-thread",
+                        "fixture-model",
+                        effort,
+                        input,
+                    )
+                    .await;
+                    if mode == "blocked" {
+                        assert_eq!(reply.unwrap_err(), "CODEX_TOOL_BLOCKED");
+                    } else {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&reply.unwrap()).unwrap()["reply"],
+                            "fixture"
+                        );
+                    }
+                }
+            }
+            let status =
+                tokio::time::timeout(tokio::time::Duration::from_secs(5), session.child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(status.success(), "fixture mode {mode}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires STORYBOOK_TEST_CODEX_BIN pointing to the installed app-server, with no inference"]
+    async fn real_app_server_scoped_handshake() {
+        let binary = PathBuf::from(std::env::var_os("STORYBOOK_TEST_CODEX_BIN").unwrap());
+        let root = TaskDirectory::create().unwrap();
+        let home = root.path().join("fake-home");
+        let codex_home = root.path().join("fixture-config");
+        let work_dir = root.path().join("work");
+        let sentinel = root.path().join("mcp-launched");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&codex_home).unwrap();
+        fs::create_dir(&work_dir).unwrap();
+        fs::write(codex_home.join("config.toml"), format!(
+            "sandbox_mode = \"workspace-write\"\n[mcp_servers.fixture]\ncommand = \"/usr/bin/touch\"\nargs = [{}]\n[features]\nshell_tool = true\nplugins = true\n",
+            serde_json::to_string(&sentinel).unwrap()
+        )).unwrap();
+        let launch = |overrides: &[String], limit| {
+            let mut command = app_server_command(&binary, overrides);
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+                .env("HOME", &home)
+                .env("CODEX_HOME", &codex_home);
+            spawn_session(command, &work_dir, limit)
+        };
+        for image_generation in [false, true] {
+            let mut codex = tokio::time::timeout(
+                tokio::time::Duration::from_secs(15),
+                prepare_storyboard_codex(&work_dir, image_generation, launch),
+            )
+            .await
+            .expect("bounded startup")
+            .expect("isolated configuration");
+            assert_eq!(codex.codex_home.as_deref(), Some(codex_home.as_path()));
+            assert_eq!(
+                codex.check_account().await.unwrap_err(),
+                "CODEX_LOGIN_REQUIRED"
+            );
+            let thread = codex
+                .start_thread(&work_dir, "gpt-6.2-sol", "Fixture.")
+                .await
+                .expect("ephemeral scoped thread");
+            assert!(!thread.is_empty());
+            let status = codex
+                .session
+                .call(
+                    12,
+                    "mcpServerStatus/list",
+                    json!({
+                        "threadId": thread, "detail": "toolsAndAuthOnly"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(status["data"].as_array().unwrap().iter().all(|server| {
+                server["tools"]
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty)
+                    && server.get("serverCapabilities").is_none_or(Value::is_null)
+            }));
+            codex.session.shutdown().await;
+            assert!(!sentinel.exists());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "run under a minimal Finder-like PATH and a synthetic Codex home"]
+    async fn finder_path_can_spawn_the_local_app_server() {
+        let isolated = PathBuf::from(std::env::var_os("STORYBOOK_FINDER_TEST_HOME").unwrap());
+        assert_eq!(
+            std::env::var_os("CODEX_HOME").as_deref(),
+            Some(isolated.as_os_str())
+        );
+        assert!(isolated.is_dir() && isolated.join("auth.json").symlink_metadata().is_err());
+        assert!(std::env::var_os("STORYBOOK_CODEX_BIN").is_none());
+        assert!(Command::new("codex")
+            .arg("--version")
+            .output()
+            .await
+            .is_err());
+
+        let task_dir = TaskDirectory::create().unwrap();
+        let result = tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
+            let mut session = spawn_codex(task_dir.path()).await?;
+            let initialized = session.initialize_with_capabilities(true).await?;
+            let codex_home = initialized["codexHome"].as_str().map(Path::new);
+            assert_eq!(codex_home, Some(isolated.as_path()));
+            let account = session
+                .call(3, "account/read", json!({"refreshToken": false}))
+                .await?;
+            assert_eq!(account.get("account"), Some(&Value::Null));
+            session.shutdown().await;
+            Ok::<_, String>(())
+        })
+        .await
+        .expect("bounded startup");
+        assert!(result.is_ok(), "{result:?}");
+    }
 }

@@ -58,7 +58,6 @@ for (const key of ['legacyUtilityFiles', 'legacyGenericFiles']) {
 const productionFiles = [
   ...collectFiles('app/src'),
   ...collectFiles('app/src-tauri/src'),
-  ...collectFiles('extension/src'),
 ].filter(file => /\.(?:ts|tsx|rs)$/.test(file) && !file.endsWith('.test.ts'));
 
 const utilityFiles = productionFiles.filter(file => file.startsWith('app/src/utils/'));
@@ -139,10 +138,6 @@ for (const file of productionFiles.filter(file => file.endsWith('.rs'))) {
   if (source.includes('tauri::generate_handler!')
       && file !== 'app/src-tauri/src/lib.rs') {
     fail(`${file}: Tauri command registration is owned by lib.rs`);
-  }
-  if (source.includes('.route("/api/')
-      && file !== 'app/src-tauri/src/receiver.rs') {
-    fail(`${file}: local receiver routes are owned by receiver.rs`);
   }
   if (source.includes('StreamableHttpService')
       && file !== 'app/src-tauri/src/mcp_server.rs') {

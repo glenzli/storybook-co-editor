@@ -1,14 +1,14 @@
 import { TextDesignDialog } from './components/ai/TextDesignDialog';
 import { candidatePatch } from './text-design/candidates';
 import { version as appVersion } from '../package.json';
-import { useEffect, useState, useMemo, useRef, useCallback } from 'react';
+import { useEffect, useState, useMemo, useRef, useCallback, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { DragEndEvent } from '@dnd-kit/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { writeImage } from '@tauri-apps/plugin-clipboard-manager';
 import { Image as TauriImage } from '@tauri-apps/api/image';
-import { Image as ImageIcon, Info, XOctagon, RefreshCw, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, Info, XOctagon, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
@@ -24,19 +24,18 @@ import {
   routeProjectLanguageUpdates,
   type ProjectLanguageSeed,
   updateProjectLanguage,
+  updateProjectLanguageScript,
 } from './project/languages';
 import { ProImage } from './components/ProImage';
-import { arrayMove } from '@dnd-kit/sortable';
 import { createLogger } from './utils/logger';
 import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
 import { LeftSidebar } from './components/LeftSidebar';
-import { RightSidebar } from './components/RightSidebar';
+import { RightSidebar, type RightSidebarTab } from './components/RightSidebar';
 import { PageImageContextMenu, type PageImageMenuTarget } from './components/PageImageContextMenu';
 import { AiIntegrationDialog } from './components/ai/AiIntegrationDialog';
 import { CodexImageDialog, type CodexImageRequest } from './components/ai/CodexImageDialog';
 import { useAiSettings } from './components/ai/aiSettings';
-import { useCodexAvailability } from './components/ai/codexModels';
 import { waitForProjectFonts } from './utils/fonts';
 import { StoryTextOverlay } from './components/StoryTextOverlay';
 import {
@@ -59,15 +58,24 @@ import type { ElectronicPdfExportSecrets } from './utils/electronicPdfSettings';
 import { writeElectronicPdf } from './utils/pdfExportFinalizer';
 import { getPublicationLanguage, localizeAppError } from './i18n';
 import {
-  createMoveMapping,
-  remapMovedIndex,
-  remapPageIndexedState,
-  type PageIndexMapping,
+  deletePage,
+  getFrontMatterPageCount,
+  hasPlannedPages,
+  insertPages,
+  insertStoryPage,
+  movePage,
 } from './editor/pageCollection';
-import { usePluginReceive, type SavedImageEvent } from './editor/usePluginReceive';
 import { planImageImport, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport } from './editor/useLocalImageImport';
-import { subscribeExternalProjectUpdates } from './project/externalUpdates';
+import { getStoryboard, isStoryPlaceholder, newStoryPageId } from './project/storyboard';
+import { reconcileExternalProject } from './project/reconcile';
+import { useStudioBridge } from './storyboard/useStudioBridge';
+import type { StudioActivity } from './storyboard/contract';
+import { workspaceImageUrl } from './storyboard/preview';
+import { loadPreviewImage } from './editor/imagePreview';
+import { StudioDock } from './components/studio/StudioDock';
+import { StudioBlankPage, type StudioBlankPageProps } from './components/studio/StudioBlankPage';
+import { useStudioModels } from './components/studio/studioModels';
 import { getElectronicStoryPageCount, setPagePrintOnly } from './project/pageSettings';
 import {
   exportWebPublication,
@@ -84,18 +92,48 @@ export default function EditorScreen() {
     setEnabled: setAiEnabled,
     setProvider: setAiProvider,
   } = useAiSettings();
-  const isCodexAvailable = useCodexAvailability(
-    aiSettings.enabled && aiSettings.provider === 'codex',
-  );
-  const isAiAvailable = aiSettings.enabled && isCodexAvailable;
-  const { activeWorkspaceId, projectState, updateProjectState, appendSourceUrlMap, saveProject, saveProjectAs, closeProject, currentProjectPath, isDirty, undo, redo, canUndo, canRedo, isSaving, saveProgress } = useProject();
-  const [images, setImages] = useState<string[]>([]);
-  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  
-  // Trash & Project State
+  const studioEnabled = aiSettings.enabled && aiSettings.provider === 'codex';
+  const models = useStudioModels(studioEnabled);
+  const isAiAvailable = studioEnabled && models.catalog.length > 0;
+  const {
+    activeWorkspaceId, projectState, getProjectSnapshot, updateProjectState,
+    saveProject, saveProjectAs, closeProject, currentProjectPath, isDirty,
+    undo, redo, canUndo, canRedo, isSaving, saveProgress,
+  } = useProject();
+  const images = useMemo(() => projectState?.visible_images.map(workspaceImageUrl) || [], [projectState?.visible_images]);
+  const trashedImages = useMemo(() => projectState?.trashed_images.map(workspaceImageUrl) || [], [projectState?.trashed_images]);
+  const pageIds = useMemo(() => projectState ? getStoryboard(projectState).page_ids : [], [projectState]);
+  const [selection, setSelection] = useState<{ workspaceId: string; pageId: string | null } | null>(null);
+  const selectionRef = useRef<typeof selection>(null);
+  const selectedPageId = selection?.workspaceId === activeWorkspaceId && (selection.pageId === null || pageIds.includes(selection.pageId))
+    ? selection.pageId : pageIds[0] ?? null;
+  const selectedIdx = selectedPageId === null ? null : pageIds.indexOf(selectedPageId);
+  const getSelectedPageId = useCallback((state: ProjectState) => {
+    const current = selectionRef.current;
+    const ids = getStoryboard(state).page_ids;
+    if (current && current.workspaceId === getProjectSnapshot()?.workspace_id
+        && (current.pageId === null || ids.includes(current.pageId))) return current.pageId;
+    return ids[0] ?? null;
+  }, [getProjectSnapshot]);
+  const selectPageId = useCallback((pageId: string | null) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || (pageId !== null && !getStoryboard(snapshot.state).page_ids.includes(pageId))) return;
+    const next = { workspaceId: snapshot.workspace_id, pageId };
+    selectionRef.current = next;
+    setSelection(next);
+  }, [getProjectSnapshot]);
+  const setSelectedIdx = useCallback((update: SetStateAction<number | null>) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const ids = getStoryboard(snapshot.state).page_ids;
+    const currentId = getSelectedPageId(snapshot.state);
+    const previous = currentId === null ? null : ids.indexOf(currentId);
+    const index = typeof update === 'function' ? update(previous) : update;
+    if (index === null || ids[index]) selectPageId(index === null ? null : ids[index]);
+  }, [getProjectSnapshot, getSelectedPageId, selectPageId]);
+
   const [showTrashModal, setShowTrashModal] = useState(false);
-  const [trashedImages, setTrashedImages] = useState<string[]>([]);
-  const [isLoaded, setIsLoaded] = useState(false);
+  const isLoaded = projectState !== null;
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [activeContentLanguage, setActiveContentLanguage] = useState(DEFAULT_PROJECT_LANGUAGE);
   
@@ -117,6 +155,20 @@ export default function EditorScreen() {
 
   // Tabs
   const [activeTab, setActiveTab] = useState<'edit' | 'print'>('edit');
+  const [rightPane, setRightPane] = useState({ workspaceId: activeWorkspaceId, tab: 'script' as RightSidebarTab, composer: 0, manuscript: 0 });
+  const { tab: rightTab } = rightPane;
+  if (rightPane.workspaceId !== activeWorkspaceId) {
+    setRightPane({ workspaceId: activeWorkspaceId, tab: 'script', composer: 0, manuscript: 0 });
+  }
+  const [studioActivity, setStudioActivity] = useState<StudioActivity>('idle');
+  const selectRightTab = useCallback((tab: RightSidebarTab) => {
+    setRightPane(previous => previous.tab === tab ? previous : { ...previous, tab });
+  }, []);
+  const openConversation = useCallback((target: 'composer' | 'manuscript') => {
+    setActiveTab('edit');
+    setIsRightOpen(true);
+    setRightPane(previous => ({ ...previous, tab: 'conversation', [target]: previous[target] + 1 }));
+  }, []);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
   const [webPublicationProgress, setWebPublicationProgress] = useState<PublicationExportProgress | null>(null);
   const [isElectronicPdfExportOpen, setIsElectronicPdfExportOpen] = useState(false);
@@ -162,27 +214,47 @@ export default function EditorScreen() {
   const globalScript = activeProjectState?.global_script || '';
 
   const updateActiveProjectState = useCallback((updates: Partial<ProjectState>) => {
-    if (!projectState) return;
-    updateProjectState(routeProjectLanguageUpdates(projectState, resolvedContentLanguage, updates));
-  }, [projectState, resolvedContentLanguage, updateProjectState]);
+    if (!activeWorkspaceId || !projectState || getProjectSnapshot()?.workspace_id !== activeWorkspaceId) return;
+    const patch = routeProjectLanguageUpdates(projectState, resolvedContentLanguage, updates);
+    const draft = { ...projectState, ...patch };
+    updateProjectState(current => current === projectState
+      ? patch : reconcileExternalProject(projectState, draft, current).state, { workspaceId: activeWorkspaceId });
+  }, [activeWorkspaceId, getProjectSnapshot, projectState, resolvedContentLanguage, updateProjectState]);
 
-  const setGlobalScript = useCallback((script: string) => {
-    if (!projectState) return;
-    updateProjectState(updateProjectLanguage(projectState, resolvedContentLanguage, { script }));
-  }, [projectState, resolvedContentLanguage, updateProjectState]);
+  const setGlobalScript = useCallback((script: string, expectedScript?: string): boolean => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return false;
+    const patch = updateProjectLanguageScript(snapshot.state, resolvedContentLanguage, script, expectedScript);
+    if (!patch) return false;
+    updateProjectState(patch, { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
+    return true;
+  }, [activeWorkspaceId, getProjectSnapshot, resolvedContentLanguage, updateProjectState]);
 
   const handleAddContentLanguage = useCallback((language: string, seed?: ProjectLanguageSeed) => {
-    if (!projectState) return;
-    updateProjectState(addProjectLanguage(projectState, language, seed));
+    if (!activeWorkspaceId) return;
+    updateProjectState(current => {
+      const inheritsTitle = !seed && hasPlannedPages(current) && getFrontMatterPageCount(current) === 2;
+      return addProjectLanguage(current, language, inheritsTitle ? { script: '[Cover]\n\n[Title]\n' } : seed);
+    }, { workspaceId: activeWorkspaceId });
     setActiveContentLanguage(language);
-  }, [projectState, updateProjectState]);
+  }, [activeWorkspaceId, updateProjectState]);
 
   const handleRemoveContentLanguage = useCallback((language: string) => {
-    if (!projectState || contentLanguages.length <= 1) return;
+    if (!activeWorkspaceId || contentLanguages.length <= 1) return;
     const remaining = contentLanguages.filter(tag => tag !== language);
-    updateProjectState(removeProjectLanguage(projectState, language));
+    updateProjectState(current => removeProjectLanguage(current, language), { workspaceId: activeWorkspaceId });
     setActiveContentLanguage(remaining[0] || defaultContentLanguage);
-  }, [contentLanguages, defaultContentLanguage, projectState, updateProjectState]);
+  }, [activeWorkspaceId, contentLanguages, defaultContentLanguage, updateProjectState]);
+
+  const studio = useStudioBridge({
+    workspaceId: activeWorkspaceId,
+    language: resolvedContentLanguage,
+    aiAvailable: isAiAvailable,
+    getProjectSnapshot,
+    getSelectedPageId,
+    selectPageId,
+    updateProjectState,
+  });
 
   useEffect(() => {
     const root = window.document.documentElement;
@@ -203,117 +275,64 @@ export default function EditorScreen() {
     waitForProjectFonts(projectState).catch(e => logger.warn("Failed to preload project fonts", e));
   }, [projectState]);
 
+  const initializedWorkspace = useRef<string | null>(null);
   useEffect(() => {
-    if (projectState) {
-        const initialLanguage = getDefaultProjectLanguage(projectState);
-        setActiveContentLanguage(initialLanguage);
-        const urls = projectState.visible_images.map((f: string) => f.startsWith('blank://') ? f : `http://127.0.0.1:14320/images/${f}`);
-        const trashUrls = projectState.trashed_images.map((f: string) => f.startsWith('blank://') ? f : `http://127.0.0.1:14320/images/${f}`);
-        setImages(urls);
-        setTrashedImages(trashUrls);
-        if (!getProjectLanguage(projectState, initialLanguage).script && projectState.visible_images.length === 0) {
-            updateProjectState(updateProjectLanguage(projectState, initialLanguage, { script: defaultScript }));
-        }
-        if (urls.length > 0 && selectedIdx === null) setSelectedIdx(0);
-        setIsLoaded(true);
-        
-        // Auto-detect canvas size from first image if still at default
-        if (urls.length > 0 && projectState.canvas_width === 1024 && projectState.canvas_height === 1024) {
-            const img = new Image();
-            img.onload = () => {
-                if (img.naturalWidth !== 1024 || img.naturalHeight !== 1024) {
-                    updateProjectState({ canvas_width: img.naturalWidth, canvas_height: img.naturalHeight });
-                }
-            };
-            img.src = urls[0];
-        }
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || initializedWorkspace.current === activeWorkspaceId) return;
+    initializedWorkspace.current = activeWorkspaceId;
+    const state = snapshot.state;
+    const language = getDefaultProjectLanguage(state);
+    setActiveContentLanguage(language);
+    if (!getProjectLanguage(state, language).script && state.visible_images.length === 0 && !state.storyboard?.source) {
+      updateProjectState(current => updateProjectLanguage(current, language, { script: defaultScript }), { workspaceId: activeWorkspaceId });
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeWorkspaceId]); // Run once when workspace changes
+  }, [activeWorkspaceId, defaultScript, getProjectSnapshot, updateProjectState]);
 
   useEffect(() => {
-    if (!contentLanguages.includes(activeContentLanguage)) {
-      setActiveContentLanguage(defaultContentLanguage);
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
+    const state = snapshot.state;
+    const first = state.visible_images[0];
+    if (first && !first.startsWith('blank://') && state.canvas_width === 1024 && state.canvas_height === 1024) {
+      return loadPreviewImage(workspaceImageUrl(first), image => {
+        if (getProjectSnapshot()?.workspace_id !== activeWorkspaceId || image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
+        updateProjectState(current => current.visible_images[0] === first
+          && current.canvas_width === 1024 && current.canvas_height === 1024
+          ? { canvas_width: image.naturalWidth, canvas_height: image.naturalHeight } : {}, { workspaceId: activeWorkspaceId });
+      });
     }
-  }, [activeContentLanguage, contentLanguages, defaultContentLanguage]);
+  }, [activeWorkspaceId, getProjectSnapshot, updateProjectState]);
 
-  useEffect(() => subscribeExternalProjectUpdates(update => {
-    if (update.workspace_id !== activeWorkspaceId) return;
-    const urls = update.state.visible_images.map(filename => (
-      filename.startsWith('blank://') ? filename : `http://127.0.0.1:14320/images/${filename}`
-    ));
-    const trashUrls = update.state.trashed_images.map(filename => (
-      filename.startsWith('blank://') ? filename : `http://127.0.0.1:14320/images/${filename}`
-    ));
-    setImages(urls);
-    setTrashedImages(trashUrls);
-    setSelectedIdx(current => {
-      if (urls.length === 0) return null;
-      if (current === null) return 0;
-      return Math.min(current, urls.length - 1);
-    });
-  }), [activeWorkspaceId]);
-
-  // Sync project state
+  const selectedImageUrl = selectedIdx === null ? null : images[selectedIdx] || null;
   useEffect(() => {
-      if (!isLoaded) return;
-      const tid = setTimeout(() => {
-        updateProjectState({
-            visible_images: images.map(url => url.startsWith('blank://') ? url : url.split('/').pop()!),
-            trashed_images: trashedImages.map(url => url.startsWith('blank://') ? url : url.split('/').pop()!),
+    setImgMeta(null);
+    if (!selectedImageUrl || selectedImageUrl.startsWith('blank://')) return;
+    const controller = new AbortController();
+    let cancelImage: (() => void) | undefined;
+    void fetch(selectedImageUrl, { method: 'HEAD', signal: controller.signal })
+      .then(response => {
+        if (controller.signal.aborted) return;
+        const bytes = Number(response.headers.get('content-length'));
+        cancelImage = loadPreviewImage(selectedImageUrl, image => {
+          const sizeMB = bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : '';
+          setImgMeta({ width: image.naturalWidth, height: image.naturalHeight, sizeMB });
         });
-      }, 500);
-      return () => clearTimeout(tid);
-  }, [images, trashedImages, isLoaded, updateProjectState]);
+      }).catch(() => {});
+    return () => { controller.abort(); cancelImage?.(); };
+  }, [selectedImageUrl]);
 
-  // Load Image Metadata when selectedIdx changes
   useEffect(() => {
-    if (selectedIdx === null || !images[selectedIdx]) {
-        setImgMeta(null);
-        return;
-    }
-    const url = images[selectedIdx];
-    
-    // Fetch size using HEAD request
-    fetch(url, { method: 'HEAD' })
-      .then(res => {
-          const length = res.headers.get('content-length');
-          let sizeMB = "Unknown";
-          if (length) {
-              sizeMB = (parseInt(length) / (1024 * 1024)).toFixed(2) + " MB";
-          }
-          
-          // Fetch dimensions using Image object
-          const img = new Image();
-          img.onload = () => {
-              setImgMeta({ width: img.naturalWidth, height: img.naturalHeight, sizeMB });
-          };
-          img.src = url;
-      })
-      .catch(() => setImgMeta(null));
-  }, [selectedIdx, images]);
-
-  // Extract dominant colors from current image
-  useEffect(() => {
-    if (selectedIdx === null || !images[selectedIdx]) {
-      setExtractedColors([]);
-      return;
-    }
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    setExtractedColors([]);
+    if (!selectedImageUrl || selectedImageUrl.startsWith('blank://')) return;
+    return loadPreviewImage(selectedImageUrl, image => {
       try {
-        const palette = getPaletteSync(img, { colorCount: 8 });
-        if (palette) {
-          const hexColors = palette.map(c => c.hex());
-          setExtractedColors([...new Set(hexColors)]);
-        }
+        const palette = getPaletteSync(image, { colorCount: 8 });
+        if (palette) setExtractedColors([...new Set(palette.map(color => color.hex()))]);
       } catch {
         setExtractedColors([]);
       }
-    };
-    img.src = images[selectedIdx];
-  }, [selectedIdx, images]);
+    });
+  }, [selectedImageUrl]);
 
   const parsedStory = useMemo(() => parseStoryScript(globalScript), [globalScript]);
   const parsedAuthor = parsedStory.author;
@@ -336,6 +355,19 @@ export default function EditorScreen() {
 
   const [textDesign, setTextDesign] = useState<{ page: import('./utils/storyPageRenderer').StoryPage; key: string } | null>(null);
   const selectedPage = selectedIdx !== null ? storyPages[selectedIdx] : undefined;
+  const storyPlaceholders = useMemo(() => {
+    const result: Record<number, StudioBlankPageProps> = {};
+    if (!projectState) return result;
+    const scenes = projectState.storyboard?.scenes;
+    for (const page of storyPages) {
+      if (!isStoryPlaceholder(page.image.source)) continue;
+      const label = page.role === 'cover' ? t('studio.cover') : page.role === 'title' ? t('studio.titlePage')
+        : t('studio.page', { number: page.index - Number(parsedStory.hasTitle) });
+      result[page.index] = { label, text: parsedStory.pageText.get(page.index) || '', scene: scenes?.[pageIds[page.index]] || '' };
+    }
+    return result;
+  }, [pageIds, parsedStory, projectState, storyPages, t]);
+  const selectedPlaceholder = selectedIdx === null ? undefined : storyPlaceholders[selectedIdx];
   const textDesignKey = JSON.stringify([activeWorkspaceId, resolvedContentLanguage, selectedPage]);
   const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main')?.text || '';
 
@@ -353,8 +385,7 @@ export default function EditorScreen() {
       const padB = parseFloat(style.paddingBottom) || 0;
       const availW = viewportRef.current.clientWidth - padL - padR;
       const availH = viewportRef.current.clientHeight - padT - padB;
-      const S = Math.min(availW / canvasW, availH / canvasH);
-      setCanvasScale(S);
+      if (availW > 0 && availH > 0) setCanvasScale(Math.min(availW / canvasW, availH / canvasH));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -410,37 +441,35 @@ export default function EditorScreen() {
   }, [selectedIdx, currentText, parsedAuthor, canvasW, canvasH, activeProjectState?.cover_text_settings?.font_size, activeProjectState?.inner_text_settings?.font_size, activeProjectState?.author_text_settings?.font_size]);
 
 
-  const shiftProjectDictionaries = useCallback((mapping: PageIndexMapping, numItems: number) => {
-    if (!projectState) return;
-    updateProjectState(remapPageIndexedState(projectState, numItems, mapping));
-  }, [projectState, updateProjectState]);
+  const warnAboutFrontMatter = useCallback(() => alert(t('studio.frontMatterFixed', {
+    defaultValue: 'The cover and title page stay before the story. You can edit their text or replace their artwork.',
+  })), [t]);
 
-  const movePage = useCallback((from: number, to: number) => {
-    setImages(items => {
-      if (from < 0 || to < 0 || from >= items.length || to >= items.length || from === to) {
-        return items;
-      }
-      const mapping = createMoveMapping(from, to);
-      setSelectedIdx(previous => previous === null ? null : remapMovedIndex(previous, from, to));
-      shiftProjectDictionaries(mapping, items.length);
-      return arrayMove(items, from, to);
-    });
-  }, [shiftProjectDictionaries]);
+  const movePageById = useCallback((movingId: string, targetId: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const state = snapshot.state;
+    const ids = getStoryboard(state).page_ids;
+    const from = ids.indexOf(movingId);
+    const to = ids.indexOf(targetId);
+    if (from >= 0 && to >= 0 && from !== to && hasPlannedPages(state) && from < getFrontMatterPageCount(state)) {
+      warnAboutFrontMatter();
+      return;
+    }
+    updateProjectState(movePage(state, from, to), { workspaceId: snapshot.workspace_id });
+  }, [getProjectSnapshot, updateProjectState, warnAboutFrontMatter]);
 
   const handleDragEnd = useCallback((event: DragEndEvent) => {
-    if (!event.over || event.active.id === event.over.id) return;
-    const from = images.indexOf(String(event.active.id));
-    const to = images.indexOf(String(event.over.id));
-    movePage(from, to);
-  }, [images, movePage]);
+    if (event.over && event.active.id !== event.over.id) movePageById(String(event.active.id), String(event.over.id));
+  }, [movePageById]);
 
   const handleMoveToTop = useCallback((index: number) => {
-    movePage(index, 0);
-  }, [movePage]);
+    if (pageIds[index]) movePageById(pageIds[index], pageIds[0]);
+  }, [movePageById, pageIds]);
 
   const handleMoveToBottom = useCallback((index: number) => {
-    movePage(index, images.length - 1);
-  }, [images.length, movePage]);
+    if (pageIds[index]) movePageById(pageIds[index], pageIds[pageIds.length - 1]);
+  }, [movePageById, pageIds]);
 
   const performElectronicPdfExport = useCallback(async (
     electronicPdfSettings: ElectronicPdfSettings,
@@ -450,9 +479,6 @@ export default function EditorScreen() {
 
     const exportState: ProjectState = {
       ...activeProjectState,
-      visible_images: images.map(source => (
-        source.startsWith('blank://') ? source : source.split('/').pop()!
-      )),
       electronic_pdf_settings: electronicPdfSettings,
     };
 
@@ -479,7 +505,7 @@ export default function EditorScreen() {
     } finally {
       setElectronicPdfProgress(null);
     }
-  }, [activeProjectState, electronicPdfProgress, images, t, webPublicationProgress]);
+  }, [activeProjectState, electronicPdfProgress, t, webPublicationProgress]);
 
   const requestPublicationExport = useCallback((exportAction: () => void) => {
     if (!activeProjectState) return;
@@ -500,12 +526,7 @@ export default function EditorScreen() {
     if (!projectState || isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress) return;
     requestPublicationExport(() => {
       void (async () => {
-        const exportState: ProjectState = {
-          ...projectState,
-          visible_images: images.map(source => (
-            source.startsWith('blank://') ? source : source.split('/').pop()!
-          )),
-        };
+        const exportState = projectState;
         const pageCount = getWebPublicationPageCount(exportState);
         if (pageCount === 0) {
           alert(t('export.noPages'));
@@ -603,122 +624,52 @@ export default function EditorScreen() {
       }
   }, [t]);
 
-  const handleDelete = useCallback((idToRemove: string) => {
-      setTrashedImages(prev => {
-          if (idToRemove.startsWith('blank://')) return prev;
-          if (!prev.includes(idToRemove)) return [...prev, idToRemove];
-          return prev;
-      });
-      
-      setImages(prev => {
-          const idx = prev.indexOf(idToRemove);
-          const next = prev.filter(url => url !== idToRemove);
-          
-          setSelectedIdx(currentSelectedIdx => {
-              if (currentSelectedIdx === idx) {
-                  return next.length > 0 ? 0 : null;
-              } else if (currentSelectedIdx !== null && currentSelectedIdx > idx) {
-                  return currentSelectedIdx - 1;
-              }
-              return currentSelectedIdx;
-          });
+  const handleDelete = useCallback((url: string, originalIndex?: number) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    if (originalIndex !== undefined && images[originalIndex] !== url) return;
+    const id = pageIds[originalIndex ?? images.indexOf(url)];
+    const state = snapshot.state;
+    const index = getStoryboard(state).page_ids.indexOf(id);
+    if (index < 0) return;
+    if (hasPlannedPages(state) && index < getFrontMatterPageCount(state) && state.visible_images.length > 1) {
+      warnAboutFrontMatter();
+      return;
+    }
+    updateProjectState(deletePage(state, index), { workspaceId: snapshot.workspace_id });
+    if (getSelectedPageId(state) === id) {
+      const remaining = getProjectSnapshot()?.state;
+      if (remaining) selectPageId(getStoryboard(remaining).page_ids[0] ?? null);
+    }
+  }, [getProjectSnapshot, getSelectedPageId, images, pageIds, selectPageId, updateProjectState, warnAboutFrontMatter]);
 
-          shiftProjectDictionaries((i) => {
-              if (i === idx) return null; // deleted
-              if (i > idx) return i - 1; // shifted left
-              return i;
-          }, prev.length);
-          
-          return next;
-      });
-  }, [shiftProjectDictionaries]);
+  const handleOpenTrash = () => setShowTrashModal(true);
 
-  const handleOpenTrash = () => {
-      setShowTrashModal(true);
-  };
-
-  const handleRestoreTrash = (idToRestore: string) => {
-      setImages(prev => [...prev, idToRestore]);
-      setTrashedImages(prev => prev.filter(url => url !== idToRestore));
-  };
-
-
-
-  const imagesLengthRef = useRef(0);
-  useEffect(() => {
-      imagesLengthRef.current = images.length;
-  }, [images.length]);
-
-  const selectedIdxRef = useRef<number | null>(selectedIdx);
-  useEffect(() => {
-    selectedIdxRef.current = selectedIdx;
-  }, [selectedIdx]);
-
-  const shiftProjectDictionariesRef = useRef(shiftProjectDictionaries);
-  useEffect(() => {
-    shiftProjectDictionariesRef.current = shiftProjectDictionaries;
-  }, [shiftProjectDictionaries]);
-
-  const handleReceivedImage = useCallback((event: SavedImageEvent) => {
-    const { filepath, stable_id: stableId } = event;
-    const url = `http://127.0.0.1:14320/images/${filepath}`;
-
-    if (stableId) appendSourceUrlMap(stableId, filepath);
-
-    setTrashedImages(currentTrash => {
-      if (currentTrash.includes(url)) {
-        logger.info('Image is in frontend trash pool, ignoring', url);
-        return currentTrash;
-      }
-
-      setImages(previous => {
-        if (previous.includes(url)) return previous;
-        if (!event.insert_after_current || selectedIdxRef.current === null) {
-          return [...previous, url];
-        }
-
-        const targetIndex = selectedIdxRef.current + 1;
-        const next = [...previous];
-        next.splice(targetIndex, 0, url);
-        setTimeout(() => {
-          shiftProjectDictionariesRef.current(index => (
-            index >= targetIndex ? index + 1 : index
-          ), previous.length);
-        }, 0);
-        return next;
-      });
-
-      setSelectedIdx(previous => {
-        if (previous === null) return 0;
-        if (event.insert_after_current && selectedIdxRef.current !== null) {
-          return selectedIdxRef.current + 1;
-        }
-        return previous;
-      });
-
-      return currentTrash;
+  const handleRestoreTrash = (url: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const state = snapshot.state;
+    const filename = state.trashed_images.find(source => workspaceImageUrl(source) === url);
+    if (!filename) return;
+    const restored = state.visible_images.includes(filename) ? {} : insertPages(state, state.visible_images.length, [{ filename }]);
+    updateProjectState({ ...restored, trashed_images: state.trashed_images.filter(source => source !== filename) }, {
+      workspaceId: snapshot.workspace_id,
     });
-  }, [appendSourceUrlMap]);
-
-  const { receivingState, cancelReceive } = usePluginReceive(handleReceivedImage);
+  };
 
   const handleImportedImages = useCallback((imported: ImportedImage[]) => {
-    if (!projectState) return { added: 0, duplicates: 0, trashed: 0 };
-    const current = {
-      ...projectState,
-      visible_images: images.map(url => url.startsWith('blank://') ? url : url.split('/').pop()!),
-      trashed_images: trashedImages.map(url => url.startsWith('blank://') ? url : url.split('/').pop()!),
-    };
-    const plan = planImageImport(current, imported, selectedIdx);
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return { added: 0, duplicates: 0, trashed: 0 };
+    const state = snapshot.state;
+    const id = getSelectedPageId(state);
+    const index = id === null ? null : getStoryboard(state).page_ids.indexOf(id);
+    const plan = planImageImport(state, imported, index);
     if (plan.added > 0) {
-      updateProjectState(plan.updates);
-      setImages(plan.updates.visible_images!.map(filename => (
-        filename.startsWith('blank://') ? filename : `http://127.0.0.1:14320/images/${filename}`
-      )));
-      setSelectedIdx(plan.selectedIndex);
+      const updated = updateProjectState(plan.updates, { workspaceId: snapshot.workspace_id });
+      if (updated && plan.selectedIndex !== null) selectPageId(getStoryboard(updated).page_ids[plan.selectedIndex]);
     }
     return { added: plan.added, duplicates: plan.duplicates, trashed: plan.trashed };
-  }, [images, projectState, selectedIdx, trashedImages, updateProjectState]);
+  }, [getProjectSnapshot, getSelectedPageId, selectPageId, updateProjectState]);
 
   const localImport = useLocalImageImport({
     workspaceId: activeWorkspaceId,
@@ -729,28 +680,37 @@ export default function EditorScreen() {
     onImported: handleImportedImages,
   });
 
-  // Keyboard shortcuts: Cmd+S, Cmd+Z, Cmd+Shift+Z, Arrow keys
+  // Keyboard shortcuts for the conversation, saving, history, and page navigation.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      // Ignore if typing in input fields
-      const activeElement = document.activeElement as HTMLElement;
-      if (
-          activeElement?.tagName === 'INPUT' || 
-          activeElement?.tagName === 'TEXTAREA' || 
-          activeElement?.isContentEditable
-      ) {
+      if (e.defaultPrevented || e.isComposing) return;
+      const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey;
+      const key = e.key.toLowerCase();
+      const activeElement = document.activeElement as HTMLElement | null;
+      const editingText = activeElement?.matches('input, textarea, select') || activeElement?.isContentEditable;
+      const dialogOpen = () => Array.from(document.querySelectorAll('[aria-modal="true"], [role="dialog"]'))
+        .some(dialog => dialog.getClientRects().length > 0);
+
+      if (shortcut && key === 'k') {
+        if (dialogOpen()) return;
+        e.preventDefault();
+        if (!e.repeat) openConversation('composer');
+        return;
+      }
+      // The composer drafts a message. Saving still applies to the current book.
+      if (shortcut && key === 's' && (!editingText || activeElement?.closest('.studio-composer'))) {
+        if (dialogOpen()) return;
+        e.preventDefault();
+        if (!e.repeat && isDirty && !isSaving) void saveProject();
           return;
       }
+      if (editingText || activeElement?.closest('[data-storybook-studio]')) return;
+      if (e.key.startsWith('Arrow') && activeElement?.closest('[role="tablist"]')) return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (isDirty && !isSaving) {
-          saveProject();
-        }
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'z') {
+      if (shortcut && e.shiftKey && key === 'z') {
         e.preventDefault();
         redo();
-      } else if ((e.metaKey || e.ctrlKey) && e.key === 'z') {
+      } else if (shortcut && key === 'z') {
         e.preventDefault();
         undo();
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
@@ -765,7 +725,7 @@ export default function EditorScreen() {
       } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
         e.preventDefault();
         setSelectedIdx(prev => {
-            const next = (prev !== null && prev < imagesLengthRef.current - 1) ? prev + 1 : prev;
+            const next = (prev !== null && prev < images.length - 1) ? prev + 1 : prev;
             if (next !== null) {
                 setTimeout(() => document.getElementById(`sidebar-item-${next}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 10);
             }
@@ -775,18 +735,30 @@ export default function EditorScreen() {
     };
     window.addEventListener('keydown', handler, { capture: true });
     return () => window.removeEventListener('keydown', handler, { capture: true });
-  }, [isDirty, isSaving, saveProject, undo, redo]);
+  }, [images.length, isDirty, isSaving, openConversation, saveProject, setSelectedIdx, undo, redo]);
+
   const handleInsertBlankPage = () => {
-    if (!projectState) return;
-    const pageIndex = images.length;
-    updateProjectState({
-      page_settings: setPagePrintOnly(projectState.page_settings, pageIndex, true),
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const state = snapshot.state;
+    const id = newStoryPageId();
+    const index = state.visible_images.length;
+    const updates = insertPages(state, index, [{ id, filename: `blank://${id}` }]);
+    updateProjectState({ ...updates, page_settings: setPagePrintOnly(updates.page_settings, index, true) }, {
+      workspaceId: snapshot.workspace_id,
     });
-    setImages(prev => {
-        const next = [...prev, `blank://${Date.now()}`];
-        setSelectedIdx(next.length - 1);
-        return next;
-    });
+    selectPageId(id);
+  };
+
+  const handleInsertStoryPage = () => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const state = snapshot.state;
+    const id = getSelectedPageId(state);
+    const index = id === null ? null : getStoryboard(state).page_ids.indexOf(id);
+    const created = insertStoryPage(state, index, resolvedContentLanguage);
+    updateProjectState(created.updates, { workspaceId: snapshot.workspace_id });
+    selectPageId(created.id);
   };
 
   const openCodexCreate = useCallback(() => {
@@ -813,8 +785,8 @@ export default function EditorScreen() {
   }, [canvasH, canvasW, images, isAiAvailable, parsedStory.pageText, projectState, resolvedContentLanguage, selectedIdx]);
 
   const openCodexRedraw = useCallback((id: string, index: number) => {
-    if (!isAiAvailable || !projectState || id.startsWith('blank://')) return;
-    const sourceImage = id.split('/').pop();
+    if (!isAiAvailable || !projectState || id.startsWith('blank://') || images[index] !== id) return;
+    const sourceImage = projectState.visible_images[index];
     if (!sourceImage) return;
     setSelectedIdx(index);
     setCodexImageRequest({
@@ -825,7 +797,7 @@ export default function EditorScreen() {
       sourceImageUrl: id,
       expectedLastModified: projectState.last_modified,
     });
-  }, [isAiAvailable, projectState, resolvedContentLanguage]);
+  }, [images, isAiAvailable, projectState, resolvedContentLanguage, setSelectedIdx]);
 
   useEffect(() => {
     if (!canvasContextMenu) return;
@@ -867,13 +839,13 @@ export default function EditorScreen() {
       />
 
       {/* Main Area */}
-      {activeTab === 'edit' ? (
-        <div className="flex flex-1 overflow-hidden relative">
+      <div className={`${activeTab === 'edit' ? 'flex' : 'hidden'} flex-1 overflow-hidden relative`}>
           {/* Left Sidebar: Pages/Thumbnails */}
           <LeftSidebar
             isLeftOpen={isLeftOpen}
             setIsLeftOpen={setIsLeftOpen}
             images={images}
+            pageIds={pageIds}
             selectedIdx={selectedIdx}
             setSelectedIdx={setSelectedIdx}
             isAiAvailable={isAiAvailable}
@@ -885,6 +857,7 @@ export default function EditorScreen() {
             handleOpenTrash={handleOpenTrash}
             handleDragEnd={handleDragEnd}
             handleInsertBlank={handleInsertBlankPage}
+            handleInsertStoryPage={handleInsertStoryPage}
             handleInsertCodex={openCodexCreate}
             handleImportImages={() => { void localImport.chooseFiles(); }}
             handlePasteImage={() => { void localImport.pasteImage(); }}
@@ -893,11 +866,12 @@ export default function EditorScreen() {
             hasTitle={hasStoryTitle(globalScript)}
             imageAdjustments={projectState?.image_adjustments}
             textOverlays={textOverlays}
+            storyPlaceholders={storyPlaceholders}
             canvasSize={canvasW}
             canvasHeight={canvasH}
           />
           {/* Center: Main Canvas */}
-          <main ref={viewportRef} className="flex-1 bg-muted relative flex items-center justify-center p-8 overflow-hidden">
+          <main ref={viewportRef} className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-muted p-8">
             {selectedIdx !== null && images[selectedIdx] ? (
               <div style={{
                 width: `${canvasW * canvasScale}px`,
@@ -905,6 +879,7 @@ export default function EditorScreen() {
               }}>
                 <div 
                   ref={containerRef}
+                  data-storybook-page-canvas
                   className="relative shadow-2xl ring-1 ring-border/50 bg-background/50 backdrop-blur-3xl rounded-sm"
                   style={{
                     width: `${canvasW}px`,
@@ -913,6 +888,14 @@ export default function EditorScreen() {
                     transformOrigin: 'top left',
                   }}
                 >
+                  {selectedPlaceholder ? (
+                    <div className="absolute inset-0" onContextMenu={event => {
+                      event.preventDefault();
+                      if (selectedIdx !== null && selectedImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedImageUrl, index: selectedIdx });
+                    }}>
+                      <StudioBlankPage {...selectedPlaceholder} />
+                    </div>
+                  ) : <>
                   <div className="absolute inset-0 overflow-hidden rounded-sm flex items-center justify-center">
                     {selectedPage && (() => {
                       const imageLayer = selectedPage.image;
@@ -960,6 +943,22 @@ export default function EditorScreen() {
                       interactive
                     />
                   ))}
+                  </>}
+                </div>
+              </div>
+            ) : images.length === 0 && isLoaded ? (
+              <div className="flex flex-col items-center gap-4 text-center">
+                <BookOpen size={30} className="text-muted-foreground" aria-hidden="true" />
+                <h1 className="text-base font-medium">{t('studio.emptyTitle')}</h1>
+                <div className="flex flex-wrap justify-center gap-2 text-sm">
+                  <button type="button" onClick={() => openConversation('manuscript')}
+                    className="rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground hover:bg-primary/90">
+                    {t('studio.pasteManuscript')}
+                  </button>
+                  <button type="button" disabled={localImport.busy || isSaving} onClick={() => { void localImport.chooseFiles(); }}
+                    className="rounded-md border border-border bg-background px-3 py-2 hover:bg-card disabled:opacity-50">
+                    {t('studio.importImages')}
+                  </button>
                 </div>
               </div>
             ) : (
@@ -979,13 +978,40 @@ export default function EditorScreen() {
               onRedraw={openCodexRedraw}
               onCopy={handleCopyToClipboard}
               onExport={handleExportImage}
-              onDelete={handleDelete}
+              onDelete={id => handleDelete(id, canvasContextMenu.index)}
             />
           )}
 
           <RightSidebar
             isRightOpen={isRightOpen}
             setIsRightOpen={setIsRightOpen}
+            rightTab={rightTab}
+            onTabChange={(tab, focusPanel) => {
+              if (tab === 'conversation' && focusPanel) openConversation('composer');
+              else selectRightTab(tab);
+            }}
+            studioActivity={studioActivity}
+            conversation={projectState && activeWorkspaceId && (
+              <StudioDock
+                workspaceId={activeWorkspaceId}
+                project={projectState}
+                language={resolvedContentLanguage}
+                selectedIndex={selectedIdx}
+                enabled={studioEnabled}
+                available={isAiAvailable}
+                panelActive={activeTab === 'edit' && isRightOpen && rightTab === 'conversation'}
+                focusRequest={rightPane.composer}
+                openManuscriptRequest={rightPane.manuscript}
+                onActivityChange={setStudioActivity}
+                models={models}
+                onSettings={() => setIsAiIntegrationOpen(true)}
+                onImportImages={() => { void localImport.chooseFiles(); }}
+                selectPage={setSelectedIdx}
+                undo={undo}
+                canUndo={canUndo}
+                {...studio}
+              />
+            )}
             projectState={activeProjectState}
             updateProjectState={updateActiveProjectState}
             globalScript={globalScript}
@@ -1014,7 +1040,7 @@ export default function EditorScreen() {
             authorBounds={authorBounds}
           />
       </div>
-      ) : (
+      {activeTab === 'print' && (
         <PrintScreen
           projectState={activeProjectState}
           requestPdfExport={requestPublicationExport}
@@ -1054,7 +1080,7 @@ export default function EditorScreen() {
         onClose={() => setIsAiIntegrationOpen(false)}
         aiEnabled={aiSettings.enabled}
         aiProvider={aiSettings.provider}
-        isAiProviderAvailable={isCodexAvailable}
+        isAiProviderAvailable={isAiAvailable}
         onAiEnabledChange={setAiEnabled}
         onAiProviderChange={setAiProvider}
       />
@@ -1071,7 +1097,7 @@ export default function EditorScreen() {
              {imgMeta ? (
                  <>
                     <span className="flex items-center gap-1"><Info size={14}/> {imgMeta.width} × {imgMeta.height}</span>
-                    <span>{imgMeta.sizeMB}</span>
+                    {imgMeta.sizeMB && <span>{imgMeta.sizeMB}</span>}
                  </>
              ) : (
                  <span>{t('editor.ready')}</span>
@@ -1110,26 +1136,7 @@ export default function EditorScreen() {
              )}
           </div>
           
-          <div className="flex items-center gap-4">
-              {receivingState.active && (
-                  <div className="flex items-center gap-3 bg-primary/10 text-primary px-3 py-1 rounded-full border border-primary/20">
-                      <span className="font-bold flex items-center gap-2">
-                          <RefreshCw size={12} className="animate-spin" />
-                          {t('editor.receivingImages', {
-                            current: receivingState.current,
-                            total: receivingState.total,
-                          })}
-                      </span>
-                      <button onClick={cancelReceive} className="hover:text-red-500 transition-colors ml-2" title={t('editor.cancelReceive')}>
-                          <XOctagon size={14} />
-                      </button>
-                  </div>
-              )}
-              <div className="flex items-center gap-4 text-xs font-mono text-muted-foreground/80">
-                  <span className="font-bold text-foreground/50">STORYBOOK CO-EDITOR v{appVersion}</span>
-                  <span>{t('editor.bridgeConnected')}</span>
-              </div>
-          </div>
+          <span className="font-mono font-bold text-foreground/50">STORYBOOK CO-EDITOR v{appVersion}</span>
       </footer>
 
       {/* Trash Modal Overlay */}

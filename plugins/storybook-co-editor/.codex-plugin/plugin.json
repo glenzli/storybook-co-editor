@@ -1,0 +1,12 @@
+{
+  "name": "storybook-co-editor",
+  "version": "0.1.0",
+  "description": "Collaborate on the active picture book through Storybook Co-Editor’s local tools.",
+  "requires_local_executor": true,
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Storybook Co-Editor",
+    "shortDescription": "Read, edit, and request illustrations for the active picture book.",
+    "category": "Productivity"
+  }
+}

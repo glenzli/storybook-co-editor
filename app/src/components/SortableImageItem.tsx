@@ -1,30 +1,34 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Trash2 } from 'lucide-react';
+import { ImageIcon, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useThumbnail } from '../hooks/useThumbnail';
 import type { ProAdjustments } from '../utils/imageProcessor';
 import type { ImageAdjustments } from '../project/model';
 import { StoryTextOverlay } from './StoryTextOverlay';
 import type { StoryTextLayer } from '../utils/storyPageRenderer';
+import type { StudioBlankPageProps } from './studio/StudioBlankPage';
+import './studio/studio.css';
 
 interface SortableImageItemProps {
   id: string;
+  sortableId?: string;
   idx: number;
   isSelected: boolean;
   onSelect: (idx: number) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string, index: number) => void;
   onContextMenu?: (e: React.MouseEvent, id: string, idx: number) => void;
   hasTitle?: boolean;
   imageAdjustment?: ImageAdjustments;
   textOverlays?: StoryTextLayer[];
+  storyPlaceholder?: StudioBlankPageProps;
   canvasHeight?: number;
   canvasSize?: number; // canvas width for scaling text
 }
 
 
-export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, imageAdjustment, textOverlays, canvasSize, canvasHeight }: SortableImageItemProps) {
+export const SortableImageItem = memo(function SortableImageItem({ id, sortableId, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, imageAdjustment, textOverlays, storyPlaceholder, canvasSize, canvasHeight }: SortableImageItemProps) {
   const { t } = useTranslation();
   const pageRef = useRef<HTMLDivElement>(null);
   const [textScale, setTextScale] = useState(0.2);
@@ -34,7 +38,12 @@ export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSe
     setNodeRef,
     transform,
     transition,
-  } = useSortable({ id });
+  } = useSortable({ id: sortableId ?? id });
+
+  const pageNumber = hasTitle ? idx - 1 : idx;
+  const pageLabel = storyPlaceholder?.label ?? (idx === 0
+    ? t('studio.cover')
+    : hasTitle && idx === 1 ? t('studio.titlePage') : t('studio.page', { number: pageNumber }));
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -71,7 +80,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSe
   const rawSrc = id.startsWith('blank://') ? 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' : id;
 
   const thumb = useThumbnail(
-    hasAdj ? rawSrc : '',
+    !storyPlaceholder && hasAdj ? rawSrc : '',
     adjustments,
     scale,
     offsetX,
@@ -81,6 +90,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSe
 
   const displaySrc = hasAdj && thumb ? thumb : rawSrc;
 
+  const isStoryPlaceholder = Boolean(storyPlaceholder);
   useEffect(() => {
     const element = pageRef.current;
     if (!element) return;
@@ -93,7 +103,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSe
     const observer = new ResizeObserver(update);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [canvasSize]);
+  }, [canvasSize, isStoryPlaceholder]);
 
   return (
     <div 
@@ -102,31 +112,44 @@ export const SortableImageItem = memo(function SortableImageItem({ id, idx, isSe
       style={style} 
       {...attributes} 
       {...listeners}
+      aria-label={pageLabel}
+      aria-current={isSelected ? 'page' : undefined}
       onClick={() => onSelect(idx)}
       onContextMenu={(e) => onContextMenu?.(e, id, idx)}
       className={`relative group rounded-md border-2 overflow-hidden cursor-pointer transition-colors transition-shadow ${
         isSelected ? 'border-primary ring-2 ring-primary/20 shadow-md scale-[1.02]' : 'border-border/50 shadow-sm hover:border-border hover:shadow-md bg-card'
       }`}
     >
-      <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded backdrop-blur-sm z-10">
-        {idx === 0 ? 'Cover' : (hasTitle && idx === 1 ? 'Title' : (hasTitle ? idx - 1 : idx))}
-      </div>
-      <div ref={pageRef} className="relative w-full overflow-hidden" style={{ backgroundColor: bgColor !== 'transparent' ? bgColor : undefined }}>
-        <img 
-          src={displaySrc} 
-          alt={`Page ${idx}`} 
-          className={`w-full h-auto object-contain rounded-md ${id.startsWith('blank://') ? 'bg-white' : ''}`} 
-          draggable={false} 
-        />
-        {/* Cover/title text uses the same rendering component as the main canvas. */}
-        {textOverlays?.map(layer => (
-          <StoryTextOverlay key={layer.id} layer={layer} pageWidth={canvasSize || 1024} pageHeight={canvasHeight || 1024} scale={textScale} />
-        ))}
-      </div>
+      {storyPlaceholder ? (
+        <div className="studio-paper-thumbnail" style={{ aspectRatio: `${canvasSize || 1024} / ${canvasHeight || 1024}` }}>
+          <div className="studio-paper-thumbnail-header">
+            <span>{idx === 0 || (hasTitle && idx === 1) ? pageLabel : pageNumber}</span>
+            <span><ImageIcon aria-hidden="true" size={11} />{t('studio.pendingShort')}</span>
+          </div>
+          <p>{storyPlaceholder.text || storyPlaceholder.scene}</p>
+        </div>
+      ) : (
+        <>
+          <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded backdrop-blur-sm z-10">
+            {idx === 0 || (hasTitle && idx === 1) ? pageLabel : pageNumber}
+          </div>
+          <div ref={pageRef} className="relative w-full overflow-hidden" style={{ backgroundColor: bgColor !== 'transparent' ? bgColor : undefined }}>
+            <img
+              src={displaySrc}
+              alt={pageLabel}
+              className={`w-full h-auto object-contain rounded-md ${id.startsWith('blank://') ? 'bg-white' : ''}`}
+              draggable={false}
+            />
+            {textOverlays?.map(layer => (
+              <StoryTextOverlay key={layer.id} layer={layer} pageWidth={canvasSize || 1024} pageHeight={canvasHeight || 1024} scale={textScale} />
+            ))}
+          </div>
+        </>
+      )}
       
       <button 
-        onClick={(e) => { e.stopPropagation(); onDelete(id); }}
-        className="absolute top-1 right-1 p-1.5 bg-red-500/80 hover:bg-red-500 text-white rounded-md opacity-0 group-hover:opacity-100 transition-opacity z-10 backdrop-blur-sm"
+        onClick={(e) => { e.stopPropagation(); onDelete(id, idx); }}
+        className="absolute top-1 right-1 p-1.5 bg-red-500/80 hover:bg-red-500 text-white rounded-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity z-10 backdrop-blur-sm"
         title={t('sidebar.deleteImage')}
       >
         <Trash2 size={12} />

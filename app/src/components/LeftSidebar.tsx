@@ -7,15 +7,17 @@ import { SortableImageItem } from './SortableImageItem';
 import { PageImageContextMenu, type PageImageMenuTarget } from './PageImageContextMenu';
 import type { ImageAdjustments } from '../project/model';
 import type { StoryTextLayer } from '../utils/storyPageRenderer';
+import type { StudioBlankPageProps } from './studio/StudioBlankPage';
 
 interface LeftSidebarProps {
   isLeftOpen: boolean;
   setIsLeftOpen: (open: boolean) => void;
   images: string[];
+  pageIds?: string[];
   selectedIdx: number | null;
   setSelectedIdx: (idx: number | null) => void;
   isAiAvailable: boolean;
-  handleDelete: (id: string) => void;
+  handleDelete: (id: string, index: number) => void;
   handleMoveToTop?: (idx: number) => void;
   handleMoveToBottom?: (idx: number) => void;
   handleExportImage?: (id: string, idx: number) => void;
@@ -23,6 +25,7 @@ interface LeftSidebarProps {
   handleOpenTrash: () => void;
   handleDragEnd: (event: DragEndEvent) => void;
   handleInsertBlank: () => void;
+  handleInsertStoryPage?: () => void;
   handleInsertCodex: () => void;
   handleImportImages: () => void;
   handlePasteImage: () => void;
@@ -31,6 +34,7 @@ interface LeftSidebarProps {
   hasTitle?: boolean;
   imageAdjustments?: Record<string, ImageAdjustments>;
   textOverlays?: Record<number, StoryTextLayer[]>;
+  storyPlaceholders?: Record<number, StudioBlankPageProps>;
   canvasHeight?: number;
   canvasSize?: number;
 }
@@ -39,6 +43,7 @@ export function LeftSidebar({
   isLeftOpen,
   setIsLeftOpen,
   images,
+  pageIds,
   selectedIdx,
   setSelectedIdx,
   isAiAvailable,
@@ -50,6 +55,7 @@ export function LeftSidebar({
   handleOpenTrash,
   handleDragEnd,
   handleInsertBlank,
+  handleInsertStoryPage,
   handleInsertCodex,
   handleImportImages,
   handlePasteImage,
@@ -58,9 +64,11 @@ export function LeftSidebar({
   hasTitle,
   imageAdjustments,
   textOverlays,
+  storyPlaceholders,
   canvasSize, canvasHeight
 }: LeftSidebarProps) {
   const { t } = useTranslation();
+  const sortableIds = images.map((url, index) => pageIds?.[index] ?? url);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
@@ -124,15 +132,15 @@ export function LeftSidebar({
   return (
     <>
       <aside 
-        className={`relative overflow-hidden border-r border-border bg-card flex flex-col z-20 shadow-xl ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}
+        className={`storybook-pages-sidebar relative overflow-hidden border-r border-border bg-card flex flex-col z-20 shadow-xl ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}
         style={{ width: isLeftOpen ? sidebarWidth : 0 }}
       >
-        <div className="p-4 border-b border-border flex items-center justify-between w-full shrink-0">
-          <div className="flex items-center gap-2">
-            <LayoutTemplate size={20} className="text-primary" />
-            <h2 className="font-bold whitespace-nowrap">{t('sidebar.pages')}</h2>
+        <div className="storybook-pages-header relative p-4 border-b border-border flex items-center justify-between gap-2 w-full shrink-0">
+          <div className="flex min-w-0 items-center gap-2">
+            <LayoutTemplate size={20} className="storybook-pages-icon shrink-0 text-primary" />
+            <h2 className="font-bold truncate">{t('sidebar.pages')}</h2>
           </div>
-          <div className="flex gap-1">
+          <div className="storybook-pages-actions flex shrink-0 gap-1">
             <button type="button" onClick={handleImportImages} disabled={isImporting}
               title={t('imageImport.chooseFiles')} aria-label={t('imageImport.chooseFiles')}
               className="p-2 rounded-full hover:bg-muted text-muted-foreground transition-colors disabled:opacity-50">
@@ -147,6 +155,8 @@ export function LeftSidebar({
                   setContextMenu(null);
                 }}
                 title={t('sidebar.newPage')}
+                aria-label={t('sidebar.newPage')}
+                aria-expanded={isNewPageMenuOpen}
                 className="p-2 rounded-full hover:bg-muted text-muted-foreground transition-colors"
               >
                 <FilePlus size={16} />
@@ -163,6 +173,13 @@ export function LeftSidebar({
                   }} className="w-full px-3 py-1.5 text-left hover:bg-muted transition-colors disabled:opacity-50">
                     {t('imageImport.paste')}
                   </button>
+                  {handleInsertStoryPage && (
+                    <button type="button" onClick={() => {
+                      handleInsertStoryPage(); setIsNewPageMenuOpen(false);
+                    }} className="w-full px-3 py-1.5 text-left hover:bg-muted transition-colors">
+                      {t('studio.insertPage')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -188,7 +205,7 @@ export function LeftSidebar({
                 </div>
               )}
             </div>
-            <button onClick={handleOpenTrash} title={t('sidebar.trash')} className="p-2 rounded-full hover:bg-muted text-muted-foreground transition-colors">
+            <button onClick={handleOpenTrash} title={t('sidebar.trash')} aria-label={t('sidebar.trash')} className="p-2 rounded-full hover:bg-muted text-muted-foreground transition-colors">
               <Archive size={16} />
             </button>
           </div>
@@ -208,10 +225,11 @@ export function LeftSidebar({
               collisionDetection={closestCenter}
               onDragEnd={handleDragEnd}
             >
-              <SortableContext items={images} strategy={verticalListSortingStrategy}>
+              <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
                 {images.map((url, idx) => (
                   <SortableImageItem 
-                    key={url}
+                    key={sortableIds[idx]}
+                    sortableId={sortableIds[idx]}
                     id={url}
                     idx={idx}
                     isSelected={selectedIdx === idx}
@@ -221,6 +239,7 @@ export function LeftSidebar({
                     hasTitle={hasTitle}
                     imageAdjustment={imageAdjustments?.[String(idx)]}
                     textOverlays={textOverlays?.[idx]}
+                    storyPlaceholder={storyPlaceholders?.[idx]}
                     canvasSize={canvasSize}
                     canvasHeight={canvasHeight}
                   />
@@ -249,7 +268,7 @@ export function LeftSidebar({
           onRedraw={handleRedraw}
           onCopy={(id, index) => handleCopyToClipboard?.(id, index)}
           onExport={(id, index) => handleExportImage?.(id, index)}
-          onDelete={handleDelete}
+          onDelete={id => handleDelete(id, contextMenu.index)}
         />
       )}
 

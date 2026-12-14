@@ -59,6 +59,9 @@ pub struct CodexModelOption {
     pub display_name: String,
     pub description: String,
     pub is_default: bool,
+    pub supported_reasoning_efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
 }
 
 fn polish_prompt(script: &str, language: &str, instructions: &str) -> String {
@@ -411,35 +414,37 @@ async fn run_translation(
     })
 }
 
-async fn run_list_models() -> Result<Vec<CodexModelOption>, String> {
-    let work_dir = std::env::temp_dir().join("storybook-co-editor-codex");
-    tokio::fs::create_dir_all(&work_dir)
-        .await
-        .map_err(|_| "CODEX_START_FAILED".to_string())?;
-    let mut session = spawn_codex(&work_dir).await?;
-    session.initialize().await?;
-    session
-        .send(json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "model/list",
-            "params": {
-                "limit": 100,
-                "includeHidden": false
-            }
-        }))
-        .await?;
-    let result = session.response(2).await?;
-    let models = result
+fn model_options(result: &Value) -> Result<Vec<CodexModelOption>, String> {
+    let entries = result
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| "CODEX_PROTOCOL_ERROR".to_string())?
+        .ok_or("CODEX_PROTOCOL_ERROR")?;
+    Ok(entries
         .iter()
         .filter(|entry| entry.get("hidden").and_then(Value::as_bool) != Some(true))
         .filter_map(|entry| {
+            let model = entry.get("model")?.as_str()?;
+            if model.trim().is_empty() {
+                return None;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let supported_reasoning_efforts = entry
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| effort.get("reasoningEffort").and_then(Value::as_str))
+                .filter(|effort| !effort.is_empty() && seen.insert(*effort))
+                .map(str::to_string)
+                .collect();
             Some(CodexModelOption {
-                model: entry.get("model")?.as_str()?.to_string(),
-                display_name: entry.get("displayName")?.as_str()?.to_string(),
+                model: model.to_string(),
+                display_name: entry
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(model)
+                    .to_string(),
                 description: entry
                     .get("description")
                     .and_then(Value::as_str)
@@ -449,14 +454,60 @@ async fn run_list_models() -> Result<Vec<CodexModelOption>, String> {
                     .get("isDefault")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                supported_reasoning_efforts,
+                default_reasoning_effort: entry
+                    .get("defaultReasoningEffort")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
             })
         })
-        .collect::<Vec<_>>();
+        .collect())
+}
+
+async fn run_list_models() -> Result<Vec<CodexModelOption>, String> {
+    let work_dir = std::env::temp_dir().join("storybook-co-editor-codex");
+    tokio::fs::create_dir_all(&work_dir)
+        .await
+        .map_err(|_| "CODEX_START_FAILED".to_string())?;
+    let mut session = spawn_codex(&work_dir).await?;
+    session.initialize().await?;
+    let result = fetch_model_catalog(&mut session).await;
     session.shutdown().await;
-    if models.is_empty() {
-        return Err("CODEX_MODELS_UNAVAILABLE".to_string());
+    result
+}
+
+pub(crate) async fn fetch_model_catalog(
+    session: &mut crate::codex_app_server::CodexSession,
+) -> Result<Vec<CodexModelOption>, String> {
+    let mut cursor = None::<String>;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut seen_models = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for page in 0..20 {
+        let result = session
+            .call(
+                page + 2,
+                "model/list",
+                json!({
+                    "limit": 100, "includeHidden": false, "cursor": cursor
+                }),
+            )
+            .await?;
+        models.extend(
+            model_options(&result)?
+                .into_iter()
+                .filter(|model| seen_models.insert(model.model.clone())),
+        );
+        let Some(next) = result.get("nextCursor").and_then(Value::as_str) else {
+            return Ok(models);
+        };
+        if next.is_empty() || !seen_cursors.insert(next.to_string()) {
+            return Err("CODEX_PROTOCOL_ERROR".to_string());
+        }
+        cursor = Some(next.to_string());
     }
-    Ok(models)
+    Err("CODEX_PROTOCOL_ERROR".to_string())
 }
 
 #[tauri::command]

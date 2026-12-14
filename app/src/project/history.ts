@@ -1,9 +1,27 @@
 import type { ProjectState } from './model';
 
+export function isProjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function sameProjectValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => sameProjectValue(item, right[index]));
+  }
+  if (isProjectRecord(left) && isProjectRecord(right)) {
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+    return [...keys].every(key => sameProjectValue(left[key], right[key]));
+  }
+  return false;
+}
+
 /** Saving updates file metadata, not the document's editable content. */
 export function sameProjectContent(left: ProjectState, right: ProjectState): boolean {
-  return JSON.stringify({ ...left, last_modified: undefined, project_name: undefined })
-    === JSON.stringify({ ...right, last_modified: undefined, project_name: undefined });
+  return sameProjectValue(
+    { ...left, last_modified: undefined, project_name: undefined },
+    { ...right, last_modified: undefined, project_name: undefined },
+  );
 }
 
 export class ProjectHistory<T> {

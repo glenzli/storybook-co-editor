@@ -1,7 +1,8 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { useProject } from './ProjectContext';
 import type { PrintSettings, ProjectState } from './project/model';
 import { calculateImposition } from './print/imposition';
+import { rasterizePrintSheets } from './print/sheetRaster';
 import { ProImage } from './components/ProImage';
 import { Printer, Download, AlertTriangle, FileText, RefreshCw } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -52,6 +53,8 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
     const [isExporting, setIsExporting] = useState(false);
     const [exportProgress, setExportProgress] = useState(0);
     const [exportStatusText, setExportStatusText] = useState(() => t('print.exporting'));
+    const previewRef = useRef<HTMLElement>(null);
+    const exportInFlight = useRef(false);
 
     const [renderedSheetCount, setRenderedSheetCount] = useState(1);
 
@@ -63,6 +66,15 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
         ));
         return buildExportPages(projectState, imageSources, 'print');
     }, [interfaceLanguage, projectState]);
+    const filename = projectState ? getDefaultExportFilename(projectState) : t('common.untitled');
+    const trimTextOffset = projectState?.inner_text_settings?.offset_x;
+    const publicationMetadata = projectState?.publication_metadata;
+    const exportKey = useMemo(() => JSON.stringify({ exportPages, settings, filename, trimTextOffset, publicationMetadata }),
+        [exportPages, settings, filename, trimTextOffset, publicationMetadata]);
+    const currentExportKey = useRef(exportKey);
+    useLayoutEffect(() => {
+        currentExportKey.current = exportKey;
+    }, [exportKey]);
 
     // Force landscape for saddle/butterfly
     const effectiveOrientation = (settings.binding_method === 'saddle' || settings.binding_method === 'butterfly')
@@ -70,115 +82,55 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
         : (settings.paper_orientation || 'landscape');
 
     const generatePDF = async () => {
-        if (isExporting) return;
+        const preview = previewRef.current;
+        if (!preview || exportInFlight.current || !canExport) return;
+        const checkPreview = () => {
+            if (previewRef.current !== preview || currentExportKey.current !== exportKey) {
+                throw new Error(t('print.previewChanged'));
+            }
+        };
+        exportInFlight.current = true;
         setIsExporting(true);
         setExportProgress(0);
 
         try {
             setExportStatusText(t('print.loadingFonts'));
             await waitForProjectFonts(projectState);
+            checkPreview();
             setExportStatusText(t('print.exporting'));
 
-            document.body.classList.add('pdf-exporting');
+            preview.classList.add('pdf-exporting');
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            checkPreview();
 
-            const targets = document.querySelectorAll('.sheet-export-target');
+            const targets = preview.querySelectorAll<HTMLElement>('.sheet-export-target');
             if (targets.length === 0) {
                 throw new Error(t('print.noSheets'));
             }
 
             let pdf: jsPDF | null = null;
             const pxPerMm = settings.paper_size === 'A3' ? 1.5 : (settings.paper_size === 'A5' ? 2.5 : 2.0);
+            const scale = 5;
 
-            const total = targets.length;
-            const canvasArray: HTMLCanvasElement[] = new Array(total);
-            const concurrency = 2;
-            
-            for (let i = 0; i < total; i += concurrency) {
-                const chunk = Array.from(targets).slice(i, i + concurrency);
-                const promises = chunk.map(async (node, idx) => {
-                    const globalIdx = i + idx;
-                    const canvas = await html2canvas(node as HTMLElement, { 
-                        scale: 5,
-                        useCORS: true,
-                        allowTaint: true,
-                        backgroundColor: '#ffffff'
-                    });
-                    canvasArray[globalIdx] = canvas;
-                });
-                
-                await Promise.all(promises);
-                setExportProgress(Math.round((Math.min(i + concurrency, total) / total) * 80));
-            }
-
-            // Replace each captured page with the shared logical page renderer. The surrounding
-            // sheet, crop marks and print margins still come from the imposed DOM preview.
-            const h2cScale = 5;
-            const renderedPages = new Map<number, HTMLCanvasElement>();
-            const pageIndexes = [...new Set(Array.from(targets).flatMap(target => (
-                Array.from(target.querySelectorAll<HTMLElement>('[data-page-idx]'))
-                    .map(pageEl => Number.parseInt(pageEl.dataset.pageIdx || '', 10))
-                    .filter(Number.isFinite)
-            )))];
-
-            for (let pagePosition = 0; pagePosition < pageIndexes.length; pagePosition += 1) {
-                const pageIndex = pageIndexes[pagePosition];
-                const page = exportPages[pageIndex];
-                if (page) renderedPages.set(pageIndex, await renderExportPageToCanvas(page));
-                setExportProgress(80 + Math.round(((pagePosition + 1) / pageIndexes.length) * 10));
-            }
-
-            for (let i = 0; i < total; i++) {
-                const canvas = canvasArray[i];
-                const ctx = canvas.getContext('2d');
-                if (!ctx) continue;
-
-                const target = targets[i];
-                const pageEls = target.querySelectorAll('[data-page-idx]');
-                pageEls.forEach(el => {
-                    const pageEl = el as HTMLElement;
-                    const pageIndex = Number.parseInt(pageEl.dataset.pageIdx || '', 10);
-                    const renderedPage = renderedPages.get(pageIndex);
-                    if (!renderedPage) return;
-
-                    const sheetRect = target.getBoundingClientRect();
-                    const pageRect = pageEl.getBoundingClientRect();
-                    ctx.setTransform(1, 0, 0, 1, 0, 0);
-                    ctx.drawImage(
-                        renderedPage,
-                        (pageRect.left - sheetRect.left) * h2cScale,
-                        (pageRect.top - sheetRect.top) * h2cScale,
-                        pageRect.width * h2cScale,
-                        pageRect.height * h2cScale,
-                    );
-                });
-            }
-
-            for (let i = 0; i < total; i++) {
-                // Skip blank sheets (no image content)
-                const pageEls = targets[i].querySelectorAll('[data-page-idx]');
-                if (pageEls.length === 0) continue;
-
-                const cWidth = canvasArray[i].width / 5;
-                const cHeight = canvasArray[i].height / 5;
-                const w_mm = cWidth / pxPerMm;
-                const h_mm = cHeight / pxPerMm;
-                const orientation = w_mm > h_mm ? 'landscape' : 'portrait';
-
+            for await (const canvas of rasterizePrintSheets(Array.from(targets), {
+                scale,
+                capture: html2canvas,
+                renderPage: pageIndex => renderExportPageToCanvas(exportPages[pageIndex]),
+                onProgress: (current, total) => setExportProgress(Math.round(current / total * 90)),
+            })) {
+                checkPreview();
+                const widthMm = canvas.width / scale / pxPerMm;
+                const heightMm = canvas.height / scale / pxPerMm;
+                const orientation = widthMm > heightMm ? 'landscape' : 'portrait';
                 if (!pdf) {
-                    pdf = new jsPDF({
-                        orientation: orientation,
-                        unit: 'mm',
-                        format: [w_mm, h_mm]
-                    });
+                    pdf = new jsPDF({ orientation, unit: 'mm', format: [widthMm, heightMm] });
                 } else {
-                    pdf.addPage([w_mm, h_mm], orientation);
+                    pdf.addPage([widthMm, heightMm], orientation);
                 }
-                
-                const imgData = canvasArray[i].toDataURL('image/jpeg', 0.95);
-                pdf.addImage(imgData, 'JPEG', 0, 0, w_mm, h_mm);
+                pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, widthMm, heightMm);
             }
 
+            checkPreview();
             if (!pdf) {
                 throw new Error(t('print.noValidPages'));
             }
@@ -187,8 +139,6 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
 
             setExportProgress(95);
 
-            const filename = projectState ? getDefaultExportFilename(projectState) : t('common.untitled');
-
             // Prompt user for save path
             const filePath = await save({
                 filters: [{ name: t('common.pdfDocument'), extensions: ['pdf'] }],
@@ -196,15 +146,19 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
             });
 
             if (filePath) {
+                checkPreview();
                 const arrayBuffer = pdf.output('arraybuffer');
                 await writeFile(filePath, new Uint8Array(arrayBuffer));
                 alert(t('print.exportSuccess', { path: filePath }));
             }
         } catch (err) {
             console.error('PDF export failed:', err);
-            alert(t('print.exportFailure', { error: localizeAppError(err) }));
+            if (previewRef.current === preview) {
+                alert(t('print.exportFailure', { error: localizeAppError(err) }));
+            }
         } finally {
-            document.body.classList.remove('pdf-exporting');
+            preview.classList.remove('pdf-exporting');
+            exportInFlight.current = false;
             setIsExporting(false);
             setExportProgress(0);
             setExportStatusText(t('print.exporting'));
@@ -244,8 +198,11 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
     }, [renderedSheetCount, imposedSheets.length]);
 
     // Track loaded image natural dimensions for content-level crop lines
-    type ImgDimMap = { [key: number]: { w: number; h: number } };
-    const [imageDims, setImageDims] = useState({} as ImgDimMap);
+    const [imageDims, setImageDims] = useState(() => new Map<string, { w: number; h: number } | null>());
+    const waitingForCropBounds = settings.crop_marks && projectState?.visible_images.some(source => (
+        !source.startsWith('blank://') && !imageDims.has(source)
+    ));
+    const canExport = renderedSheetCount >= imposedSheets.length && !waitingForCropBounds;
 
     const globalPageBounds = useMemo(() => {
         if (!settings.crop_marks || !projectState?.visible_images) return null;
@@ -285,11 +242,10 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
         const scaledW = canvasW * S;
         const scaledH = canvasH * S;
 
-        Object.keys(imageDims).forEach(key => {
-            const pageIdx = parseInt(key, 10);
+        projectState.visible_images.forEach((source, pageIdx) => {
             if (pageIdx === 0) return; // skip cover
             
-            const dims = imageDims[pageIdx];
+            const dims = imageDims.get(source);
             if (!dims) return;
             
             const imgAdj = projectState.image_adjustments?.[String(pageIdx)];
@@ -323,11 +279,15 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
 
         return hasDims ? { minL, maxR, minT, maxB } : null;
     }, [imageDims, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
-    const handleImageLoad = (pageIndex: number, img: HTMLImageElement | null) => {
-        if (!img) return;
-        setImageDims((prev: ImgDimMap) => {
-            if (prev[pageIndex]?.w === img.naturalWidth && prev[pageIndex]?.h === img.naturalHeight) return prev;
-            return { ...prev, [pageIndex]: { w: img.naturalWidth, h: img.naturalHeight } };
+    const handleImageLoad = (source: string, img: HTMLImageElement) => {
+        if (source.startsWith('blank://')) return;
+        const { naturalWidth: w, naturalHeight: h } = img;
+        setImageDims(previous => {
+            // Failed loads settle the preview, and the page renderer reports an export error.
+            if (w <= 0 || h <= 0) return previous.has(source) ? previous : new Map(previous).set(source, null);
+            const existing = previous.get(source);
+            if (existing?.w === w && existing.h === h) return previous;
+            return new Map(previous).set(source, { w, h });
         });
     };
 
@@ -381,7 +341,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                     let ch: string | undefined = undefined;
                     let effectiveOffsetX = imageLayer.offsetX;
                     let effectiveOffsetY = imageLayer.offsetY;
-                    const dim = imageDims[storyIndex];
+                    const dim = imageDims.get(imgFile);
                     if (dim) {
                         const s = Math.min(scaledW / dim.w, scaledH / dim.h);
                         // Bake scale into explicit width/height to bypass html2canvas transform bugs
@@ -395,7 +355,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                     return (
                         <div className="absolute inset-0 overflow-hidden flex items-center justify-center" style={{ backgroundColor: imageLayer.backgroundColor }}>
                             <ProImage 
-                                onLoad={(img) => handleImageLoad(storyIndex, img)}
+                                onLoad={(img) => handleImageLoad(imgFile, img)}
                                 src={imgFile.startsWith('blank://') ? "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" : `http://127.0.0.1:14320/images/${imgFile}`}
                                 className={`${!dim ? 'w-full h-full object-contain' : ''} ${imgFile.startsWith('blank://') ? 'bg-white' : ''}`}
                                 style={{ 
@@ -425,7 +385,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                     <h2 className="font-bold whitespace-nowrap">{t('print.configuration')}</h2>
                 </div>
                 
-                <div className="p-4 flex flex-col gap-6 flex-1">
+                <fieldset disabled={isExporting} className="min-w-0 p-4 flex flex-col gap-6 flex-1">
                     {/* Binding Method */}
                     <div className="flex flex-col gap-2">
                         <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.bindingMethod')}</label>
@@ -586,22 +546,22 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                             <span className="text-sm">{t('print.backCover')}</span>
                         </label>
                     </div>
-                </div>
+                </fieldset>
 
                 <div className="p-4 border-t border-border">
                     <button 
                         onClick={() => requestPdfExport ? requestPdfExport(() => { void generatePDF(); }) : void generatePDF()}
-                        disabled={isExporting || renderedSheetCount < imposedSheets.length}
+                        disabled={isExporting || !canExport}
                         className="w-full py-3 bg-primary text-primary-foreground rounded-md font-bold flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity shadow-md"
                     >
                         {isExporting ? <RefreshCw size={18} className="animate-spin" /> : <Download size={18} />}
-                        {isExporting ? `${exportStatusText} ${exportProgress}%` : (renderedSheetCount < imposedSheets.length ? t('print.rendering') : t('print.generatePdf'))}
+                        {isExporting ? `${exportStatusText} ${exportProgress}%` : (canExport ? t('print.generatePdf') : t('print.rendering'))}
                     </button>
                 </div>
             </aside>
 
             {/* Main Preview Area */}
-            <main className="flex-1 p-8 overflow-y-auto bg-muted/50 flex flex-col items-center gap-12 pb-32">
+            <main ref={previewRef} className="flex-1 p-8 overflow-y-auto bg-muted/50 flex flex-col items-center gap-12 pb-32">
                 <div className="text-center space-y-1">
                     <h1 className="text-xl font-bold">{t('print.previewTitle')}</h1>
                     <p className="text-sm text-muted-foreground">{t('print.previewDescription', { paper: settings.paper_size })}</p>

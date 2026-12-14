@@ -5,7 +5,7 @@
 This directory contains the Tauri 2 desktop application:
 
 - `src/`: React, TypeScript, editor UI, page rendering, and PDF export.
-- `src-tauri/`: Rust commands, project storage, the local image bridge, and PDF security.
+- `src-tauri/`: Rust commands, project storage, the loopback image and MCP server, and PDF security.
 
 ## Development
 

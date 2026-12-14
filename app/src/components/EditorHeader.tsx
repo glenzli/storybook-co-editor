@@ -87,15 +87,15 @@ export function EditorHeader({
   };
 
   return (
-    <header className="h-12 bg-card border-b border-border flex items-center justify-between px-4 text-sm flex-shrink-0 relative z-30 shadow-sm">
-      <div className="flex items-center gap-4 w-1/3">
-          <span className="font-semibold text-primary flex items-center gap-2">
-              <FileBox size={16} />
-              {projectState?.project_name || t('common.untitled')}
-              {isDirty && !isSaving && <span className="w-2 h-2 rounded-full bg-amber-500" title={t('header.unsavedChanges')} />}
+    <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 bg-card border-b border-border px-3 py-1.5 text-sm flex-shrink-0 relative z-30 shadow-sm sm:h-12 sm:grid-cols-[minmax(0,1fr)_minmax(0,200px)_minmax(max-content,1fr)] sm:px-4 sm:py-0">
+      <div className="flex min-w-0 items-center gap-2 lg:gap-4">
+          <span className="font-semibold text-primary flex min-w-0 items-center gap-2">
+              <FileBox size={16} className="shrink-0" />
+              <span className="truncate" title={projectState?.project_name}>{projectState?.project_name || t('common.untitled')}</span>
+              {isDirty && !isSaving && <span className="w-2 h-2 shrink-0 rounded-full bg-amber-500" title={t('header.unsavedChanges')} />}
           </span>
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground truncate max-w-[200px]" title={currentProjectPath || t('header.unsaved')}>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="hidden text-xs text-muted-foreground truncate max-w-[200px] lg:block" title={currentProjectPath || t('header.unsaved')}>
                 {currentProjectPath ? currentProjectPath.split('/').pop() : `(${t('header.unsaved')})`}
             </span>
             {isSaving && (
@@ -107,7 +107,7 @@ export function EditorHeader({
           </div>
       </div>
 
-      <div className="flex items-center justify-center gap-1 bg-muted p-1 rounded-md border border-border w-1/3 max-w-[200px]">
+      <div className="col-span-2 row-start-2 flex w-full max-w-[200px] items-center justify-center justify-self-center gap-1 bg-muted p-1 rounded-md border border-border sm:col-span-1 sm:row-auto">
           <button 
               onClick={() => setActiveTab('edit')}
               className={`flex-1 py-1 px-3 rounded text-xs font-medium transition-colors ${activeTab === 'edit' ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-muted-foreground/10'}`}
@@ -122,7 +122,7 @@ export function EditorHeader({
           </button>
       </div>
 
-      <div className="flex items-center justify-end gap-1 w-1/3">
+      <div className="col-start-2 row-start-1 flex w-max items-center justify-self-end gap-1 sm:col-start-auto sm:row-start-auto">
           <button onClick={undo} disabled={!canUndo} className={`p-1.5 rounded-md transition-colors ${canUndo ? 'hover:bg-muted text-foreground' : 'text-muted-foreground/30 cursor-not-allowed'}`} title={t('header.undo')}>
               <Undo2 size={14} />
           </button>
@@ -162,7 +162,7 @@ export function EditorHeader({
                 aria-expanded={activeMenu === 'publication'}
               >
                 {exportProgress ? <Loader2 size={14} className="animate-spin" /> : <BookMarked size={14} />}
-                <span>{t('header.publish')}</span>
+                <span className="hidden md:inline">{t('header.publish')}</span>
                 <ChevronDown size={12} className={`transition-transform ${activeMenu === 'publication' ? 'rotate-180' : ''}`} />
               </button>
               {activeMenu === 'publication' && (
@@ -209,7 +209,7 @@ export function EditorHeader({
                 aria-expanded={activeMenu === 'settings'}
               >
                 <Settings size={14} />
-                <span>{t('header.settings')}</span>
+                <span className="hidden md:inline">{t('header.settings')}</span>
                 <ChevronDown size={12} className={`transition-transform ${activeMenu === 'settings' ? 'rotate-180' : ''}`} />
               </button>
               {activeMenu === 'settings' && (

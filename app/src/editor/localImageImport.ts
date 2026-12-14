@@ -1,5 +1,6 @@
 import type { ProjectState } from '../project/model';
-import { remapPageIndexedState } from './pageCollection';
+import { isStoryPlaceholder } from '../project/storyboard';
+import { getFrontMatterPageCount, hasPlannedPages, insertPages, replacePageArtwork } from './pageCollection';
 
 export interface ImportedImage {
   filename: string;
@@ -33,17 +34,17 @@ export function planImageImport(
       added.push(image);
     }
   }
-  const insertionIndex = afterIndex === null
+  const requestedIndex = afterIndex === null
     ? state.visible_images.length
     : Math.max(0, Math.min(state.visible_images.length, afterIndex + 1));
-  const nextImages = [...state.visible_images];
-  nextImages.splice(insertionIndex, 0, ...added.map(image => image.filename));
-  const updates: Partial<ProjectState> = added.length === 0 ? {} : {
-    ...remapPageIndexedState(state, state.visible_images.length, index => (
-      index >= insertionIndex ? index + added.length : index
-    )),
-    visible_images: nextImages,
-  };
+  const insertionIndex = hasPlannedPages(state)
+    ? Math.min(state.visible_images.length, Math.max(getFrontMatterPageCount(state), requestedIndex)) : requestedIndex;
+  const fillsPlaceholder = added.length > 0 && afterIndex !== null
+    && isStoryPlaceholder(state.visible_images[afterIndex] || '');
+  const fill = fillsPlaceholder ? replacePageArtwork(state, afterIndex, added[0].filename) : {};
+  const appended = fillsPlaceholder ? added.slice(1) : added;
+  const updates: Partial<ProjectState> = appended.length > 0
+    ? { ...fill, ...insertPages({ ...state, ...fill }, insertionIndex, appended) } : fill;
   if (added.length > 0 && state.visible_images.length === 0
       && state.canvas_width === 1024 && state.canvas_height === 1024) {
     updates.canvas_width = added[0].width;
@@ -54,6 +55,6 @@ export function planImageImport(
     added: added.length,
     duplicates,
     trashed,
-    selectedIndex: added.length > 0 ? insertionIndex : null,
+    selectedIndex: added.length > 0 ? fillsPlaceholder ? afterIndex : insertionIndex : null,
   };
 }

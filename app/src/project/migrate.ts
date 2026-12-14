@@ -4,9 +4,10 @@ import {
   DEFAULT_PROJECT_LANGUAGE,
   normalizeProjectLanguageTag,
 } from './languages';
+import { getStoryboard } from './storyboard';
 
-export const PROJECT_SCHEMA_VERSION = '20260907.01';
-const PREVIOUS_DATED_SCHEMA_VERSION = '20260906.01';
+export const PROJECT_SCHEMA_VERSION = '20261215.01';
+const LEGACY_DATED_SCHEMAS = ['20260906.01', '20260906.02', '20260907.01'];
 
 type LegacyProjectState = Partial<ProjectState> & {
   author_name?: string;
@@ -61,7 +62,7 @@ export function migrateProjectState(rawState: unknown): ProjectState {
     state.schema_version = PROJECT_SCHEMA_VERSION;
   }
 
-  if ((state.schema_version === PREVIOUS_DATED_SCHEMA_VERSION || state.schema_version === '20260906.02')) {
+  if (typeof state.schema_version === 'string' && LEGACY_DATED_SCHEMAS.includes(state.schema_version)) {
     state.schema_version = PROJECT_SCHEMA_VERSION;
   }
 
@@ -72,8 +73,15 @@ export function migrateProjectState(rawState: unknown): ProjectState {
     state.languages = { [defaultLanguage]: createProjectLanguage(defaultLanguage) };
   }
 
-  if (state.print_settings && typeof state.print_settings === 'object') {
-    delete state.print_settings.cmyk_convert;
+  if (state.print_settings && typeof state.print_settings === 'object' && 'cmyk_convert' in state.print_settings) {
+    const printSettings = { ...state.print_settings };
+    delete printSettings.cmyk_convert;
+    state.print_settings = printSettings;
+  }
+
+  if (state.schema_version === PROJECT_SCHEMA_VERSION && Array.isArray(state.visible_images)
+      && (state.storyboard || state.visible_images.length > 0)) {
+    state.storyboard = getStoryboard({ storyboard: state.storyboard, visible_images: state.visible_images });
   }
 
   return state as ProjectState;

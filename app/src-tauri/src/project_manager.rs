@@ -5,11 +5,21 @@ use crate::project_storage;
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 pub struct ProjectManager {
-    pub active_workspace: Mutex<Option<String>>,
+    pub active_workspace: watch::Sender<Option<String>>,
     pub operation_lock: Mutex<()>,
+}
+
+impl Default for ProjectManager {
+    fn default() -> Self {
+        Self {
+            active_workspace: watch::channel(None).0,
+            operation_lock: Mutex::new(()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -36,7 +46,9 @@ pub fn create_project(
 
     let state = ProjectState::default();
     project_storage::save_state(&workspace_dir, &state)?;
-    *manager.active_workspace.lock().unwrap() = Some(workspace_id.clone());
+    manager
+        .active_workspace
+        .send_replace(Some(workspace_id.clone()));
 
     Ok(ProjectInfo {
         workspace_id,
@@ -60,7 +72,9 @@ pub async fn open_project(
 
     project_archive::extract(&archive_path, &workspace_dir)?;
     let state = project_storage::load_state(&workspace_dir)?;
-    *manager.active_workspace.lock().unwrap() = Some(workspace_id.clone());
+    manager
+        .active_workspace
+        .send_replace(Some(workspace_id.clone()));
 
     Ok(ProjectInfo {
         workspace_id,
@@ -73,20 +87,33 @@ pub async fn save_project(
     app: AppHandle,
     manager: State<'_, ProjectManager>,
     target_path: String,
+    workspace_id: Option<String>,
 ) -> Result<(), String> {
     let _guard = manager
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
-    let active_workspace = manager.active_workspace.lock().unwrap().clone();
-    let workspace_id = active_workspace.ok_or_else(|| "No active project".to_string())?;
+    if let Some(workspace_id) = workspace_id.as_deref() {
+        project_operations::require_workspace(&manager, workspace_id)?;
+    }
+    let workspace_id = project_operations::active_workspace_id(&manager)?;
     let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
-    project_archive::write(&workspace_dir, &target_path, |current, total| {
-        let _ = app.emit(
-            "save-progress",
-            serde_json::json!({ "current": current, "total": total }),
-        );
-    })
+    let state = project_storage::load_state(&workspace_dir)?;
+    let references = state
+        .storyboard
+        .as_ref()
+        .map_or(&[][..], |storyboard| storyboard.references.as_slice());
+    project_archive::write(
+        &workspace_dir,
+        &target_path,
+        references,
+        |current, total| {
+            let _ = app.emit(
+                "save-progress",
+                serde_json::json!({ "current": current, "total": total }),
+            );
+        },
+    )
 }
 
 #[tauri::command]
@@ -95,7 +122,7 @@ pub fn close_project(manager: State<ProjectManager>) -> Result<(), String> {
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
-    *manager.active_workspace.lock().unwrap() = None;
+    manager.active_workspace.send_replace(None);
     Ok(())
 }
 
@@ -104,6 +131,14 @@ pub fn update_project_state(
     app: AppHandle,
     manager: State<ProjectManager>,
     state: ProjectState,
+    workspace_id: Option<String>,
+    expected_last_modified: Option<String>,
 ) -> Result<(), String> {
-    project_operations::save_frontend_state(&app, &manager, state)
+    project_operations::save_frontend_state(
+        &app,
+        &manager,
+        workspace_id.as_deref(),
+        expected_last_modified.as_deref(),
+        state,
+    )
 }

@@ -5,6 +5,7 @@ const BROWSER_EVENT = 'storybook-external-project-update';
 export interface ExternalProjectUpdate {
   workspace_id: string;
   state: ProjectState;
+  base_last_modified?: string;
   source: 'mcp' | string;
 }
 

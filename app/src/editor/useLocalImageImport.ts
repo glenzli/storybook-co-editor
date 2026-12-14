@@ -21,6 +21,10 @@ function isTextTarget(target: EventTarget | null): boolean {
   ));
 }
 
+function inStudio(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('[data-storybook-studio]'));
+}
+
 export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTitle }: {
   workspaceId: string | null;
   enabled: boolean;
@@ -96,10 +100,25 @@ export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTi
     let disposed = false;
     let stop: (() => void) | undefined;
     getCurrentWebview().onDragDropEvent(event => {
-      if (event.payload.type === 'leave' || event.payload.type === 'drop') setDragging(false);
+      if (disposed) return;
+      const payload = event.payload;
+      if (payload.type === 'leave') {
+        setDragging(false);
+        return;
+      }
+      if (payload.type === 'drop') setDragging(false);
+      const { x, y } = payload.position;
+      const studioTarget = inStudio(document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio));
+      if (studioTarget) {
+        setDragging(false);
+        if (payload.type === 'drop') {
+          window.dispatchEvent(new CustomEvent('storybook-studio-drop', { detail: { paths: payload.paths } }));
+        }
+        return;
+      }
       if (!context.current.enabled || running.current) return;
-      if (event.payload.type === 'enter') setDragging(true);
-      if (event.payload.type === 'drop') void importFiles(event.payload.paths);
+      setDragging(payload.type !== 'drop');
+      if (payload.type === 'drop') void importFiles(payload.paths);
     }).then(unlisten => {
       if (disposed) unlisten();
       else stop = unlisten;
@@ -109,7 +128,8 @@ export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTi
 
   useEffect(() => {
     const canPaste = (target: EventTarget | null) => (
-      context.current.enabled && !isTextTarget(target) && !document.querySelector('[aria-modal="true"], [role="dialog"]')
+      context.current.enabled && !isTextTarget(target) && !inStudio(target)
+        && !document.querySelector('[aria-modal="true"], [role="dialog"]')
     );
     const keydown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'v'

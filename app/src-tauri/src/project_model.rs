@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const PROJECT_SCHEMA_VERSION: &str = "20260907.01";
+pub const PROJECT_SCHEMA_VERSION: &str = "20261215.01";
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(untagged)]
@@ -280,6 +280,16 @@ impl Default for ElectronicPdfSettings {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Storyboard {
+    pub page_ids: Vec<String>,
+    pub scenes: HashMap<String, String>,
+    pub source: String,
+    pub style: String,
+    pub references: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ProjectState {
     #[serde(default)]
@@ -288,6 +298,8 @@ pub struct ProjectState {
     pub last_modified: String,
     pub visible_images: Vec<String>,
     pub trashed_images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<Storyboard>,
     #[serde(default)]
     pub source_url_map: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +371,7 @@ impl Default for ProjectState {
             last_modified: chrono::Utc::now().to_rfc3339(),
             visible_images: vec![],
             trashed_images: vec![],
+            storyboard: None,
             source_url_map: HashMap::new(),
             default_language: Some(default_language),
             languages,
@@ -552,6 +565,29 @@ mod tests {
                 .as_ref()
                 .map(|metadata| metadata.language.as_str()),
             Some("zh-CN")
+        );
+    }
+
+    #[test]
+    fn storyboard_round_trips_stable_ids_and_reference_names() {
+        let mut value = serde_json::to_value(ProjectState::default()).unwrap();
+        let storyboard = serde_json::json!({
+            "page_ids": ["cover", "first-page"],
+            "scenes": {"first-page": "The fox arrives at the river."},
+            "source": "A story about a fox",
+            "style": "Watercolor",
+            "references": [format!("style-ref-{}.png", "1".repeat(64))]
+        });
+        value["storyboard"] = storyboard.clone();
+        value["visible_images"] = serde_json::json!(["cover.png", "blank://story-first-page"]);
+
+        let state: ProjectState = serde_json::from_value(value).unwrap();
+        let serialized = serde_json::to_value(state).unwrap();
+        assert_eq!(serialized["schema_version"], "20261215.01");
+        assert_eq!(serialized["storyboard"], storyboard);
+        assert_eq!(
+            serialized["visible_images"],
+            serde_json::json!(["cover.png", "blank://story-first-page"])
         );
     }
 

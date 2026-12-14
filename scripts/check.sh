@@ -10,8 +10,6 @@ check_frontend() {
   pnpm --dir "$ROOT_DIR/app" typecheck
   pnpm --dir "$ROOT_DIR/app" test
   pnpm --dir "$ROOT_DIR/app" build
-  pnpm --dir "$ROOT_DIR/extension" typecheck
-  pnpm --dir "$ROOT_DIR/extension" build
 }
 
 check_rust() {

@@ -1,39 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useState } from 'react';
 
 export interface CodexModelOption {
   model: string;
   displayName: string;
   description: string;
   isDefault: boolean;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
 }
 
-export async function listCodexModels(): Promise<CodexModelOption[]> {
-  return invoke<CodexModelOption[]>('list_codex_models');
-}
+let pendingCatalog: Promise<CodexModelOption[]> | undefined;
 
-export function useCodexAvailability(enabled: boolean): boolean {
-  const [isCodexAvailable, setIsCodexAvailable] = useState(false);
-
-  useEffect(() => {
-    if (!enabled) {
-      setIsCodexAvailable(false);
-      return;
-    }
-    let cancelled = false;
-    listCodexModels()
-      .then(models => {
-        if (!cancelled) setIsCodexAvailable(models.length > 0);
-      })
-      .catch(() => {
-        if (!cancelled) setIsCodexAvailable(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled]);
-
-  return isCodexAvailable;
+export function listCodexModels(): Promise<CodexModelOption[]> {
+  pendingCatalog ??= invoke<CodexModelOption[]>('list_codex_models').finally(() => { pendingCatalog = undefined; });
+  return pendingCatalog;
 }
 
 export function preferredCodexModel(

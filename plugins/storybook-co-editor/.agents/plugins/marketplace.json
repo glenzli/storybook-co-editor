@@ -1,0 +1,12 @@
+{
+  "name": "storybook-co-editor-local",
+  "interface": { "displayName": "Storybook Co-Editor Local" },
+  "plugins": [
+    {
+      "name": "storybook-co-editor",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

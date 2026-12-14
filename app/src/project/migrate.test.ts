@@ -16,6 +16,7 @@ describe('migrateProjectState', () => {
       language: 'en',
     });
     expect(migrated.global_script).toBeUndefined();
+    expect(migrated.storyboard?.page_ids).toEqual(fixture.visible_images.map((_image, index) => `legacy-${index + 1}`));
   });
 
   it('moves the legacy author into the script and discards CMYK configuration', () => {
@@ -52,6 +53,10 @@ describe('migrateProjectState', () => {
     expect(migrateProjectState(state)).toEqual({
       ...state,
       schema_version: PROJECT_SCHEMA_VERSION,
+      storyboard: {
+        page_ids: fixture.visible_images.map((_image, index) => `legacy-${index + 1}`),
+        scenes: {}, source: '', style: '', references: [],
+      },
     });
   });
 
@@ -68,6 +73,10 @@ describe('migrateProjectState', () => {
     expect(migrateProjectState(state)).toEqual({
       ...state,
       schema_version: PROJECT_SCHEMA_VERSION,
+      storyboard: {
+        page_ids: fixture.visible_images.map((_image, index) => `legacy-${index + 1}`),
+        scenes: {}, source: '', style: '', references: [],
+      },
     });
   });
   it('preserves composite effects and upgrades the preceding project schema', () => {

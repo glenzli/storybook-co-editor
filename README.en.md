@@ -4,63 +4,77 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-<p align="center">
-  <img src="docs/images/banner.png" alt="Storybook Co-Editor" width="100%" />
-</p>
+Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, and export electronic and print PDFs. The development build adds **Story Studio**, a sidebar where you can chat with Codex to turn a manuscript into pages, illustrate them in a shared style, and revise the page you have selected.
 
-Storybook Co-Editor is a local storybook layout tool. Its Chrome extension collects images from web pages. The macOS desktop app manages page order and scripts, adjusts images, saves projects, and exports electronic and print PDFs.
+Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-The current version is `1.4.0`. Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
+[Download a release](https://github.com/glenzli/storybook-co-editor/releases) · [Run the development build](#local-development)
 
-- [Download a release](https://github.com/glenzli/storybook-co-editor/releases)
-- Local service: `http://127.0.0.1:14320`
+## *Havoc in Heaven* Demo (Development Preview)
 
-![Chrome extension image controls](docs/images/extension-overlay.png)
+![Page 2 of Havoc in Heaven with the adopted redraw, the updated caption, and the live Codex conversation in the sidebar.](docs/images/story-studio-chat-en.webp)
 
-*The Chrome extension sends web images to a local project and can mark reference images.*
+We opened a copy of *Havoc in Heaven* in the macOS development editor and used one live **GPT-6.2 Sol · Max** request to revise the caption on story page 2 and queue a redraw.
 
-![Storybook editor](docs/images/app-editor.png)
+### From Manuscript to First Illustration
 
-*The desktop app manages pages, scripts, text styles, and image settings.*
+> The Monkey King leapt into the clouds. He swung his golden staff, and the whole palace shook. At the edge of the cloud sea, he saw distant halls stretching across the horizon. The wind whipped the clouds as celestial guards rushed in from every side.
 
-![Prepress imposition](docs/images/app-prepress.png)
+1. In the development build, open **Settings → AI support** and enable **In-editor AI**. Create a project and choose **Paste manuscript** on the canvas. You can also use `+` in Chat to open a `.txt`, `.md`, or `.docx` file.
+2. Choose **Paginate with AI**. In **Review proposed pages**, check and edit each caption and illustration direction, then select **Create pages**. Once created, drag story pages to reorder them. You can also create pages directly from a script with consecutive numbered tags.
+3. Open **Style** in the Chat sidebar, save your art direction, and add up to four reference images. In **Queue**, illustrate a selected page or fill the missing illustrations. A first illustration fills its waiting page when ready. You can also add existing artwork from a local file.
 
-*The prepress view covers paper, binding, margins, crop marks, and duplex printing.*
+<img src="docs/images/story-studio-pagination-en.webp" alt="The pagination preview shows editable captions and illustration directions for pages 1 and 2, with a Create pages button below." width="531" />
+
+The pagination preview is an offline example.
+
+### Revise Page 2 in Chat
+
+Select page 2 of *Havoc in Heaven* and open **Chat** in the right sidebar. Press `⌘K` (`Ctrl+K` on Windows/Linux) in the editor to focus the chat input. The picker at its bottom right controls the model and reasoning effort. The default is **GPT-6.2 Sol · High** when the local Codex catalog supports it.
+
+The live request was in Chinese. Here is the English translation.
+
+> Edit only the selected story page, page 2. Set the caption to “The golden staff split the clouds and shook the palace.” Redraw the same page, brightening the golden arc left by the tip of the staff while keeping the Monkey King's pose, composition, and watercolor texture.
+
+The caption updated directly on the page. We opened **Queue → Compare**, adopted the generated image, then saved and reopened the copy to verify the new caption and illustration.
+
+![The original art and the live Codex redraw candidate side by side for page 2 of Havoc in Heaven.](docs/images/story-studio-redraw-en.webp)
+
+Switch between **Script**, **Style**, and **Chat** in the same sidebar while keeping the canvas size stable. Text and text styling apply to the active content language. Editions share artwork and its image adjustments, illustration directions, and art direction. You can repaginate a single-language book while all pages are waiting for illustrations. For books with illustrations, multiple languages, or print-only pages, revise individual pages. You can undo pagination, text, and styling edits.
+
+The `.scproj` saves applied manuscripts, art direction and references, storyboards, scripts, and artwork. Conversations, the illustration queue, and unapplied drafts belong to the editing session.
 
 ## Current Capabilities
 
-- **Web capture**: read images from web pages, lazy-loaded elements, and common image links; send images or references from an overlay; and deduplicate them by content hash.
-- **Local images**: use **Import images** in the editor sidebar to select multiple files, or drop images into the window. Copy an image or screenshot and press `⌘V` (`Ctrl+V` on Windows/Linux) on the canvas, or choose **Paste image** from the new-page menu. PNG, JPEG, WebP, GIF, BMP, and TIFF are supported. Images are copied into the project, each batch can be undone, and text fields retain normal text paste.
+- **Local images** can be imported in batches with **Import images** in the sidebar or by dropping files into the window. Copy an image or screenshot and press `⌘V` (`Ctrl+V` on Windows/Linux) on the canvas, or choose **New page → Paste image**. The app copies PNG, JPEG, WebP, GIF, BMP, and TIFF images into the project. You can undo each import batch.
 - **Storybook editing**: reorder pages and manage covers, title pages, body pages, blank pages, and trash. Text styles, page backgrounds, image scale, and image position can be set per page type or page. Outline, soft-halo, painted-wash, and clear-panel readability modes keep body text legible over complex art, with per-page text-width control.
 - **Script layout**: map script text to pages with `[Cover]`, `[Author]`, `[Title]`, and numbered tags. Equivalent Chinese tags are also supported.
 - **Image adjustments**: adjust brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL per page, with background processing based on a selected color.
 - **Project storage**: `.scproj` packages contain project data, image assets, and trash. The app supports recent projects, autosave, Save As, undo, and redo; multilingual editions can share artwork while keeping scripts and text styles independent.
 - **PDF export**: export page-by-page electronic PDFs or print PDFs based on paper, binding, and printer margins. Publication metadata, copyright pages, and electronic PDF permissions are supported.
-- **Codex (optional)**: use the local Codex App Server to propose script edits, create pages, and redraw images. Changes and image candidates are reviewed before they are written to the project.
-- **MCP (optional)**: the local MCP service can read the active project and script, replace the script, read page layout, and adjust text positions. Writes use the project modification time to detect concurrent updates.
+- **Codex (optional)** supports pagination, page edits, illustration, and redraw comparison in the development build's Story Studio.
+- **MCP (optional)** lets connected local clients read the project and its pages, apply edits, or queue illustrations. Writes check the project revision.
+
+<details>
+<summary>Manual editing and prepress</summary>
+
+![Manual editing in the storybook editor](docs/images/app-editor.png)
+
+![Prepress imposition and duplex print preview](docs/images/app-prepress.png)
+
+</details>
 
 ## Current Boundaries
 
 - The current release targets Apple silicon macOS and has not been Apple-notarized.
-- The Chrome extension is distributed as a zip archive and must be loaded through Developer Mode in `chrome://extensions`.
 - Editing, storage, image processing, and PDF export run locally. Codex polishing, creation, and redraw send the relevant text, instructions, and selected reference images to the active model service.
 - MCP listens only on `127.0.0.1:14320` and uses a random local token. The token grants read and write access to the open project and should be shared only with trusted local clients.
-- MCP resources omit image pixels. Creation and redraw are started separately by the desktop app, and candidates stay outside `.scproj` until confirmed.
+- The regular MCP resources provide project data and scripts. The development build's `preview_editor_page` tool can request a composite page preview, and `edit_storybook` can submit illustration requests to the desktop queue. The `.scproj` package includes adopted illustrations.
 - PDF permissions record the publisher's intended restrictions. Screenshots and specialized tools can still bypass them. Open passwords apply to one export and are not stored in the project.
 
 ## Installation
 
-Download the current packages from [GitHub Releases](https://github.com/glenzli/storybook-co-editor/releases):
-
-```text
-storybook-co-editor_1.4.0_aarch64.dmg
-storybook-co-editor-extension-v1.4.0.zip
-```
-
-1. Install and open the macOS desktop app.
-2. Unzip the Chrome extension package.
-3. Open `chrome://extensions`, enable Developer Mode, and load the unzipped directory.
-4. Keep the desktop app running and use the extension's `Send` control on a web image.
+Download `storybook-co-editor_<version>_aarch64.dmg`, drag the app into Applications, and open it. [GitHub Releases](https://github.com/glenzli/storybook-co-editor/releases)
 
 If macOS blocks the first launch, right-click the app in Finder and choose Open, or allow it in System Settings.
 
@@ -89,17 +103,23 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 - `[Title]` or `[扉页]` maps to the title page. When a title page exists, numbered body pages shift automatically.
 - `[1]`, `[2]`, and other numeric tags map to body pages.
 
-## Connect Codex
+## Use Codex
 
-1. Open a project and select the robot icon in the toolbar.
-2. Select `Install to Codex` and confirm. The app updates only the `storybook` entry in the Codex user configuration.
-3. Restart Codex or open a new task, then keep Storybook Co-Editor running while using the `storybook` MCP service.
+### Chat Inside the Editor
 
-The same screen can copy an MCP configuration for another local client or rotate the access token. Existing clients must reconnect with the new configuration after a rotation.
+Sign in to Codex on your Mac, then open **Settings → AI support** in the development build and enable **In-editor AI** to use **Chat**. Built-in chat and illustration run through the local Codex App Server. Project files, manual editing, and PDF export work independently of AI.
+
+Chat requests can include the selected page's text, illustration direction, art direction, layout, and preview. Asking for pagination or explicitly attaching the manuscript sends its text. Illustration requests can use style references, art from a preceding page for continuity, and the current artwork for redraws.
+
+### Edit from Codex Desktop
+
+To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, the conversation can see the selected page, edit its caption or layout, and send illustration requests to the Studio queue. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
+
+**Install to Codex** registers `storybook` MCP in the Codex user configuration for use outside the editor. Copy a configuration for other local clients in the same settings panel. Those clients need the new configuration after a token rotation.
+
+On macOS, the editor checks local Codex executable signatures and selects by version. It checks the desktop runtime path, the CLI bundled with ChatGPT or Codex, and locally installed CLIs. Available models and reasoning efforts come from the selected CLI's catalog. You can choose a CLI explicitly with an absolute executable path in `STORYBOOK_CODEX_BIN`.
 
 ## Local Development
-
-Desktop app:
 
 ```sh
 cd app
@@ -107,17 +127,7 @@ pnpm install
 pnpm tauri dev
 ```
 
-Chrome extension:
-
-```sh
-cd extension
-pnpm install
-pnpm dev
-```
-
-Then load `extension/dist` from `chrome://extensions`.
-
-Run the project's maintained checks:
+Run the project's checks from the repository root.
 
 ```sh
 ./scripts/check.sh

@@ -6,6 +6,7 @@ import {
   normalizeProjectLanguageTag,
   resolveProjectLanguageState,
   routeProjectLanguageUpdates,
+  updateProjectLanguageScript,
 } from './languages';
 import { PROJECT_SCHEMA_VERSION } from './migrate';
 
@@ -79,5 +80,14 @@ describe('project content languages', () => {
     expect(getProjectLanguage(updated, 'zh-CN').inner_text_settings?.font_size).toBe(20);
     expect(resolveProjectLanguageState(updated, 'en-US').global_script).toBe('[Cover]\nThe Moon');
     expect(resolveProjectLanguageState(updated, 'en-US').publication_metadata?.language).toBe('en-US');
+  });
+
+  it('rejects a delayed script draft if its language was removed or its source changed', () => {
+    const localized = { ...projectState, ...addProjectLanguage(projectState, 'en-US', { script: '[Cover]\nNew title' }) };
+    expect(updateProjectLanguageScript(localized, 'en-US', '[Cover]\nMy draft', '[Cover]\nOld title')).toBeNull();
+    expect(updateProjectLanguageScript(localized, 'fr-FR', '[Cover]\nLe titre')).toBeNull();
+    const draft = updateProjectLanguageScript(localized, 'en-US', '[Cover]\nMy draft', '[Cover]\nNew title');
+    expect(draft?.languages?.['en-US'].script).toBe('[Cover]\nMy draft');
+    expect(draft?.languages?.['zh-CN']).toEqual(localized.languages?.['zh-CN']);
   });
 });
