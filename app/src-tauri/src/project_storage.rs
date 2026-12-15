@@ -1,4 +1,5 @@
 use crate::project_model::ProjectState;
+use crate::storyboard_assets;
 use crate::{project_manager::ProjectManager, project_operations};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -26,6 +27,9 @@ pub(crate) fn get_workspace_dir_for_active(
 }
 
 pub fn save_state(workspace_dir: &Path, state: &ProjectState) -> Result<(), String> {
+    if let Some(storyboard) = &state.storyboard {
+        storyboard_assets::validate_characters(&storyboard.characters)?;
+    }
     let state_file = workspace_dir.join(PROJECT_STATE_FILENAME);
     let content = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
     let temporary = workspace_dir.join(format!(".project-state-{}", Uuid::new_v4()));

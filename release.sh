@@ -130,17 +130,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新 / What's New
 
-- 新增故事工作台。可以粘贴或导入原稿、审阅分页、添加画风参考，并把配图加入队列。
-- 可在右侧对话里选择 Codex 模型和推理强度，直接修改当前页的配文与版式。重绘完成后可比较原图与候选图，再采用新图。
-- Codex 桌面端可以通过本机 Storybook MCP 预览当前页、编辑内容或提交绘图请求。
-- 桌面端支持批量导入、拖放和粘贴图片。Chrome 扩展及浏览器收图接入已退役，已有绘本项目可直接打开。
-- 文字底纹增加透明白色柔边样式，最近项目可以逐条从列表中移除。
+- 在对话中从选中的插画页提取人物。描述与原画裁图会直接存为角色卡，重复提取可复用已有卡片，整批可撤销。
+- 配图和重绘可复用全书的角色卡和项目画风。画风参考图增至六张。
+- 原稿面板支持自定义分页要求。配文默认沿用原稿语言，审阅时可以修改要求并重新分页。
+- 新建绘本可选择内容语言和画布比例。已有项目可改语言标签、切换比例预设或输入精确宽高。
+- 待配图页直接发送页面上下文。有插画的页面预览超时后，聊天也能继续。
 
-- Story Studio brings manuscript import, pagination review, style references, and an illustration queue to the editor.
-- Choose a Codex model and reasoning effort in sidebar chat. Apply caption and layout edits to the selected page, then compare a redraw with the original before adopting it.
-- Codex Desktop can preview and edit pages or queue illustration requests through the local Storybook MCP connection.
-- Import local images in batches, drag files into the editor, or paste a copied image. The Chrome extension and its browser capture connection have been retired. Existing storybook projects still open in the editor.
-- Text backgrounds support soft translucent white washes. Remove individual entries from the recent projects list.
+- Ask Chat to extract characters from the selected illustration. Descriptions and crops go straight into reusable character cards. A single undo reverts the batch.
+- Illustration and redraw reuse the book’s character cards and art direction. Each book can hold up to six style reference images.
+- Add pagination instructions in the manuscript panel. Captions default to the manuscript’s language, and you can revise the instructions and paginate again during review.
+- Set the content language and canvas ratio when creating a book. In an existing book, change an edition’s language tag, choose an aspect ratio, or enter exact dimensions.
+- Pages awaiting art send their editing context directly. Chat continues if an illustrated page’s preview times out.
 
 ### 下载内容 / Downloads
 

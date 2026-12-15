@@ -20,13 +20,21 @@ We opened a copy of *Havoc in Heaven* in the macOS editor and used one live **GP
 
 > The Monkey King leapt into the clouds. He swung his golden staff, and the whole palace shook. At the edge of the cloud sea, he saw distant halls stretching across the horizon. The wind whipped the clouds as celestial guards rushed in from every side.
 
-1. Open **Settings → AI support** and enable **In-editor AI**. Create a project and choose **Paste manuscript** on the canvas. You can also use `+` in Chat to open a `.txt`, `.md`, or `.docx` file.
-2. Choose **Paginate with AI**. In **Review proposed pages**, check and edit each caption and illustration direction, then select **Create pages**. Once created, drag story pages to reorder them. You can also create pages directly from a script with consecutive numbered tags.
-3. Open **Style** in the Chat sidebar, save your art direction, and add up to four reference images. In **Queue**, illustrate a selected page or fill the missing illustrations. A first illustration fills its waiting page when ready. You can also add existing artwork from a local file.
+1. Choose a content language and canvas ratio in **New storybook**. Open **Settings → AI support** and enable **In-editor AI**. Choose **Paste manuscript** on the canvas or use `+` in Chat to open a `.txt`, `.md`, or `.docx` file.
+2. Before choosing **Paginate with AI**, you can enter **Pagination instructions**, such as a page count or a request to keep the original wording. Captions default to the manuscript’s language. In **Review proposed pages**, check and edit each caption and illustration direction, then select **Create pages**. Once created, drag story pages to reorder them. You can also create pages directly from a script with consecutive numbered tags.
+3. In **Style**, save your art direction and add up to six style reference images. In **Characters**, save names, appearance details, and optional reference images to reuse across the book’s illustrations. In **Queue**, illustrate a selected page or fill the missing illustrations. A first illustration fills its waiting page when ready. You can also add existing artwork from a local file.
 
 <img src="docs/images/story-studio-pagination-en.webp" alt="The pagination preview shows editable captions and illustration directions for pages 1 and 2, with a Create pages button below." width="531" />
 
 The pagination preview is an offline example.
+
+### Extract Character Cards from an Illustration
+
+Select a page with artwork and ask in **Chat**.
+
+> Make a character card for each main character on this page, with a reference image for each.
+
+Story Studio saves the descriptions and crops from the illustration directly to **Characters**. It reuses matching cards, and one undo reverts the batch. When a crop is unavailable, it can still save a description supported by the page. Future illustrations and redraws use the saved cards as references.
 
 ### Revise Page 2 in Chat
 
@@ -42,7 +50,9 @@ The caption updated directly on the page. We opened **Queue → Compare**, adopt
 
 Switch between **Script**, **Style**, and **Chat** in the same sidebar while keeping the canvas size stable. Text and text styling apply to the active content language. Editions share artwork and its image adjustments, illustration directions, and art direction. You can repaginate a single-language book while all pages are waiting for illustrations. For books with illustrations, multiple languages, or print-only pages, revise individual pages. You can undo pagination, text, and styling edits.
 
-The `.scproj` saves applied manuscripts, art direction and references, storyboards, scripts, and artwork. Conversations, the illustration queue, and unapplied drafts belong to the editing session.
+Choose **Change current content language** beside the language selector to change the edition’s language tag while carrying over its script, layout, and publication information. In **Style → Canvas ratio**, choose a preset, enter exact dimensions, or match the current image, then select **Apply**. Aspect-ratio presets keep the current canvas’s longest edge in pixels.
+
+The `.scproj` saves applied manuscripts, art direction and references, saved character cards, storyboards, scripts, and artwork. While the project is open, a follow-up request includes up to the eight most recent exchanges in that conversation. Conversations, the illustration queue, and unapplied drafts belong to the editing session.
 
 ## Current Capabilities
 
@@ -52,7 +62,7 @@ The `.scproj` saves applied manuscripts, art direction and references, storyboar
 - **Image adjustments**: adjust brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL per page, with background processing based on a selected color.
 - **Project storage**: `.scproj` packages contain project data, image assets, and trash. The app supports recent projects, autosave, Save As, undo, and redo; multilingual editions can share artwork while keeping scripts and text styles independent.
 - **PDF export**: export page-by-page electronic PDFs or print PDFs based on paper, binding, and printer margins. Publication metadata, copyright pages, and electronic PDF permissions are supported.
-- **Codex (optional)** supports pagination, page edits, illustration, and redraw comparison in Story Studio.
+- **Codex (optional)** supports pagination, character extraction, page edits, illustration, and redraw comparison in Story Studio.
 - **MCP (optional)** lets connected local clients read the project and its pages, apply edits, or queue illustrations. Writes check the project revision.
 
 <details>
@@ -67,7 +77,7 @@ The `.scproj` saves applied manuscripts, art direction and references, storyboar
 ## Current Boundaries
 
 - The current release targets Apple silicon macOS and has not been Apple-notarized.
-- Editing, storage, image processing, and PDF export run locally. Codex polishing, creation, and redraw send the relevant text, instructions, and selected reference images to the active model service.
+- Editing, storage, image processing, and PDF export run locally, including crops for character references. Codex chat, polishing, creation, and redraw can send the relevant text, instructions, page previews, or reference images to the selected model service.
 - MCP listens only on `127.0.0.1:14320` and uses a random local token. The token grants read and write access to the open project and should be shared only with trusted local clients.
 - The regular MCP resources provide project data and scripts. Use `preview_editor_page` to request a composite page preview and `edit_storybook` to submit illustration requests to the desktop queue. The `.scproj` package includes adopted illustrations.
 - PDF permissions record the publisher's intended restrictions. Screenshots and specialized tools can still bypass them. Open passwords apply to one export and are not stored in the project.
@@ -109,7 +119,7 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 
 Sign in to Codex on your Mac, then open **Settings → AI support** and enable **In-editor AI** to use **Chat**. Built-in chat and illustration run through the local Codex App Server. Project files, manual editing, and PDF export work independently of AI.
 
-Chat requests can include the selected page's text, illustration direction, art direction, layout, and preview. Asking for pagination or explicitly attaching the manuscript sends its text. Illustration requests can use style references, art from a preceding page for continuity, and the current artwork for redraws.
+Chat requests can include the selected page’s text, illustration direction, art direction, layout, and preview, along with character names and descriptions. Asking for pagination or explicitly attaching the manuscript sends its text. Illustration requests can also use character names, descriptions, and reference images, along with style references, art from a preceding page, and the current artwork for redraws.
 
 ### Edit from Codex Desktop
 

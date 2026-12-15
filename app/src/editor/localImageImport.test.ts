@@ -61,6 +61,14 @@ describe('local image import projection', () => {
       .not.toHaveProperty('canvas_width');
   });
 
+  it('preserves an explicitly chosen square canvas when importing the first artwork', () => {
+    const empty = { ...project(), visible_images: [], canvas_size_fixed: true };
+    const { updates } = planImageImport(empty, [image('cover.png')], null);
+    expect({ ...empty, ...updates }).toMatchObject({
+      visible_images: ['cover.png'], canvas_width: 1024, canvas_height: 1024, canvas_size_fixed: true,
+    });
+  });
+
   it('undoes and redoes the whole batch including multilingual page settings', () => {
     const original = project();
     const history = new ProjectHistory<ProjectState>(structuredClone, 50, sameProjectContent);

@@ -1,5 +1,5 @@
-import type { ProjectState, TextReadabilityMode } from '../project/model';
-import { isStoryboardPageId } from '../project/storyboard';
+import type { ProjectState, StoryCharacter, TextReadabilityMode } from '../project/model';
+import { isStoryboardPageId, isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
 import type { StoryImageLayer, StoryPage, StoryTextLayer } from '../utils/storyPageRenderer';
 import type { useStudioModels } from '../components/studio/studioModels';
@@ -12,7 +12,7 @@ export type StudioAction =
   | { type: 'style'; style: string }
   | { type: 'illustrate'; pageId: string; instructions: string }
   | { type: 'select'; pageId: string }
-  | { type: 'materials'; source?: string; references?: string[] }
+  | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[] }
   | { type: 'artwork'; pageId: string; filename: string };
 
 export interface StudioPageContext {
@@ -28,6 +28,23 @@ export interface StudioPageContext {
   imageAdjustments: Omit<StoryImageLayer, 'source'>;
 }
 
+export interface StudioCharacterBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface StudioCharacterExtraction {
+  pageId: string;
+  cards: Array<{
+    name: string;
+    description: string;
+    existingCharacterId: string | null;
+    box: StudioCharacterBox | null;
+  }>;
+}
+
 export interface StudioContext {
   workspaceId: string;
   lastModified: string;
@@ -38,6 +55,7 @@ export interface StudioContext {
   author: string;
   style: string;
   referenceCount: number;
+  characters: Pick<StoryCharacter, 'id' | 'name' | 'description'>[];
   pages: StudioPageContext[];
 }
 
@@ -59,7 +77,8 @@ export interface StudioDockProps {
   onImportImages: () => void;
   selectPage: (index: number) => void;
   apply: (actions: StudioAction[], expectedLastModified: string) => void;
-  preview: (pageId?: string) => Promise<string>;
+  preview: (pageId?: string, signal?: AbortSignal) => Promise<string>;
+  extractCharacterReferences: (pageId: string, boxes: (StudioCharacterBox | null)[], expectedLastModified: string, signal?: AbortSignal) => Promise<(string | undefined)[]>;
   context: () => StudioContext;
   undo: () => void;
   canUndo: boolean;
@@ -71,7 +90,8 @@ type FieldRule = { validate: (value: unknown) => boolean; optional?: true };
 
 export const MAX_STUDIO_PAGES = 120;
 export const MAX_STUDIO_SOURCE_LENGTH = 256_000;
-export const MAX_STUDIO_REFERENCES = 4;
+export const MAX_STUDIO_REFERENCES = 6;
+export const STUDIO_CHARACTER_BOX_SCALE = 1000;
 
 const MAX_STUDIO_ACTIONS = 120;
 const MAX_STUDIO_BATCH_LENGTH = 512_000;
@@ -95,6 +115,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const hasOwn = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
 
+function isCharacterList(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > MAX_STORY_CHARACTERS) return false;
+  const characters = Array.from(value);
+  return characters.every(character => isRecord(character) && isStoryCharacter(character))
+    && new Set(characters.map(character => character.id)).size === characters.length;
+}
+
 function readFields(value: unknown, fields: Record<string, FieldRule>): boolean {
   if (!isRecord(value) || Object.keys(value).some(key => !hasOwn(fields, key))) return false;
   return Object.entries(fields).every(([key, rule]) => (
@@ -104,6 +131,36 @@ function readFields(value: unknown, fields: Record<string, FieldRule>): boolean 
 
 const required = (validate: FieldRule['validate']): FieldRule => ({ validate });
 const optional = (validate: FieldRule['validate']): FieldRule => ({ validate, optional: true });
+
+const characterCoordinate = required(value => typeof value === 'number' && Number.isInteger(value)
+  && value >= 0 && value <= STUDIO_CHARACTER_BOX_SCALE);
+
+export function isStudioCharacterBox(value: unknown): value is StudioCharacterBox {
+  if (!readFields(value, { left: characterCoordinate, top: characterCoordinate, right: characterCoordinate, bottom: characterCoordinate })) return false;
+  const box = value as StudioCharacterBox;
+  return box.left < box.right && box.top < box.bottom;
+}
+
+export function parseStudioCharacterExtraction(value: unknown, context: StudioContext): StudioCharacterExtraction | null {
+  if (value === undefined || value === null) return null;
+  const selectedPage = context.pages.find(page => page.id === context.selectedPageId);
+  const knownIds = new Set(context.characters.map(character => character.id));
+  const cardFields = {
+    name: required(name => typeof name === 'string' && Boolean(name.trim()) && boundedText(MAX_CHARACTER_NAME_LENGTH)(name)),
+    description: required(boundedText(MAX_CHARACTER_DESCRIPTION_LENGTH)),
+    existingCharacterId: required(id => id === null || (isStoryboardPageId(id) && knownIds.has(id))),
+    box: required(box => box === null || isStudioCharacterBox(box)),
+  };
+  if (!selectedPage?.hasImage || selectedPage.printOnly || !readFields(value, {
+    pageId: required(id => isStoryboardPageId(id) && id === selectedPage.id),
+    cards: required(cards => Array.isArray(cards) && cards.length <= MAX_STORY_CHARACTERS
+      && Array.from(cards).every(card => readFields(card, cardFields))),
+  })) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
+
+  const extraction = value as StudioCharacterExtraction;
+  return { ...extraction, cards: extraction.cards.map(card => ({ ...card, name: card.name.trim() })) };
+}
+
 const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
   paginate: {
     cover: required(pageText),
@@ -128,6 +185,7 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     source: optional(boundedText(MAX_STUDIO_SOURCE_LENGTH)),
     references: optional(value => Array.isArray(value) && value.length <= MAX_STUDIO_REFERENCES
       && Array.from(value).every(isStudioImageFilename)),
+    characters: optional(isCharacterList),
   },
   artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename) },
 };

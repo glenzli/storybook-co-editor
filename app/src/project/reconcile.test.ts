@@ -43,6 +43,16 @@ describe('external changes during a local debounce', () => {
     expect(state.canvas_width).toBe(1200);
   });
 
+  it('preserves locally edited characters alongside unrelated external artwork changes', () => {
+    const characters = [{ id: 'fox', name: 'Fox', description: 'With a green coat', reference: `style-ref-${'2'.repeat(64)}.png` }];
+    const local = { ...base, storyboard: { ...base.storyboard!, characters } };
+    const external = { ...base, visible_images: ['cover.png', 'new-a.png', 'b.png'] };
+    const { state, conflict } = reconcileExternalProject(base, local, external);
+    expect(conflict).toBe(false);
+    expect(state.storyboard?.characters).toEqual(characters);
+    expect(state.visible_images).toEqual(external.visible_images);
+  });
+
   it('advances the revision when edits share a clock tick or a previous revision is ahead', () => {
     expect(Date.parse(nextProjectRevision('2070-01-01T00:00:00.000Z'))).toBe(Date.parse('2070-01-01T00:00:00.001Z'));
   });

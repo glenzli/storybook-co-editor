@@ -135,12 +135,20 @@ export interface ProjectLanguage {
   publication_metadata?: PublicationMetadata;
 }
 
+export interface StoryCharacter {
+  id: string;
+  name: string;
+  description: string;
+  reference?: string;
+}
+
 export interface Storyboard {
   page_ids: string[];
   scenes: Record<string, string>;
   source: string;
   style: string;
   references: string[];
+  characters?: StoryCharacter[];
 }
 
 export interface ProjectState {
@@ -163,6 +171,7 @@ export interface ProjectState {
   print_settings?: PrintSettings;
   canvas_width: number;
   canvas_height: number;
+  canvas_size_fixed?: boolean;
   author_text_settings?: TextSettings;
   page_text_overrides?: Record<string, PageTextOverride>;
   page_settings?: Record<string, PageSettings>;

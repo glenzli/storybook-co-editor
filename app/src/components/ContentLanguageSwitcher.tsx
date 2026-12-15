@@ -1,9 +1,10 @@
-import { useState } from 'react';
-import { Languages, Plus, Trash2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Languages, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ProjectLanguageSeed } from '../project/languages';
 import type { ProjectState } from '../project/model';
 import { AddContentLanguageDialog } from './AddContentLanguageDialog';
+import { ChangeContentLanguageDialog } from './ChangeContentLanguageDialog';
 
 interface ContentLanguageSwitcherProps {
   languages: string[];
@@ -14,6 +15,7 @@ interface ContentLanguageSwitcherProps {
   onChange: (language: string) => void;
   onAdd: (language: string, seed?: ProjectLanguageSeed) => void;
   onRemove: (language: string) => void;
+  onRename: (source: string, target: string, expectedLastModified: string) => void;
 }
 
 export function ContentLanguageSwitcher({
@@ -25,9 +27,23 @@ export function ContentLanguageSwitcher({
   onChange,
   onAdd,
   onRemove,
+  onRename,
 }: ContentLanguageSwitcherProps) {
   const { t } = useTranslation();
   const [isAdding, setIsAdding] = useState(false);
+  const renameButton = useRef<HTMLButtonElement>(null);
+  const [editing, setEditing] = useState<{ language: string; save: (language: string) => void } | null>(null);
+
+  const startRename = () => {
+    if (!projectState) return;
+    const revision = projectState.last_modified;
+    setEditing({ language: activeLanguage, save: language => onRename(activeLanguage, language, revision) });
+  };
+
+  const closeRename = () => {
+    setEditing(null);
+    renameButton.current?.focus();
+  };
 
   const removeLanguage = () => {
     if (languages.length <= 1) return;
@@ -58,6 +74,11 @@ export function ContentLanguageSwitcher({
             </option>
           ))}
         </select>
+        <button type="button" ref={renameButton} onClick={startRename} disabled={!projectState}
+          className="rounded p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-30"
+          aria-haspopup="dialog" title={t('contentLanguage.change')} aria-label={t('contentLanguage.change')}>
+          <Pencil size={14} aria-hidden="true" />
+        </button>
         <button
           type="button"
           onClick={() => setIsAdding(true)}
@@ -78,6 +99,7 @@ export function ContentLanguageSwitcher({
           <Trash2 size={14} />
         </button>
       </div>
+      {editing && <ChangeContentLanguageDialog language={editing.language} languages={languages} onSave={editing.save} onClose={closeRename} />}
       {projectState && (
         <AddContentLanguageDialog
           open={isAdding}

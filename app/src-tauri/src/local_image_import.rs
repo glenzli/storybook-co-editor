@@ -395,7 +395,7 @@ mod tests {
         };
         project_storage::save_state(&workspace.0, &state).unwrap();
         let archive = source.0.join("book.scproj");
-        crate::project_archive::write(&workspace.0, archive.to_str().unwrap(), &[], |_, _| {})
+        crate::project_archive::write(&workspace.0, archive.to_str().unwrap(), None, |_, _| {})
             .unwrap();
         crate::project_archive::extract(archive.to_str().unwrap(), &reopened.0).unwrap();
         assert_eq!(

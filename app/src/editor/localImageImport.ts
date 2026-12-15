@@ -1,4 +1,5 @@
 import type { ProjectState } from '../project/model';
+import { canAutoSizeCanvas } from '../project/canvasSize';
 import { isStoryPlaceholder } from '../project/storyboard';
 import { getFrontMatterPageCount, hasPlannedPages, insertPages, replacePageArtwork } from './pageCollection';
 
@@ -45,8 +46,7 @@ export function planImageImport(
   const appended = fillsPlaceholder ? added.slice(1) : added;
   const updates: Partial<ProjectState> = appended.length > 0
     ? { ...fill, ...insertPages({ ...state, ...fill }, insertionIndex, appended) } : fill;
-  if (added.length > 0 && state.visible_images.length === 0
-      && state.canvas_width === 1024 && state.canvas_height === 1024) {
+  if (added.length > 0 && state.visible_images.length === 0 && canAutoSizeCanvas(state)) {
     updates.canvas_width = added[0].width;
     updates.canvas_height = added[0].height;
   }

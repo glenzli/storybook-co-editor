@@ -280,6 +280,15 @@ impl Default for ElectronicPdfSettings {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct StoryboardCharacter {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Storyboard {
@@ -288,6 +297,16 @@ pub struct Storyboard {
     pub source: String,
     pub style: String,
     pub references: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub characters: Vec<StoryboardCharacter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewStorybookOptions {
+    pub language: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -322,6 +341,8 @@ pub struct ProjectState {
     pub canvas_width: u32,
     #[serde(default = "default_canvas_size")]
     pub canvas_height: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canvas_size_fixed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_text_settings: Option<TextSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,7 +357,27 @@ pub struct ProjectState {
 
 impl Default for ProjectState {
     fn default() -> Self {
-        let default_language = "zh-CN".to_string();
+        Self::new_with_language("zh-CN".to_string())
+    }
+}
+
+impl ProjectState {
+    pub(crate) fn new_storybook(options: NewStorybookOptions) -> Result<Self, String> {
+        if !valid_creation_language(&options.language)
+            || !(1..=16_384).contains(&options.canvas_width)
+            || !(1..=16_384).contains(&options.canvas_height)
+        {
+            return Err("PROJECT_CREATION_OPTIONS_INVALID".to_string());
+        }
+        Ok(Self {
+            canvas_width: options.canvas_width,
+            canvas_height: options.canvas_height,
+            canvas_size_fixed: true,
+            ..Self::new_with_language(options.language)
+        })
+    }
+
+    fn new_with_language(default_language: String) -> Self {
         let mut languages = HashMap::new();
         languages.insert(
             default_language.clone(),
@@ -383,6 +424,7 @@ impl Default for ProjectState {
             print_settings: PrintSettings::default(),
             canvas_width: default_canvas_size(),
             canvas_height: default_canvas_size(),
+            canvas_size_fixed: false,
             author_text_settings: None,
             page_text_overrides: None,
             page_settings: HashMap::new(),
@@ -390,9 +432,7 @@ impl Default for ProjectState {
             electronic_pdf_settings: None,
         }
     }
-}
 
-impl ProjectState {
     pub fn default_language_tag(&self) -> String {
         if let Some(language) = self
             .default_language
@@ -482,9 +522,63 @@ impl ProjectState {
     }
 }
 
+fn valid_creation_language(tag: &str) -> bool {
+    // The editor supplies an Intl-canonical tag. Bound and check its subtag shape at IPC.
+    let mut subtags = tag.split('-').peekable();
+    let primary = subtags.next().unwrap_or_default();
+    if tag.len() > 80
+        || !matches!(primary.len(), 2 | 3 | 5..=8)
+        || !primary.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return false;
+    }
+
+    subtags.next_if(|part| {
+        matches!(
+            part.as_bytes(),
+            [b'A'..=b'Z', b'a'..=b'z', b'a'..=b'z', b'a'..=b'z']
+        )
+    });
+    subtags.next_if(|part| {
+        matches!(
+            part.as_bytes(),
+            [b'A'..=b'Z', b'A'..=b'Z'] | [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9']
+        )
+    });
+    let is_lower_alphanumeric = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    };
+    while subtags
+        .next_if(|part| {
+            ((5..=8).contains(&part.len())
+                || (part.len() == 4 && part.as_bytes()[0].is_ascii_digit()))
+                && is_lower_alphanumeric(part)
+        })
+        .is_some()
+    {}
+    while let Some(key) = subtags.next() {
+        if key.len() != 1 || !is_lower_alphanumeric(key) {
+            return false;
+        }
+        let min_size = if key == "x" { 1 } else { 2 };
+        let is_extension_subtag =
+            |part: &&str| (min_size..=8).contains(&part.len()) && is_lower_alphanumeric(part);
+        if subtags.next_if(is_extension_subtag).is_none() {
+            return false;
+        }
+        while subtags.next_if(is_extension_subtag).is_some() {}
+        if key == "x" {
+            return subtags.peek().is_none();
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ProjectSchemaVersion, ProjectState, PROJECT_SCHEMA_VERSION};
+    use super::{NewStorybookOptions, ProjectSchemaVersion, ProjectState, PROJECT_SCHEMA_VERSION};
+    use serde_json::json;
 
     fn assert_json_equivalent(actual: &serde_json::Value, expected: &serde_json::Value) {
         match (actual, expected) {
@@ -558,6 +652,11 @@ mod tests {
         );
         assert_eq!(state.default_language.as_deref(), Some("zh-CN"));
         assert_eq!(state.languages.len(), 1);
+        assert!(!state.canvas_size_fixed);
+        assert!(serde_json::to_value(&state)
+            .unwrap()
+            .get("canvas_size_fixed")
+            .is_none());
         assert_eq!(state.languages["zh-CN"].script, "");
         assert_eq!(
             state.languages["zh-CN"]
@@ -566,6 +665,49 @@ mod tests {
                 .map(|metadata| metadata.language.as_str()),
             Some("zh-CN")
         );
+    }
+
+    #[test]
+    fn project_creation_options_select_the_only_edition_and_fix_the_canvas_size() {
+        let options = serde_json::from_value(json!({
+            "language": "sr-Latn-RS", "canvasWidth": 1440, "canvasHeight": 1080
+        }))
+        .unwrap();
+        let state = ProjectState::new_storybook(options).unwrap();
+        assert_eq!(state.default_language_tag(), "sr-Latn-RS");
+        assert_eq!(state.languages.len(), 1);
+        let language = &state.languages["sr-Latn-RS"];
+        assert_eq!(language.cover_text_settings.font_size, 40.0);
+        assert_eq!(
+            language.publication_metadata.as_ref().unwrap().language,
+            "sr-Latn-RS"
+        );
+        assert_eq!((state.canvas_width, state.canvas_height), (1440, 1080));
+        assert!(state.canvas_size_fixed);
+        let serialized = serde_json::to_value(state).unwrap();
+        assert_eq!(serialized["canvas_size_fixed"], true);
+        let restored: ProjectState = serde_json::from_value(serialized).unwrap();
+        assert!(restored.canvas_size_fixed);
+    }
+
+    #[test]
+    fn project_creation_options_reject_malformed_tags_and_out_of_range_sizes() {
+        for (language, canvas_width, canvas_height) in [
+            ("", 1024, 1024),
+            ("en_US", 1024, 1024),
+            ("en--US", 1024, 1024),
+            ("en-us", 1024, 1024),
+            ("en-u", 1024, 1024),
+            ("en-US", 0, 1024),
+            ("en-US", 1024, 16_385),
+        ] {
+            let result = ProjectState::new_storybook(NewStorybookOptions {
+                language: language.to_string(),
+                canvas_width,
+                canvas_height,
+            });
+            assert!(matches!(result, Err(error) if error == "PROJECT_CREATION_OPTIONS_INVALID"));
+        }
     }
 
     #[test]
@@ -582,6 +724,7 @@ mod tests {
         value["visible_images"] = serde_json::json!(["cover.png", "blank://story-first-page"]);
 
         let state: ProjectState = serde_json::from_value(value).unwrap();
+        assert!(state.storyboard.as_ref().unwrap().characters.is_empty());
         let serialized = serde_json::to_value(state).unwrap();
         assert_eq!(serialized["schema_version"], "20261215.01");
         assert_eq!(serialized["storyboard"], storyboard);
@@ -589,6 +732,21 @@ mod tests {
             serialized["visible_images"],
             serde_json::json!(["cover.png", "blank://story-first-page"])
         );
+    }
+
+    #[test]
+    fn storyboard_serializes_character_cards_without_an_empty_image_field() {
+        let mut value = serde_json::to_value(ProjectState::default()).unwrap();
+        let characters = json!([
+            { "id": "character-fox", "name": "Fox", "description": "Russet fur" },
+            { "id": "character-bird", "name": "Bird", "description": "",
+              "reference": format!("style-ref-{}.png", "1".repeat(64)) }
+        ]);
+        value["storyboard"] = json!({ "characters": characters });
+        let state: ProjectState = serde_json::from_value(value).unwrap();
+        let serialized = serde_json::to_value(state).unwrap();
+        assert_eq!(serialized["schema_version"], PROJECT_SCHEMA_VERSION);
+        assert_eq!(serialized["storyboard"]["characters"], characters);
     }
 
     #[test]

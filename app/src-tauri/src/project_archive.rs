@@ -1,3 +1,4 @@
+use crate::project_model::Storyboard;
 use crate::storyboard_assets::{self, REFERENCE_DIRECTORY};
 use std::collections::HashSet;
 use std::fs::File;
@@ -37,9 +38,30 @@ pub fn extract(archive_path: &str, workspace_dir: &Path) -> Result<(), String> {
 pub fn write(
     workspace_dir: &Path,
     target_path: &str,
-    style_references: &[String],
+    storyboard: Option<&Storyboard>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<(), String> {
+    let mut references = HashSet::new();
+    if let Some(storyboard) = storyboard {
+        storyboard_assets::validate_characters(&storyboard.characters)?;
+        for filename in storyboard
+            .characters
+            .iter()
+            .filter_map(|character| character.reference.as_deref())
+        {
+            if references.insert(filename) {
+                storyboard_assets::reference_path(workspace_dir, filename)?;
+            }
+        }
+        references.extend(
+            storyboard
+                .references
+                .iter()
+                .map(String::as_str)
+                .filter(|filename| storyboard_assets::is_reference_filename(filename)),
+        );
+    }
+
     let temp_path = format!("{}.{}.tmp", target_path, Uuid::new_v4());
     let file = File::create(&temp_path)
         .map_err(|error| format!("Failed to create temp file: {}", error))?;
@@ -47,12 +69,6 @@ pub fn write(
     let options = FileOptions::<()>::default()
         .compression_method(zip::CompressionMethod::Stored)
         .unix_permissions(0o755);
-    let style_references: HashSet<_> = style_references
-        .iter()
-        .filter(|filename| storyboard_assets::is_reference_filename(filename))
-        .map(String::as_str)
-        .collect();
-
     let entries: Vec<_> = WalkDir::new(workspace_dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -69,7 +85,7 @@ pub fn write(
                 .strip_prefix(REFERENCE_DIRECTORY)
                 .and_then(|value| value.strip_prefix('/'))
             {
-                if !entry.file_type().is_file() || !style_references.contains(filename) {
+                if !entry.file_type().is_file() || !references.contains(filename) {
                     return None;
                 }
             }
@@ -141,9 +157,14 @@ mod tests {
         .unwrap();
 
         let mut final_progress = None;
-        write(&source, archive.to_str().unwrap(), &[], |current, total| {
-            final_progress = Some((current, total));
-        })
+        write(
+            &source,
+            archive.to_str().unwrap(),
+            None,
+            |current, total| {
+                final_progress = Some((current, total));
+            },
+        )
         .unwrap();
         fs::create_dir_all(&extracted).unwrap();
         extract(archive.to_str().unwrap(), &extracted).unwrap();

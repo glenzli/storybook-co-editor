@@ -17,6 +17,7 @@ describe('migrateProjectState', () => {
     });
     expect(migrated.global_script).toBeUndefined();
     expect(migrated.storyboard?.page_ids).toEqual(fixture.visible_images.map((_image, index) => `legacy-${index + 1}`));
+    expect(migrated.storyboard?.characters).toEqual([]);
   });
 
   it('moves the legacy author into the script and discards CMYK configuration', () => {
@@ -55,7 +56,7 @@ describe('migrateProjectState', () => {
       schema_version: PROJECT_SCHEMA_VERSION,
       storyboard: {
         page_ids: fixture.visible_images.map((_image, index) => `legacy-${index + 1}`),
-        scenes: {}, source: '', style: '', references: [],
+        scenes: {}, source: '', style: '', references: [], characters: [],
       },
     });
   });
@@ -75,7 +76,7 @@ describe('migrateProjectState', () => {
       schema_version: PROJECT_SCHEMA_VERSION,
       storyboard: {
         page_ids: fixture.visible_images.map((_image, index) => `legacy-${index + 1}`),
-        scenes: {}, source: '', style: '', references: [],
+        scenes: {}, source: '', style: '', references: [], characters: [],
       },
     });
   });
@@ -88,4 +89,12 @@ describe('migrateProjectState', () => {
     expect(result.languages?.en.cover_text_settings?.text_effects).toEqual(effects);
   });
 
+  it('preserves characters and references when opening a saved storyboard', () => {
+    const character = { id: 'harrier', name: '小鹞', description: '', reference: `style-ref-${'7'.repeat(64)}.png` };
+    const storyboard = { page_ids: [], scenes: {}, source: '原稿', style: '水彩', references: [], characters: [character] };
+    const result = migrateProjectState({ ...fixture, visible_images: [], schema_version: PROJECT_SCHEMA_VERSION, storyboard });
+    expect(result.storyboard).toEqual(storyboard);
+    const beforeCharacters = migrateProjectState({ ...result, storyboard: { ...storyboard, characters: undefined } });
+    expect(beforeCharacters.storyboard).toEqual({ ...storyboard, characters: [] });
+  });
 });

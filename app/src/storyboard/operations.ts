@@ -149,6 +149,7 @@ export function applyStudioBatch(
         ...board,
         source: action.source ?? board.source,
         references: action.references === undefined ? board.references : [...new Set(action.references)],
+        characters: action.characters?.map(character => ({ ...character, name: character.name.trim() })) ?? board.characters,
       } };
     } else if (action.type === 'paginate') {
       state = paginate(state, language, action, allowRepagination);

@@ -3,12 +3,15 @@ import type { ProjectState } from './model';
 import {
   addProjectLanguage,
   getProjectLanguage,
+  getProjectLanguageTags,
+  MAX_PROJECT_LANGUAGE_TAG_LENGTH,
   normalizeProjectLanguageTag,
+  renameProjectLanguage,
   resolveProjectLanguageState,
   routeProjectLanguageUpdates,
   updateProjectLanguageScript,
 } from './languages';
-import { PROJECT_SCHEMA_VERSION } from './migrate';
+import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 
 const projectState: ProjectState = {
   schema_version: PROJECT_SCHEMA_VERSION,
@@ -80,6 +83,72 @@ describe('project content languages', () => {
     expect(getProjectLanguage(updated, 'zh-CN').inner_text_settings?.font_size).toBe(20);
     expect(resolveProjectLanguageState(updated, 'en-US').global_script).toBe('[Cover]\nThe Moon');
     expect(resolveProjectLanguageState(updated, 'en-US').publication_metadata?.language).toBe('en-US');
+  });
+
+  it('renames the default edition and its publication language without changing shared project fields', () => {
+    const withEnglish = { ...projectState, ...addProjectLanguage(projectState, 'en-US', { script: 'The Moon' }) };
+    const originalEdition = getProjectLanguage(withEnglish, 'zh-CN');
+    const originalState = structuredClone(withEnglish);
+    const patch = renameProjectLanguage(withEnglish, 'zh-CN', 'fr_fr');
+    const updated = { ...withEnglish, ...patch };
+
+    expect(patch).toEqual({
+      default_language: 'fr-FR',
+      languages: {
+        'fr-FR': { ...originalEdition, publication_metadata: { title: '月亮', language: 'fr-FR' } },
+        'en-US': withEnglish.languages?.['en-US'],
+      },
+    });
+    expect(getProjectLanguageTags(updated)).toEqual(['fr-FR', 'en-US']);
+    expect(resolveProjectLanguageState(updated).page_text_overrides).toEqual(originalEdition.page_text_overrides);
+    expect(updated.visible_images).toBe(withEnglish.visible_images);
+    expect(updated.canvas_width).toBe(withEnglish.canvas_width);
+    expect(withEnglish).toEqual(originalState);
+  });
+
+  it('keeps the default edition when changing a different edition', () => {
+    const withEnglish = { ...projectState, ...addProjectLanguage(projectState, 'en-US', { script: 'The Moon' }) };
+    const patch = renameProjectLanguage(withEnglish, 'en-US', 'ar');
+    const updated = { ...withEnglish, ...patch };
+
+    expect(patch?.default_language).toBe('zh-CN');
+    expect(getProjectLanguage(updated, 'ar').script).toBe('The Moon');
+    expect(updated.languages?.['zh-CN']).toBe(withEnglish.languages?.['zh-CN']);
+    expect(updated.languages?.['en-US']).toBeUndefined();
+  });
+
+  it('rejects canonically equivalent collisions and invalid, oversized, missing, or unchanged choices', () => {
+    const legacyEnglish = { ...projectState, ...addProjectLanguage(projectState, 'en_us') };
+    const longTag = `en-x-${Array<string>(11).fill('abcdefgh').join('-')}`;
+    expect(normalizeProjectLanguageTag(longTag)!.length).toBeGreaterThan(MAX_PROJECT_LANGUAGE_TAG_LENGTH);
+    expect(renameProjectLanguage(legacyEnglish, 'zh-CN', 'en-US')).toBeNull();
+    expect(renameProjectLanguage(legacyEnglish, 'zh-CN', 'not a tag')).toBeNull();
+    expect(renameProjectLanguage(legacyEnglish, 'zh-CN', longTag)).toBeNull();
+    expect(renameProjectLanguage(legacyEnglish, 'it-IT', 'fr-FR')).toBeNull();
+    expect(renameProjectLanguage(legacyEnglish, 'zh-CN', 'ZH_cn')).toBeNull();
+  });
+
+  it('migrates the legacy script, page styles, and publication fields to the renamed edition', () => {
+    const legacy: ProjectState = {
+      ...projectState,
+      schema_version: 2,
+      languages: undefined,
+      default_language: undefined,
+      global_script: '[Cover]\nLegacy text',
+      cover_text_settings: { font_size: 28 },
+      page_text_overrides: { '0': { offset_x: 0, offset_y: 12 } },
+      publication_metadata: { language: 'zh-CN', title: 'Legacy book', identifiers: [{ scheme: 'ISBN', value: '1' }] },
+    };
+    for (const state of [legacy, migrateProjectState(legacy)]) {
+      const patched = { ...state, ...renameProjectLanguage(state, 'zh-CN', 'en-GB') };
+      expect(patched.default_language).toBe('en-GB');
+      expect(getProjectLanguage(patched, 'en-GB')).toMatchObject({
+        script: '[Cover]\nLegacy text',
+        cover_text_settings: { font_size: 28 },
+        page_text_overrides: { '0': { offset_y: 12 } },
+        publication_metadata: { language: 'en-GB', title: 'Legacy book', identifiers: [{ scheme: 'ISBN', value: '1' }] },
+      });
+    }
   });
 
   it('rejects a delayed script draft if its language was removed or its source changed', () => {

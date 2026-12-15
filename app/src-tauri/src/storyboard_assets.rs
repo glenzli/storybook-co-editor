@@ -2,10 +2,13 @@ use crate::local_image_import::{
     prepare_clipboard, prepare_file, prepare_image, PreparedImage, MAX_FILE_BYTES,
 };
 use crate::project_manager::ProjectManager;
+use crate::project_model::StoryboardCharacter;
+use crate::storyboard_jobs::valid_id;
 use crate::{project_operations, project_storage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,6 +24,9 @@ const MAX_DOCX_XML_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const REFERENCE_DIRECTORY: &str = "storyboard-references";
 const REFERENCE_PREFIX: &str = "style-ref-";
 const MAX_PREVIEW_BASE64: usize = 10_000_000;
+pub(crate) const MAX_CHARACTERS: usize = 16;
+const MAX_CHARACTER_NAME_UNITS: usize = 80;
+const MAX_CHARACTER_DESCRIPTION_UNITS: usize = 1000;
 
 fn read_bounded(file: impl Read, limit: u64, read_error: &str) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -197,6 +203,55 @@ pub(crate) fn is_reference_filename(filename: &str) -> bool {
         && matches!(extension, "png" | "jpg" | "webp" | "gif")
 }
 
+pub(crate) fn valid_character_text(name: &str, description: &str) -> bool {
+    // Match String.trim() in the editor, including BOM and excluding NEL.
+    let trimmed =
+        name.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}');
+    !trimmed.is_empty()
+        && name.encode_utf16().count() <= MAX_CHARACTER_NAME_UNITS
+        && description.encode_utf16().count() <= MAX_CHARACTER_DESCRIPTION_UNITS
+        && !name.contains('\0')
+        && !description.contains('\0')
+}
+
+pub(crate) fn validate_characters(characters: &[StoryboardCharacter]) -> Result<(), String> {
+    const RESERVED_IDS: &[&str] = &[
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+        "__proto__",
+        "constructor",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "toLocaleString",
+        "toString",
+        "valueOf",
+    ];
+    if characters.len() > MAX_CHARACTERS {
+        return Err("STORYBOARD_CHARACTERS_INVALID".to_string());
+    }
+    let mut ids = HashSet::new();
+    for character in characters {
+        if !valid_id(&character.id, 96)
+            || RESERVED_IDS.contains(&character.id.as_str())
+            || !ids.insert(&character.id)
+            || !valid_character_text(&character.name, &character.description)
+        {
+            return Err("STORYBOARD_CHARACTERS_INVALID".to_string());
+        }
+        if character
+            .reference
+            .as_deref()
+            .is_some_and(|filename| !is_reference_filename(filename))
+        {
+            return Err("STORYBOARD_REFERENCE_INVALID".to_string());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reference_path(workspace: &Path, filename: &str) -> Result<PathBuf, String> {
     if !is_reference_filename(filename) {
         return Err("STORYBOARD_REFERENCE_INVALID".to_string());
@@ -303,7 +358,7 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
-    fn word_text_and_style_references_survive_project_archiving() {
+    fn word_text_and_storyboard_references_survive_project_archiving() {
         let root = std::env::temp_dir().join(format!("storybook-assets-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let document = root.join("book.docx");
@@ -327,6 +382,9 @@ mod tests {
         let encoded = format!("data:image/png;base64,{}", STANDARD.encode(&image.bytes));
         let filename = persist_reference(&workspace, prepare_data_url(&encoded).unwrap()).unwrap();
         let archive = root.join("book.scproj");
+        let character_image = prepare_clipboard(1, 1, &[255, 200, 90, 255]).unwrap();
+        let character_bytes = character_image.bytes.clone();
+        let character_filename = persist_reference(&workspace, character_image).unwrap();
         let omitted = persist_reference(
             &workspace,
             prepare_clipboard(1, 1, &[255, 0, 0, 255]).unwrap(),
@@ -350,6 +408,20 @@ mod tests {
                 source,
                 style: "Watercolor on rough paper".to_string(),
                 references: vec![filename.clone()],
+                characters: vec![
+                    StoryboardCharacter {
+                        id: "character-fox".to_string(),
+                        name: "Fox".to_string(),
+                        description: "Gold fur and a long tail".to_string(),
+                        reference: Some(character_filename.clone()),
+                    },
+                    StoryboardCharacter {
+                        id: "character-bird".to_string(),
+                        name: "Bird".to_string(),
+                        description: String::new(),
+                        reference: Some(filename.clone()),
+                    },
+                ],
             }),
             ..Default::default()
         };
@@ -357,13 +429,24 @@ mod tests {
         crate::project_archive::write(
             &workspace,
             archive.to_str().unwrap(),
-            std::slice::from_ref(&filename),
+            state.storyboard.as_ref(),
             |_, _| {},
         )
         .unwrap();
+        let zip = ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        assert_eq!(
+            zip.file_names()
+                .filter(|name| name.starts_with("storyboard-references/style-ref-"))
+                .count(),
+            2
+        );
+        drop(zip);
         crate::project_archive::extract(archive.to_str().unwrap(), &reopened).unwrap();
         let reference = reference_path(&reopened, &filename).unwrap();
         assert_eq!(fs::read(reference).unwrap(), image.bytes);
+        let character_reference = reference_path(&reopened, &character_filename).unwrap();
+        assert_eq!(fs::read(character_reference).unwrap(), character_bytes);
+        assert!(reference_path(&workspace, &omitted).is_ok());
         assert!(!reopened.join(&filename).exists());
         assert!(reference_path(&reopened, &omitted).is_err());
         assert!(!reopened.join("codex-candidates").exists());
@@ -384,7 +467,74 @@ mod tests {
         assert_eq!(storyboard.source, "One & two.\n\nA fox.\nA river.");
         assert_eq!(storyboard.style, "Watercolor on rough paper");
         assert!(reference_path(&reopened, "../page.png").is_err());
+
+        let prior_archive = fs::read(&archive).unwrap();
+        fs::remove_file(reference_path(&workspace, &character_filename).unwrap()).unwrap();
+        let error = crate::project_archive::write(
+            &workspace,
+            archive.to_str().unwrap(),
+            state.storyboard.as_ref(),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, "STORYBOARD_REFERENCE_MISSING");
+        assert_eq!(fs::read(&archive).unwrap(), prior_archive);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn character_cards_validate_shared_utf16_limits_and_reference_names() {
+        let card = StoryboardCharacter {
+            id: "character-fox".to_string(),
+            name: "🦊".repeat(40),
+            description: "🧣".repeat(500),
+            reference: None,
+        };
+        assert!(validate_characters(std::slice::from_ref(&card)).is_ok());
+        assert!(validate_characters(&[card.clone(), card.clone()]).is_err());
+
+        for invalid in [
+            StoryboardCharacter {
+                id: "constructor".to_string(),
+                ..card.clone()
+            },
+            StoryboardCharacter {
+                name: "  \u{feff}".to_string(),
+                ..card.clone()
+            },
+            StoryboardCharacter {
+                name: "🦊".repeat(41),
+                ..card.clone()
+            },
+            StoryboardCharacter {
+                description: "🧣".repeat(501),
+                ..card.clone()
+            },
+            StoryboardCharacter {
+                description: "fur\0".to_string(),
+                ..card.clone()
+            },
+        ] {
+            assert_eq!(
+                validate_characters(&[invalid]).unwrap_err(),
+                "STORYBOARD_CHARACTERS_INVALID"
+            );
+        }
+        let mut cards: Vec<_> = (0..17)
+            .map(|index| StoryboardCharacter {
+                id: format!("character-{index}"),
+                name: format!("Character {index}"),
+                description: String::new(),
+                reference: None,
+            })
+            .collect();
+        assert!(validate_characters(&cards[..16]).is_ok());
+        assert!(validate_characters(&cards).is_err());
+        cards[0].reference = Some("../reference.png".to_string());
+        assert_eq!(
+            validate_characters(&cards[..16]).unwrap_err(),
+            "STORYBOARD_REFERENCE_INVALID"
+        );
     }
 
     #[test]

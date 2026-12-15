@@ -3,6 +3,7 @@ import type { ProjectLanguage, ProjectState } from './model';
 export type ProjectLanguageSeed = Pick<ProjectLanguage, 'script' | 'publication_metadata'>;
 
 export const DEFAULT_PROJECT_LANGUAGE = 'zh-CN';
+export const MAX_PROJECT_LANGUAGE_TAG_LENGTH = 80;
 
 const LANGUAGE_STATE_KEYS = [
   'global_script',
@@ -22,6 +23,10 @@ export function normalizeProjectLanguageTag(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function isProjectLanguageTagTaken(tags: string[], target: string, source: string): boolean {
+  return tags.some(tag => tag !== source && (normalizeProjectLanguageTag(tag) || tag) === target);
 }
 
 export function createProjectLanguage(language: string, script = ''): ProjectLanguage {
@@ -179,6 +184,28 @@ export function addProjectLanguage(
       [language]: nextLanguage,
     },
   };
+}
+
+export function renameProjectLanguage(
+  projectState: ProjectState,
+  source: string,
+  target: string,
+): Pick<ProjectState, 'languages' | 'default_language'> | null {
+  const language = normalizeProjectLanguageTag(target);
+  const tags = getProjectLanguageTags(projectState);
+  if (!language || language.length > MAX_PROJECT_LANGUAGE_TAG_LENGTH || language === source
+    || !tags.includes(source) || isProjectLanguageTagTaken(tags, language, source)) return null;
+
+  const current = getProjectLanguage(projectState, source);
+  const metadata = current.publication_metadata;
+  const languages = { ...projectState.languages };
+  delete languages[source];
+  languages[language] = {
+    ...current,
+    ...(metadata && { publication_metadata: { ...metadata, language } }),
+  };
+  const defaultLanguage = getDefaultProjectLanguage(projectState);
+  return { languages, default_language: defaultLanguage === source ? language : defaultLanguage };
 }
 
 export function removeProjectLanguage(projectState: ProjectState, language: string): Partial<ProjectState> {

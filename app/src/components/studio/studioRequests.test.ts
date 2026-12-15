@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import type { StudioContext } from '../../storyboard/contract';
+import type { TFunction } from 'i18next';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ProjectState } from '../../project/model';
+import type { StudioContext, StudioDockProps } from '../../storyboard/contract';
 import { resolveStudioModel } from './studioModels';
-import { buildManualPagination, sameStudioRevision } from './studioRequests';
+import {
+  buildManualPagination, buildPaginationIntent, captureStudioChatPreview, sameStudioRevision,
+  storyIllustrationReferences, STUDIO_CHAT_PREVIEW_TIMEOUT_MS, studioChatPreviewPage,
+} from './studioRequests';
 
 describe('manual storyboard pagination', () => {
   it('uses the existing script grammar for bilingual tags and preserves the caption order', () => {
@@ -20,6 +25,79 @@ describe('manual storyboard pagination', () => {
     'Unstructured source before the tagged pages\n[1]\nStory',
   ])('rejects scripts that would silently lose material: %s', (script) => {
     expect(buildManualPagination(script)).toBeNull();
+  });
+});
+
+it('pairs revision instructions with the original manuscript and reviewed draft', () => {
+  const t = ((key: string) => key) as TFunction;
+  const source = '小鹞在树上等到黄昏。';
+  const proposal = buildManualPagination('[Cover]\n小鹞\n[1]\n小鹞等到黄昏。')!;
+  expect(buildPaginationIntent(t, source, '')).toEqual({
+    message: 'studio.paginatePrompt', source, proposal: undefined, userLabel: 'studio.paginate',
+  });
+  expect(buildPaginationIntent(t, source, '  保留原文，分成 8 页。  ', proposal)).toEqual({
+    message: 'studio.revisePrompt\n\n保留原文，分成 8 页。', source, proposal, userLabel: '保留原文，分成 8 页。',
+  });
+});
+
+describe('optional chat preview', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('skips visual capture for unillustrated pages and manuscript requests', () => {
+    expect(studioChatPreviewPage(undefined, {})).toBeUndefined();
+    expect(studioChatPreviewPage({ id: 'placeholder', hasImage: false }, {})).toBeUndefined();
+    const page = { id: 'illustrated', hasImage: true };
+    expect(studioChatPreviewPage(page, { source: 'Original text' })).toBeUndefined();
+    expect(studioChatPreviewPage(page, {})).toBe(page.id);
+  });
+
+  it('falls back when visual capture never resolves and allows a later preview', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const preview = vi.fn<StudioDockProps['preview']>(() => new Promise(() => {}));
+    const done = vi.fn();
+    const pending = captureStudioChatPreview(preview, 'illustrated', controller).then(done);
+    await vi.advanceTimersByTimeAsync(STUDIO_CHAT_PREVIEW_TIMEOUT_MS - 1);
+    expect(preview).toHaveBeenCalledWith('illustrated', controller.signal);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(controller.signal.aborted).toBe(true);
+    expect(done).toHaveBeenCalledExactlyOnceWith(undefined);
+
+    preview.mockResolvedValueOnce('preview-image');
+    const nextController = new AbortController();
+    await expect(captureStudioChatPreview(preview, 'illustrated', nextController)).resolves.toBe('preview-image');
+    expect(nextController.signal.aborted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('settles an aborted capture immediately and ignores a late image', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    let complete: (image: string) => void = () => {};
+    const preview = () => new Promise<string>(resolve => { complete = resolve; });
+    const pending = captureStudioChatPreview(preview, 'illustrated', controller);
+    await Promise.resolve();
+    controller.abort();
+    await expect(pending).resolves.toBeUndefined();
+    complete('late-image');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it('passes up to six distinct style images and an approved continuity image with or without character cards', () => {
+  const styles = Array.from({ length: 6 }, (_, index) => `style-ref-${String(index).repeat(64)}.png`);
+  const project: ProjectState = {
+    project_name: 'Book', last_modified: 'initial', canvas_width: 320, canvas_height: 240,
+    visible_images: ['previous.png', 'blank://story-planned', 'current.png'], trashed_images: [],
+    storyboard: { page_ids: [], scenes: {}, source: '', style: '', references: ['current.png', styles[0], ...styles] },
+  };
+  expect(storyIllustrationReferences(project, 2, 'current.png')).toEqual({ references: [...styles, 'previous.png'], characters: [] });
+  const character = { id: 'fox', name: 'Fox', description: 'A red scarf', reference: `style-ref-${'a'.repeat(64)}.png` };
+  const withCharacters = { ...project, storyboard: { ...project.storyboard!, characters: [character] } };
+  expect(storyIllustrationReferences(withCharacters, 2, 'current.png')).toEqual({
+    references: [...styles, 'previous.png'], characters: [character],
   });
 });
 
@@ -60,7 +138,7 @@ describe('studio model selection', () => {
 it('binds a response to its project, revision, and language while allowing page selection to change', () => {
   const start: StudioContext = {
     workspaceId: 'book-a', lastModified: 'initial', language: 'en-US', selectedPageId: 'page-a', canvasWidth: 320,
-    canvasHeight: 240, style: '', author: '', referenceCount: 0, pages: [],
+    canvasHeight: 240, style: '', author: '', referenceCount: 0, characters: [], pages: [],
   };
   expect(sameStudioRevision(start, { ...start, selectedPageId: 'page-b' })).toBe(true);
   expect(sameStudioRevision(start, { ...start, workspaceId: 'book-b' })).toBe(false);

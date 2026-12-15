@@ -398,12 +398,24 @@ export function drawStoryPageText(
   });
 }
 
-function loadImage(source: string): Promise<HTMLImageElement> {
+function loadImage(source: string, signal?: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const image = new Image();
     image.crossOrigin = 'anonymous';
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error(`Failed to load image: ${source}`));
+    const cleanup = () => {
+      image.onload = null;
+      image.onerror = null;
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      image.removeAttribute('src');
+      reject(signal?.reason);
+    };
+    image.onload = () => { cleanup(); resolve(image); };
+    image.onerror = () => { cleanup(); reject(new Error(`Failed to load image: ${source}`)); };
+    signal?.addEventListener('abort', abort, { once: true });
     image.src = source;
   });
 }
@@ -421,7 +433,7 @@ function hasPixelAdjustments(adjustments: ProAdjustments): boolean {
     || (adjustments.selective_colors?.length ?? 0) > 0;
 }
 
-function boundedRasterSize(width: number, height: number, maxDimension: number): [number, number] {
+export function boundedRasterSize(width: number, height: number, maxDimension: number): [number, number] {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     throw new Error('Invalid page dimensions');
   }
@@ -429,7 +441,8 @@ function boundedRasterSize(width: number, height: number, maxDimension: number):
   return [Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio))];
 }
 
-export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimension?: number): Promise<HTMLCanvasElement> {
+export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimension?: number, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+  signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
   const [width, height] = maxDimension === undefined
     ? [page.width, page.height] : boundedRasterSize(page.width, page.height, maxDimension);
@@ -442,7 +455,7 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimensi
   ctx.fillRect(0, 0, width, height);
 
   if (!page.image.source.startsWith('blank://')) {
-    const image = await loadImage(page.image.source);
+    const image = await loadImage(page.image.source, signal);
     const processed = document.createElement('canvas');
     const [imageWidth, imageHeight] = maxDimension === undefined
       ? [image.naturalWidth, image.naturalHeight] : boundedRasterSize(image.naturalWidth, image.naturalHeight, maxDimension);
@@ -471,8 +484,8 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimensi
   return canvas;
 }
 
-export async function renderStoryPageToCanvas(page: StoryPage, maxDimension?: number): Promise<HTMLCanvasElement> {
-  const canvas = await renderStoryPageArtworkToCanvas(page, maxDimension);
+export async function renderStoryPageToCanvas(page: StoryPage, maxDimension?: number, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+  const canvas = await renderStoryPageArtworkToCanvas(page, maxDimension, signal);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
   drawStoryPageText(ctx, page, maxDimension === undefined ? undefined : {

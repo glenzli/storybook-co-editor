@@ -4,9 +4,13 @@ import { listen } from '@tauri-apps/api/event';
 import { getDefaultProjectLanguage, getProjectLanguageTags } from '../project/languages';
 import { sameProjectContent } from '../project/history';
 import type { ProjectInfo, ProjectState } from '../project/model';
-import { parseLocalStudioActions, parseStudioActions, requireStudioLanguage, type StudioDockProps } from './contract';
+import { isPagePrintOnly } from '../project/pageSettings';
+import { getStoryboard, isStoryboardReferenceFilename, MAX_STORY_CHARACTERS } from '../project/storyboard';
+import { isStudioCharacterBox, parseLocalStudioActions, parseStudioActions, requireStudioLanguage, type StudioCharacterBox, type StudioDockProps } from './contract';
 import { applyStudioBatch } from './operations';
-import { buildStudioContext, previewWorkspacePage } from './preview';
+import { buildStudioContext, previewWorkspacePage, renderCharacterReferenceCrops } from './preview';
+
+const CHARACTER_REFERENCE_DEADLINE_MS = 7_000;
 
 export interface BridgeHost {
   workspaceId: string | null;
@@ -42,6 +46,81 @@ function requireOpenProject(host: BridgeHost, workspaceId?: string, revision?: s
 
 function requireLiveRequest(request: EditorRequest) {
   if (!Number.isFinite(request.expiresAt) || Date.now() >= request.expiresAt) throw new Error('STUDIO_REQUEST_EXPIRED');
+}
+
+async function importCharacterReference(workspaceId: string, dataUrl: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([invoke<string>('storyboard_import_reference', { workspaceId, dataUrl }), cancelled]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function extractWorkspaceCharacterReferences(
+  getHost: () => BridgeHost,
+  workspaceId: string | undefined,
+  pageId: string,
+  boxes: (StudioCharacterBox | null)[],
+  expectedLastModified: string,
+  signal?: AbortSignal,
+): Promise<(string | undefined)[]> {
+  signal?.throwIfAborted();
+  if (!expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
+  const { snapshot, language } = requireOpenProject(getHost(), workspaceId, expectedLastModified);
+  const index = getStoryboard(snapshot.state).page_ids.indexOf(pageId);
+  const image = snapshot.state.visible_images[index];
+  if (!image || image.startsWith('blank://') || isPagePrintOnly(snapshot.state, index)
+    || boxes.length > MAX_STORY_CHARACTERS || !Array.from(boxes).every(box => box === null || isStudioCharacterBox(box))) {
+    throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
+  }
+
+  const verifyPage = () => {
+    signal?.throwIfAborted();
+    const live = requireOpenProject(getHost(), snapshot.workspace_id, expectedLastModified);
+    if (live.language !== language || live.snapshot.state.visible_images[index] !== image
+      || getStoryboard(live.snapshot.state).page_ids[index] !== pageId) throw new Error('STALE_PROJECT_STATE');
+  };
+
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  const timedOut = Symbol('character reference deadline');
+  const timer = setTimeout(() => controller.abort(timedOut), CHARACTER_REFERENCE_DEADLINE_MS);
+  const references = Array<string | undefined>(boxes.length).fill(undefined);
+  let card = 0;
+  try {
+    for await (const dataUrl of renderCharacterReferenceCrops(snapshot, language, pageId, boxes, controller.signal)) {
+      verifyPage();
+      controller.signal.throwIfAborted();
+      if (dataUrl) {
+        const reference = await importCharacterReference(snapshot.workspace_id, dataUrl, controller.signal)
+          .catch((reason: unknown) => {
+            const code = reason instanceof Error ? reason.message : reason;
+            if (code === 'PROJECT_CHANGED' || code === 'PROJECT_WORKSPACE_CHANGED' || code === 'STALE_PROJECT_STATE') throw reason;
+            controller.signal.throwIfAborted();
+            return undefined;
+          });
+        verifyPage();
+        controller.signal.throwIfAborted();
+        if (isStoryboardReferenceFilename(reference)) references[card] = reference;
+      }
+      card += 1;
+    }
+  } catch (reason) {
+    if (reason !== timedOut) throw reason;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+  verifyPage();
+  return references;
 }
 
 interface StudioImageQueue {
@@ -133,16 +212,21 @@ export function useStudioBridge(host: BridgeHost) {
     return buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state));
   }, [host.workspaceId]);
 
-  const preview = useCallback<StudioDockProps['preview']>(async pageId => {
+  const preview = useCallback<StudioDockProps['preview']>(async (pageId, signal) => {
     const current = latest.current;
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined);
     const id = pageId ?? current.getSelectedPageId(snapshot.state);
     if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
-    const result = await previewWorkspacePage(snapshot, language, id);
+    const result = await previewWorkspacePage(snapshot, language, id, signal);
     const live = requireOpenProject(latest.current, snapshot.workspace_id, snapshot.state.last_modified);
     if (live.language !== language) throw new Error('STALE_PROJECT_STATE');
     return result;
   }, [host.workspaceId]);
+
+  const extractCharacterReferences = useCallback<StudioDockProps['extractCharacterReferences']>(
+    (...args) => extractWorkspaceCharacterReferences(() => latest.current, host.workspaceId ?? undefined, ...args),
+    [host.workspaceId],
+  );
 
   const apply = useCallback<StudioDockProps['apply']>((actions, expectedLastModified) => {
     const current = latest.current;
@@ -155,5 +239,5 @@ export function useStudioBridge(host: BridgeHost) {
 
   useEffect(() => bindStudioEditorRequests(() => latest.current, () => images.current), []);
 
-  return { apply, context, preview, registerImages };
+  return { apply, context, preview, extractCharacterReferences, registerImages };
 }

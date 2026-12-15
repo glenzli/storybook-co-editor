@@ -263,6 +263,7 @@
   color: inherit;
 }
 .studio-field-heading { justify-content: space-between; }
+.studio-pagination-instructions { margin-block: 5px 3px; }
 .studio-file-label { display: inline-flex; align-items: center; gap: 5px; max-width: 65%; overflow: hidden; color: var(--studio-muted); font-size: 11px; }
 .studio-help, .studio-live-status, .studio-turn-context { color: var(--studio-muted); font-size: 12px; }
 .studio-live-status, .studio-turn-confirmed { display: inline-flex; align-items: center; gap: 5px; }
@@ -280,6 +281,51 @@
 .studio-reference-preview, .studio-comparison figure { padding: 5px; border: 1px solid var(--studio-line); border-radius: 8px; background: hsl(var(--muted) / .5); }
 .studio-reference-preview img { width: 100%; max-height: 150px; object-fit: contain; }
 .studio-reference-preview figcaption, .studio-comparison figcaption { overflow-wrap: anywhere; padding: 4px 3px 0; color: var(--studio-muted); font-size: 11px; }
+
+.studio-characters, .studio-character-list { display: grid; gap: 8px; min-width: 0; }
+.studio-character-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px;
+  border: 1px solid var(--studio-line);
+  border-radius: 8px;
+  background: var(--studio-surface);
+  color: var(--studio-muted);
+  text-align: start;
+}
+.studio-character-card:hover { background: var(--studio-quiet); }
+.studio-character-thumb {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--studio-quiet);
+}
+.studio-character-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: center top; }
+.studio-character-caption { display: grid; min-width: 0; gap: 2px; }
+.studio-character-caption strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: hsl(var(--foreground));
+  font-weight: 600;
+}
+.studio-character-caption > span {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 12px;
+}
+.studio-character-editor { gap: 8px; }
+.studio-character-actions { justify-content: flex-end; margin-top: 4px; }
+.studio-character-remove { margin-inline-end: auto; }
 
 .studio-history, .studio-queue-list { display: grid; gap: 7px; }
 .studio-turn, .studio-queue-row { display: grid; min-width: 0; gap: 5px; padding: 8px; }

@@ -8,6 +8,7 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from './i18n';
 import type { ProjectInfo, ProjectState } from './project/model';
+import type { NewStorybookOptions } from './project/newStorybook';
 import { migrateProjectState } from './project/migrate';
 import { ProjectHistory, sameProjectContent, sameProjectValue } from './project/history';
 import { dispatchExternalProjectUpdate, type ExternalProjectUpdate } from './project/externalUpdates';
@@ -39,8 +40,9 @@ interface ProjectContextType {
     activeWorkspaceId: string | null;
     projectState: ProjectState | null;
     getProjectSnapshot: () => ProjectInfo | null;
+    prepareGeneration: (workspaceId: string, expectedLastModified: string) => Promise<{ workspaceId: string }>;
     recentProjects: RecentProject[];
-    createNewProject: () => Promise<void>;
+    createNewProject: (options: NewStorybookOptions) => Promise<void>;
     openProject: () => Promise<void>;
     openRecentProject: (path: string) => Promise<void>;
     removeRecentProject: (path: string) => Promise<void>;
@@ -99,7 +101,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         setActiveWorkspaceId(info?.workspace_id ?? null);
         setProjectState(state);
         setCurrentProjectPath(path);
-        setIsDirty(false);
+        setIsDirty(info !== null && path === null);
         refreshHistoryAvailability();
     }, [refreshHistoryAvailability]);
 
@@ -149,6 +151,20 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         syncTail.current = task.catch(() => undefined);
         return task;
     }, []);
+
+    const prepareGeneration = useCallback(async (workspaceId: string, expectedLastModified: string) => {
+        const verifySnapshot = () => {
+            const snapshot = getProjectSnapshot();
+            if (changingWorkspace.current || snapshot?.workspace_id !== workspaceId) throw new Error('PROJECT_CHANGED');
+            if (snapshot.state.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
+        };
+
+        verifySnapshot();
+        const published = await synchronize(workspaceId);
+        verifySnapshot();
+        if (published.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
+        return { workspaceId };
+    }, [getProjectSnapshot, synchronize]);
 
     useEffect(() => {
         loadRecentProjects().then(setRecentProjects).catch(console.error);
@@ -225,16 +241,13 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         }
     };
 
-    const createNewProject = async () => {
-        try {
-            await transitionWorkspace(async () => {
-                const info = await invoke<ProjectInfo>('create_project');
-                installProject(info, null);
-                navigate('/editor');
-            });
-        } catch (error) {
-            console.error('Failed to create project', error);
-        }
+    const createNewProject = async (options: NewStorybookOptions) => {
+        if (changingWorkspace.current || saving.current) throw new Error(t('newStorybook.workspaceBusy'));
+        await transitionWorkspace(async () => {
+            const info = await invoke<ProjectInfo>('create_project', { options });
+            installProject(info, null);
+            navigate('/editor');
+        });
     };
 
     const loadProject = async (path: string) => transitionWorkspace(async () => {
@@ -339,6 +352,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             activeWorkspaceId,
             projectState,
             getProjectSnapshot,
+            prepareGeneration,
             recentProjects,
             createNewProject,
             openProject,

@@ -6,6 +6,7 @@ import { nextProjectRevision } from '../project/reconcile';
 import { parseStoryScript } from '../story/script';
 import type { StudioAction, StudioContext } from './contract';
 import { applyStudioBatch } from './operations';
+import { previewWorkspacePage } from './preview';
 import { bindStudioEditorRequests, type BridgeHost, type EditorRequest } from './useStudioBridge';
 
 interface EditorReply {
@@ -178,6 +179,22 @@ describe('Storybook MCP editor event bridge', () => {
     clock.mockReturnValue(now + 20_001);
     continuePreview!();
     expect((await pending).error).toBe('STUDIO_REQUEST_EXPIRED');
+  });
+
+  it('clears the pending artwork load when Studio cancels its optional preview', async () => {
+    const { page, original } = setup();
+    const state = { ...original, visible_images: [...original.visible_images] };
+    state.visible_images[1] = 'artwork.png';
+    const image = { crossOrigin: '', src: '', onload: null, onerror: null, removeAttribute: vi.fn() };
+    vi.stubGlobal('Image', class { constructor() { return image; } });
+    const controller = new AbortController();
+    const pending = previewWorkspacePage({ workspace_id: workspaceId, state }, 'en-US', page, controller.signal);
+    await vi.waitFor(() => expect(image.src).toContain('/images/artwork.png'));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(image.onload).toBeNull();
+    expect(image.onerror).toBeNull();
+    expect(image.removeAttribute).toHaveBeenCalledExactlyOnceWith('src');
   });
 
   it('reports actual queue admission and blocks mixed batches and local material actions', async () => {

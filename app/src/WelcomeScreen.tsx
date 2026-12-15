@@ -1,16 +1,24 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { BookOpen, FolderOpen, Plus, Clock, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
 import { LicenseNoticeButton } from './components/LicenseNoticeButton';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { NewStorybookDialog } from './components/NewStorybookDialog';
 
 
 export default function WelcomeScreen() {
     const { t } = useTranslation();
     const { createNewProject, openProject, openRecentProject, removeRecentProject, recentProjects } = useProject();
+    const [isNewStorybookOpen, setIsNewStorybookOpen] = useState(false);
+    const newProjectButton = useRef<HTMLButtonElement>(null);
     const [removingPath, setRemovingPath] = useState<string | null>(null);
     const [removeError, setRemoveError] = useState('');
+
+    const closeNewStorybook = () => {
+        setIsNewStorybookOpen(false);
+        newProjectButton.current?.focus();
+    };
 
     const handleOpenRecent = async (path: string) => {
         await openRecentProject(path);
@@ -43,8 +51,11 @@ export default function WelcomeScreen() {
                     </div>
 
                     <div className="flex flex-col gap-4 mt-4">
-                        <button 
-                            onClick={createNewProject}
+                        <button
+                            type="button"
+                            ref={newProjectButton}
+                            aria-haspopup="dialog"
+                            onClick={() => setIsNewStorybookOpen(true)}
                             className="flex items-center gap-4 bg-primary text-primary-foreground p-4 rounded-xl hover:bg-primary/90 transition-all shadow-lg hover:shadow-xl hover:-translate-y-0.5 group"
                         >
                             <div className="bg-primary-foreground/20 p-2 rounded-lg group-hover:scale-110 transition-transform">
@@ -121,6 +132,7 @@ export default function WelcomeScreen() {
             <div className="absolute bottom-5 right-5">
                 <LicenseNoticeButton className="text-muted-foreground hover:bg-muted hover:text-foreground" />
             </div>
+            {isNewStorybookOpen && <NewStorybookDialog onClose={closeNewStorybook} onCreate={createNewProject} />}
         </div>
     );
 }

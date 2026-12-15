@@ -4,6 +4,7 @@ import { Check, Loader2, Sparkles, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
+import { useProject } from '../../ProjectContext';
 import {
   listCodexModels,
   preferredCodexModel,
@@ -60,6 +61,7 @@ export type CodexImageRequest =
 
 interface CodexImageDialogProps {
   request: CodexImageRequest | null;
+  prepareGeneration: (expectedLastModified: string) => Promise<{ workspaceId: string }>;
   onClose: () => void;
   onCreated: (pageIndex: number) => void;
 }
@@ -74,8 +76,9 @@ function preferredImageEffort(): ImageEffort {
   return IMAGE_EFFORTS.find(effort => effort === storedEffort) || 'low';
 }
 
-export function CodexImageDialog({ request, onClose, onCreated }: CodexImageDialogProps) {
+export function CodexImageDialog({ request, prepareGeneration, onClose, onCreated }: CodexImageDialogProps) {
   const { t, i18n } = useTranslation();
+  const { projectState } = useProject();
   const [models, setModels] = useState<CodexModelOption[]>([]);
   const [selectedModel, setSelectedModel] = useState('');
   const [selectedEffort, setSelectedEffort] = useState<ImageEffort>('low');
@@ -171,6 +174,8 @@ export function CodexImageDialog({ request, onClose, onCreated }: CodexImageDial
   const redrawRequest = request.kind === 'redraw' ? request : null;
   const createRequest = request.kind === 'create' ? request : null;
   const isRedraw = redrawRequest !== null;
+  const board = projectState?.storyboard;
+  const usesStudioMaterials = Boolean(board?.style.trim() || board?.references.length || board?.characters?.length);
   const selectedModelInfo = models.find(option => option.model === selectedModel);
   const resultUrl = result ? `http://127.0.0.1:14320/generated-images/${result.filename}` : null;
   const formatTokenCount = (value: number) => new Intl.NumberFormat(i18n.resolvedLanguage || i18n.language).format(value);
@@ -212,24 +217,20 @@ export function CodexImageDialog({ request, onClose, onCreated }: CodexImageDial
     localStorage.setItem(MODEL_STORAGE_KEY, selectedModel);
     localStorage.setItem(EFFORT_STORAGE_KEY, selectedEffort);
     try {
-      const language = request.language;
+      const { expectedLastModified, language } = request;
+      const { workspaceId } = await prepareGeneration(expectedLastModified);
+      const generation = { workspaceId, expectedLastModified, language, model: selectedModel,
+        effort: selectedEffort, instructions: instructions.trim(), requestId };
       const proposal = redrawRequest
         ? await invoke<CodexImageResult>('redraw_image_with_codex', {
+            ...generation,
             sourceImage: redrawRequest.sourceImage,
-            language,
-            model: selectedModel,
-            effort: selectedEffort,
-            instructions: instructions.trim(),
-            requestId,
+            pageIndex: redrawRequest.pageIndex,
           })
         : await invoke<CodexImageResult>('create_image_with_codex', {
-            language,
-            model: selectedModel,
-            effort: selectedEffort,
-            instructions: instructions.trim(),
+            ...generation,
             width: createRequest!.width,
             height: createRequest!.height,
-            requestId,
             references: createRequest!.referencePages
               .filter(reference => referencePageIndexes.includes(reference.pageIndex))
               .map(({ pageIndex, image, script }) => ({ pageIndex, image, script })),
@@ -422,6 +423,7 @@ export function CodexImageDialog({ request, onClose, onCreated }: CodexImageDial
               </label>
               <textarea
                 id="codex-image-instructions"
+                aria-describedby="codex-image-data-notice"
                 value={instructions}
                 onChange={event => setInstructions(event.target.value)}
                 disabled={isGenerating}
@@ -432,8 +434,9 @@ export function CodexImageDialog({ request, onClose, onCreated }: CodexImageDial
               />
             </div>
 
-            <p className="border-t border-border pt-3 text-xs text-muted-foreground">
+            <p id="codex-image-data-notice" className="border-t border-border pt-3 text-xs text-muted-foreground">
               {t(isRedraw ? 'ai.imageDataNotice' : 'ai.imageCreateDataNotice')}
+              {usesStudioMaterials && <> {t('ai.imageStudioMaterialsNotice')}</>}
             </p>
 
             {error && (

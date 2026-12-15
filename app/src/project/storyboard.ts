@@ -1,6 +1,10 @@
-import type { ProjectState, Storyboard } from './model';
+import { isProjectRecord } from './history';
+import type { ProjectState, Storyboard, StoryCharacter } from './model';
 
 const PLACEHOLDER_PREFIX = 'blank://story-';
+export const MAX_STORY_CHARACTERS = 16;
+export const MAX_CHARACTER_NAME_LENGTH = 80;
+export const MAX_CHARACTER_DESCRIPTION_LENGTH = 1000;
 
 export function isStoryboardPageId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(value)
@@ -19,8 +23,37 @@ export function storyPlaceholder(pageId: string): string {
   return `${PLACEHOLDER_PREFIX}${pageId}`;
 }
 
-/** Migrate once at load and preserve valid IDs already stored alongside page sources. */
-export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_images'>): Storyboard {
+export function isStoryboardReferenceFilename(value: unknown): value is string {
+  return typeof value === 'string' && /^style-ref-[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(value);
+}
+
+export function isStoryCharacter(value: unknown): value is StoryCharacter {
+  return isProjectRecord(value)
+    && Object.keys(value).every(key => ['id', 'name', 'description', 'reference'].includes(key))
+    && isStoryboardPageId(value.id)
+    && typeof value.name === 'string' && Boolean(value.name.trim())
+    && value.name.length <= MAX_CHARACTER_NAME_LENGTH && !value.name.includes('\0')
+    && typeof value.description === 'string' && value.description.length <= MAX_CHARACTER_DESCRIPTION_LENGTH
+    && !value.description.includes('\0')
+    && (value.reference === undefined || isStoryboardReferenceFilename(value.reference));
+}
+
+function readCharacters(value: unknown): StoryCharacter[] {
+  if (!Array.isArray(value)) return [];
+  const characters: StoryCharacter[] = [];
+  const ids = new Set<string>();
+  for (const character of value) {
+    if (characters.length === MAX_STORY_CHARACTERS) break;
+    if (!isStoryCharacter(character) || ids.has(character.id)) continue;
+    ids.add(character.id);
+    const { id, name, description, reference } = character;
+    characters.push({ id, name: name.trim(), description, ...(reference && { reference }) });
+  }
+  return characters;
+}
+
+/** Normalize stored materials and preserve valid IDs already stored alongside page sources. */
+export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_images'>): Required<Storyboard> {
   const current = state.storyboard;
   const assigned = new Set<string>();
   const storedIds = Array.isArray(current?.page_ids) ? current.page_ids : [];
@@ -49,5 +82,6 @@ export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_
     source: typeof current?.source === 'string' ? current.source : '',
     style: typeof current?.style === 'string' ? current.style : '',
     references: Array.isArray(current?.references) ? current.references.filter(ref => typeof ref === 'string') : [],
+    characters: readCharacters(current?.characters),
   };
 }

@@ -2,9 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
-import { parseStudioActions, type StudioAction, type StudioContext, type StudioDockProps, type StudioPageContext } from '../../storyboard/contract';
+import {
+  parseStudioActions, parseStudioCharacterExtraction, type StudioAction, type StudioContext, type StudioDockProps, type StudioPageContext,
+} from '../../storyboard/contract';
+import { applyStudioCharacterExtraction, type CharacterExtractionSummary } from './studioCharacterExtraction';
 import type { StudioModelSelection } from './studioModels';
-import { canPaginateStudio, sameStudioRevision, type IllustrationRequest, type Pagination } from './studioRequests';
+import { canPaginateStudio, captureStudioChatPreview, sameStudioRevision, studioChatPreviewPage,
+  type IllustrationRequest, type Pagination } from './studioRequests';
 
 export interface StudioIntent {
   message: string;
@@ -22,8 +26,18 @@ export interface StudioTurn {
   language: string;
   reply?: string;
   status: 'pending' | 'applied' | 'stopped' | 'failed' | 'review' | 'replied';
+  previewSkipped?: boolean;
   error?: string;
   enqueued?: number;
+  characterExtraction?: CharacterExtractionSummary;
+}
+
+export type StudioChatPhase = 'preview' | 'responding' | 'extracting' | null;
+
+export function studioChatProgressKey(phase: StudioChatPhase, previewSkipped = false) {
+  if (phase === 'preview') return 'studio.preparingPreview';
+  if (phase === 'extracting') return 'studio.savingExtractedCharacters';
+  return previewSkipped ? 'studio.chatWithoutPreview' : 'studio.thinking';
 }
 
 export interface StudioPaginationProposal {
@@ -38,6 +52,14 @@ interface ChatResponse {
   threadId: string;
   reply: string;
   actions: unknown;
+  characterExtraction?: unknown;
+}
+
+interface ActiveStudioRequest {
+  id: string;
+  sent: boolean;
+  preview?: AbortController;
+  extraction?: AbortController;
 }
 
 export function useStudioChat(
@@ -48,11 +70,11 @@ export function useStudioChat(
 ) {
   const { t } = useTranslation();
   const [turns, setTurns] = useState<StudioTurn[]>([]);
-  const [phase, setPhase] = useState<'preview' | 'responding' | null>(null);
+  const [phase, setPhase] = useState<StudioChatPhase>(null);
   const [proposal, setProposal] = useState<StudioPaginationProposal | null>(null);
   const [proposalError, setProposalError] = useState('');
   const threads = useRef(new Map<string, string>());
-  const active = useRef<{ id: string; sent: boolean } | null>(null);
+  const active = useRef<ActiveStudioRequest | null>(null);
 
   const updateTurn = useCallback((id: string, updates: Partial<StudioTurn>) => {
     setTurns(current => current.map(turn => turn.id === id ? { ...turn, ...updates } : turn));
@@ -61,6 +83,8 @@ export function useStudioChat(
   const stopRequest = useCallback(() => {
     const request = active.current;
     active.current = null;
+    request?.preview?.abort();
+    request?.extraction?.abort();
     if (request?.sent) void invoke('storyboard_cancel', { requestId: request.id }).catch(() => {});
     return request;
   }, []);
@@ -102,9 +126,10 @@ export function useStudioChat(
     return { edited: edits.length > 0, enqueued: 0 };
   }, [enqueue, getProps, selection, t]);
 
-  const send = useCallback(async (intent: StudioIntent, retryOf?: StudioTurn) => {
+  const send = useCallback(async (intent: StudioIntent, retryOf?: StudioTurn): Promise<'proposal' | 'characters' | undefined> => {
     if (!selection.model || !connected || !intent.message.trim() || active.current) return;
-    const current = getProps().context();
+    const start = getProps();
+    const current = start.context();
     if (retryOf && retryOf.language !== current.language) {
       updateTurn(retryOf.id, { error: t('studio.retryLanguage', { language: retryOf.language }) });
       return;
@@ -114,26 +139,28 @@ export function useStudioChat(
       return;
     }
     const context = retryOf ? { ...current, selectedPageId: retryOf.pageId } : current;
-    const request = { id: crypto.randomUUID(), sent: false };
+    const page = context.pages.find(page => page.id === context.selectedPageId);
+    const sourceImage = page?.hasImage ? start.project.visible_images[page.index] : undefined;
+    const previewPageId = studioChatPreviewPage(page, intent);
+    const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false,
+      preview: previewPageId ? new AbortController() : undefined };
     active.current = request;
     setProposalError('');
-    const page = context.pages.find(page => page.id === context.selectedPageId);
     const startedAt = performance.now();
     setTurns(turns => [...turns, {
       id: request.id, startedAt, intent, pageId: context.selectedPageId,
       page: page && { role: page.role, number: page.number }, language: context.language, status: 'pending',
     }]);
-    setPhase(context.selectedPageId && !intent.source ? 'preview' : 'responding');
+    setPhase(previewPageId ? 'preview' : 'responding');
 
     let reply: string | undefined;
     try {
-      let preview: string | undefined;
-      if (context.selectedPageId && !intent.source) {
-        // A failed visual capture still leaves the editor's structured page context.
-        preview = await getProps().preview(context.selectedPageId).catch(() => undefined);
-      }
+      // An unavailable visual capture still leaves the editor's structured page context.
+      const preview = previewPageId && request.preview
+        ? await captureStudioChatPreview(getProps().preview, previewPageId, request.preview) : undefined;
       if (active.current !== request) return;
       if (!sameStudioRevision(context, getProps().context())) throw new Error(t('studio.staleChat'));
+      if (previewPageId && !preview) updateTurn(request.id, { previewSkipped: true });
       setPhase('responding');
       request.sent = true;
       const result = await invoke<ChatResponse>('storyboard_chat', {
@@ -148,6 +175,7 @@ export function useStudioChat(
         source: intent.source,
       });
       if (active.current !== request) return;
+      request.sent = false;
       if (typeof result?.threadId !== 'string' || typeof result.reply !== 'string') {
         throw new Error(t('studio.invalidReply'));
       }
@@ -158,6 +186,20 @@ export function useStudioChat(
         if (!Array.isArray(result.actions) || result.actions.length > 0) actions = parseStudioActions(result.actions);
       } catch {
         throw new Error(t('studio.invalidReply'));
+      }
+      const extraction = parseStudioCharacterExtraction(result.characterExtraction, context);
+      if (extraction) {
+        if (actions.length || intent.proposal) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
+        request.extraction = new AbortController();
+        setPhase('extracting');
+        const characterExtraction = await applyStudioCharacterExtraction(getProps, extraction,
+          { context, sourceImage, hasPreview: Boolean(preview) }, request.extraction.signal);
+        if (active.current !== request) return;
+        threads.current.set(context.language, result.threadId);
+        updateTurn(request.id, {
+          reply, characterExtraction, status: characterExtraction.added || characterExtraction.updated ? 'applied' : 'replied',
+        });
+        return 'characters';
       }
       const pages = new Set(context.pages.filter(page => !page.printOnly).map(page => page.id));
       if (actions.some(action => 'pageId' in action && !pages.has(action.pageId))) {
@@ -174,7 +216,7 @@ export function useStudioChat(
           context,
           action: pagination,
           accompanying: actions.filter(action => action !== pagination),
-          source: intent.source ?? (intent.proposal ? proposal?.source : undefined),
+          source: intent.source,
           turnId: request.id,
         });
       } else if (actions.length) {
@@ -190,7 +232,7 @@ export function useStudioChat(
         error: !pagination && actions.some(action => action.type === 'illustrate') && !outcome.enqueued
           ? t('studio.noJobsAdded') : undefined,
       });
-      return Boolean(pagination);
+      if (pagination) return 'proposal';
     } catch (error) {
       const code = String(error instanceof Error ? error.message : error).split('|', 1)[0];
       if (code === 'STORYBOARD_THREAD_EXPIRED') threads.current.delete(context.language);
@@ -204,7 +246,7 @@ export function useStudioChat(
         setPhase(null);
       }
     }
-  }, [apply, connected, getProps, proposal, selection, t, updateTurn]);
+  }, [apply, connected, getProps, selection, t, updateTurn]);
 
   const dismissProposal = () => {
     if (proposal?.turnId) updateTurn(proposal.turnId, { status: 'replied' });

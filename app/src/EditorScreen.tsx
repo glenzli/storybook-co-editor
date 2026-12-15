@@ -20,6 +20,7 @@ import {
   getProjectLanguage,
   getProjectLanguageTags,
   removeProjectLanguage,
+  renameProjectLanguage,
   resolveProjectLanguageState,
   routeProjectLanguageUpdates,
   type ProjectLanguageSeed,
@@ -56,7 +57,7 @@ import { hasPublicationMetadata } from './utils/publicationMetadata';
 import { ElectronicPdfExportDialog } from './components/ElectronicPdfExportDialog';
 import type { ElectronicPdfExportSecrets } from './utils/electronicPdfSettings';
 import { writeElectronicPdf } from './utils/pdfExportFinalizer';
-import { getPublicationLanguage, localizeAppError } from './i18n';
+import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n';
 import {
   deletePage,
   getFrontMatterPageCount,
@@ -69,6 +70,7 @@ import { planImageImport, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport } from './editor/useLocalImageImport';
 import { getStoryboard, isStoryPlaceholder, newStoryPageId } from './project/storyboard';
 import { reconcileExternalProject } from './project/reconcile';
+import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
 import type { StudioActivity } from './storyboard/contract';
 import { workspaceImageUrl } from './storyboard/preview';
@@ -97,6 +99,7 @@ export default function EditorScreen() {
   const isAiAvailable = studioEnabled && models.catalog.length > 0;
   const {
     activeWorkspaceId, projectState, getProjectSnapshot, updateProjectState,
+    prepareGeneration,
     saveProject, saveProjectAs, closeProject, currentProjectPath, isDirty,
     undo, redo, canUndo, canRedo, isSaving, saveProgress,
   } = useProject();
@@ -175,7 +178,7 @@ export default function EditorScreen() {
   const [isPublicationMetadataOpen, setIsPublicationMetadataOpen] = useState(false);
   const [isMissingMetadataPromptOpen, setIsMissingMetadataPromptOpen] = useState(false);
   const [isAiIntegrationOpen, setIsAiIntegrationOpen] = useState(false);
-  const [codexImageRequest, setCodexImageRequest] = useState<CodexImageRequest | null>(null);
+  const [codexImageRequest, setCodexImageRequest] = useState<(CodexImageRequest & { workspaceId: string }) | null>(null);
   const [canvasContextMenu, setCanvasContextMenu] = useState<PageImageMenuTarget | null>(null);
   const pendingPublicationExportRef = useRef<(() => void) | null>(null);
 
@@ -246,6 +249,16 @@ export default function EditorScreen() {
     setActiveContentLanguage(remaining[0] || defaultContentLanguage);
   }, [activeWorkspaceId, contentLanguages, defaultContentLanguage, updateProjectState]);
 
+  const handleRenameContentLanguage = useCallback((source: string, target: string, expectedLastModified: string) => {
+    if (!activeWorkspaceId || getProjectSnapshot()?.workspace_id !== activeWorkspaceId) throw new Error('PROJECT_CHANGED');
+    updateProjectState(current => {
+      const patch = renameProjectLanguage(current, source, target);
+      if (!patch) throw new Error('STALE_PROJECT_STATE');
+      return patch;
+    }, { workspaceId: activeWorkspaceId, expectedLastModified });
+    setActiveContentLanguage(target);
+  }, [activeWorkspaceId, getProjectSnapshot, updateProjectState]);
+
   const studio = useStudioBridge({
     workspaceId: activeWorkspaceId,
     language: resolvedContentLanguage,
@@ -283,7 +296,8 @@ export default function EditorScreen() {
     const state = snapshot.state;
     const language = getDefaultProjectLanguage(state);
     setActiveContentLanguage(language);
-    if (!getProjectLanguage(state, language).script && state.visible_images.length === 0 && !state.storyboard?.source) {
+    const canSeedSample = !state.canvas_size_fixed || APP_LANGUAGES.some(locale => locale === language);
+    if (canSeedSample && !getProjectLanguage(state, language).script && state.visible_images.length === 0 && !state.storyboard?.source) {
       updateProjectState(current => updateProjectLanguage(current, language, { script: defaultScript }), { workspaceId: activeWorkspaceId });
     }
   }, [activeWorkspaceId, defaultScript, getProjectSnapshot, updateProjectState]);
@@ -293,11 +307,11 @@ export default function EditorScreen() {
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
     const state = snapshot.state;
     const first = state.visible_images[0];
-    if (first && !first.startsWith('blank://') && state.canvas_width === 1024 && state.canvas_height === 1024) {
+    if (first && !first.startsWith('blank://') && canAutoSizeCanvas(state)) {
       return loadPreviewImage(workspaceImageUrl(first), image => {
         if (getProjectSnapshot()?.workspace_id !== activeWorkspaceId || image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
         updateProjectState(current => current.visible_images[0] === first
-          && current.canvas_width === 1024 && current.canvas_height === 1024
+          && canAutoSizeCanvas(current)
           ? { canvas_width: image.naturalWidth, canvas_height: image.naturalHeight } : {}, { workspaceId: activeWorkspaceId });
       });
     }
@@ -372,8 +386,8 @@ export default function EditorScreen() {
   const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main')?.text || '';
 
   // Measure viewport and compute canvas scale
-  const canvasW = projectState?.canvas_width || 1024;
-  const canvasH = projectState?.canvas_height || 1024;
+  const canvasW = projectState?.canvas_width || DEFAULT_CANVAS_SIZE;
+  const canvasH = projectState?.canvas_height || DEFAULT_CANVAS_SIZE;
   
   useEffect(() => {
     const measure = () => {
@@ -762,7 +776,7 @@ export default function EditorScreen() {
   };
 
   const openCodexCreate = useCallback(() => {
-    if (!isAiAvailable || !projectState) return;
+    if (!isAiAvailable || !projectState || !activeWorkspaceId) return;
     const referencePages = projectState.visible_images
       .map((image, pageIndex) => ({
         pageIndex,
@@ -775,6 +789,7 @@ export default function EditorScreen() {
       || referencePages[referencePages.length - 1];
     setCodexImageRequest({
       kind: 'create',
+      workspaceId: activeWorkspaceId,
       language: resolvedContentLanguage,
       width: canvasW,
       height: canvasH,
@@ -782,22 +797,23 @@ export default function EditorScreen() {
       referencePages,
       initialReferencePageIndexes: selectedReference ? [selectedReference.pageIndex] : [],
     });
-  }, [canvasH, canvasW, images, isAiAvailable, parsedStory.pageText, projectState, resolvedContentLanguage, selectedIdx]);
+  }, [activeWorkspaceId, canvasH, canvasW, images, isAiAvailable, parsedStory.pageText, projectState, resolvedContentLanguage, selectedIdx]);
 
   const openCodexRedraw = useCallback((id: string, index: number) => {
-    if (!isAiAvailable || !projectState || id.startsWith('blank://') || images[index] !== id) return;
+    if (!isAiAvailable || !projectState || !activeWorkspaceId || id.startsWith('blank://') || images[index] !== id) return;
     const sourceImage = projectState.visible_images[index];
     if (!sourceImage) return;
     setSelectedIdx(index);
     setCodexImageRequest({
       kind: 'redraw',
+      workspaceId: activeWorkspaceId,
       language: resolvedContentLanguage,
       pageIndex: index,
       sourceImage,
       sourceImageUrl: id,
       expectedLastModified: projectState.last_modified,
     });
-  }, [images, isAiAvailable, projectState, resolvedContentLanguage, setSelectedIdx]);
+  }, [activeWorkspaceId, images, isAiAvailable, projectState, resolvedContentLanguage, setSelectedIdx]);
 
   useEffect(() => {
     if (!canvasContextMenu) return;
@@ -1022,6 +1038,7 @@ export default function EditorScreen() {
             setActiveContentLanguage={setActiveContentLanguage}
             addContentLanguage={handleAddContentLanguage}
             removeContentLanguage={handleRemoveContentLanguage}
+            renameContentLanguage={handleRenameContentLanguage}
             imgMeta={imgMeta}
             canvasW={canvasW}
             canvasH={canvasH}
@@ -1087,6 +1104,10 @@ export default function EditorScreen() {
 
       <CodexImageDialog
         request={codexImageRequest}
+        prepareGeneration={async expectedLastModified => {
+          if (!codexImageRequest) throw new Error('PROJECT_CHANGED');
+          return prepareGeneration(codexImageRequest.workspaceId, expectedLastModified);
+        }}
         onClose={() => setCodexImageRequest(null)}
         onCreated={pageIndex => setSelectedIdx(pageIndex)}
       />

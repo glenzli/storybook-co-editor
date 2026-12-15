@@ -1,5 +1,5 @@
 use crate::project_archive;
-use crate::project_model::ProjectState;
+use crate::project_model::{NewStorybookOptions, ProjectState};
 use crate::project_operations;
 use crate::project_storage;
 use serde::Serialize;
@@ -32,7 +32,12 @@ pub struct ProjectInfo {
 pub fn create_project(
     app: AppHandle,
     manager: State<ProjectManager>,
+    options: Option<NewStorybookOptions>,
 ) -> Result<ProjectInfo, String> {
+    let state = match options {
+        Some(options) => ProjectState::new_storybook(options)?,
+        None => ProjectState::default(),
+    };
     let _guard = manager
         .operation_lock
         .lock()
@@ -44,7 +49,6 @@ pub fn create_project(
     std::fs::create_dir_all(workspace_dir.join("images")).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(workspace_dir.join("trash")).map_err(|error| error.to_string())?;
 
-    let state = ProjectState::default();
     project_storage::save_state(&workspace_dir, &state)?;
     manager
         .active_workspace
@@ -99,14 +103,10 @@ pub async fn save_project(
     let workspace_id = project_operations::active_workspace_id(&manager)?;
     let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
     let state = project_storage::load_state(&workspace_dir)?;
-    let references = state
-        .storyboard
-        .as_ref()
-        .map_or(&[][..], |storyboard| storyboard.references.as_slice());
     project_archive::write(
         &workspace_dir,
         &target_path,
-        references,
+        state.storyboard.as_ref(),
         |current, total| {
             let _ = app.emit(
                 "save-progress",

@@ -18,6 +18,7 @@ const plan: Extract<StudioAction, { type: 'paginate' }> = {
   pages: [{ text: 'Mica crossed the river.', scene: 'Wide river in morning light' },
     { text: 'At dusk she saw a lantern.', scene: 'Close view of a lantern' }],
 };
+const mica = { id: 'mica', name: 'Mica', description: 'Blue coat', reference: `style-ref-${'a'.repeat(64)}.png` };
 
 const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
   schema_version: PROJECT_SCHEMA_VERSION,
@@ -46,12 +47,28 @@ describe('story studio action admission', () => {
     expect(() => requireStudioLanguage(undefined, 'en-US')).toThrow('STUDIO_LANGUAGE_CHANGED');
     expect(() => requireStudioLanguage('en-US', 'en-US')).not.toThrow();
   });
+
+  it('admits bounded character cards only through local materials edits', () => {
+    const materials = (characters: unknown) => [{ type: 'materials', characters }];
+    expect(parseLocalStudioActions(materials([mica, { id: 'fox', name: 'Fox', description: '' }]))).toHaveLength(1);
+    expect(() => parseStudioActions(materials([mica]))).toThrow('STUDIO_LOCAL_ACTION_ONLY');
+    const invalid = [
+      [mica, mica], [{ ...mica, id: 'constructor' }], [{ ...mica, name: '  ' }],
+      [{ ...mica, name: '🦊'.repeat(41) }], [{ ...mica, description: 'x'.repeat(1001) }],
+      [{ ...mica, description: 'coat\0' }], [{ ...mica, reference: '../ref.png' }],
+      [{ ...mica, reference: 'ordinary-page.png' }], Array.from({ length: 17 }, (_, index) => ({ ...mica, id: `mica-${index}` })),
+    ];
+    for (const characters of invalid) expect(() => parseLocalStudioActions(materials(characters))).toThrow('STUDIO_INVALID_ACTION');
+    const styleReferences = Array.from({ length: 7 }, (_, index) => `ref-${index}.png`);
+    expect(parseLocalStudioActions([{ type: 'materials', references: styleReferences.slice(0, 6) }])).toHaveLength(1);
+    expect(() => parseLocalStudioActions([{ type: 'materials', references: styleReferences }])).toThrow('STUDIO_INVALID_ACTION');
+  });
 });
 
 describe('storybook editor operations', () => {
   it('builds distinct visible draft pages and keeps materials across repagination and reopening', () => {
     const base = applyStudioBatch(initial(), 'en-US', [
-      { type: 'materials', source: 'Mica crossed the river at dusk.', references: ['style-ref.png'] },
+      { type: 'materials', source: 'Mica crossed the river at dusk.', references: ['style-ref.png'], characters: [mica] },
       { type: 'style', style: 'Transparent watercolor' }, plan,
     ]).state;
     expect(base.visible_images.every(isStoryPlaceholder)).toBe(true);
@@ -62,7 +79,9 @@ describe('storybook editor operations', () => {
       ['cover', null], ['title', null], ['body', 1], ['body', 2],
     ]);
     expect(context.pages[2]).toMatchObject({ id: context.selectedPageId, hasImage: false, printOnly: false, scene: plan.pages[0].scene });
+    expect(context.characters).toEqual([{ id: mica.id, name: mica.name, description: mica.description }]);
     expect(JSON.stringify(context)).not.toContain('style-ref.png');
+    expect(JSON.stringify(context)).not.toContain(mica.reference);
     expect(JSON.stringify(context)).not.toContain('at dusk.');
 
     const nextPlan = { ...plan, title: null, pages: [plan.pages[1], { ...plan.pages[0], text: 'Mica crossed.' }] };
@@ -73,6 +92,26 @@ describe('storybook editor operations', () => {
     expect(revised.visible_images.length).toBe(3);
     expect(migrateProjectState(JSON.parse(JSON.stringify(revised))).storyboard).toEqual(revised.storyboard);
     expect(() => applyStudioBatch(base, 'en-US', [nextPlan])).toThrow('STUDIO_PAGINATION_WOULD_REPLACE_PAGES');
+  });
+
+  it('saves and removes a shared character as reversible materials edits', () => {
+    const original = applyStudioBatch(initial(), 'en-US', [{ type: 'materials', source: 'Original', characters: [mica] }]).state;
+    const languages = { ...original.languages, 'zh-CN': createProjectLanguage('zh-CN', '[封面]\n灯') };
+    const before = { ...original, languages };
+    const history = new ProjectHistory<ProjectState>(structuredClone, 50, sameProjectContent);
+    history.reset(before);
+    const editedCard = { id: mica.id, name: '  Mica Ash  ', description: 'Green coat' };
+    const edited = applyStudioBatch(before, 'zh-CN', [{ type: 'materials', characters: [editedCard] }]).state;
+    history.push(edited);
+    expect(edited.storyboard?.source).toBe('Original');
+    expect(edited.languages).toEqual(languages);
+    expect(edited.storyboard?.characters).toEqual([{ ...editedCard, name: 'Mica Ash' }]);
+    const removed = applyStudioBatch(edited, 'en-US', [{ type: 'materials', characters: [] }]).state;
+    history.push(removed);
+    expect(removed.storyboard?.characters).toEqual([]);
+    expect(history.undo()).toEqual(edited);
+    expect(history.undo()).toEqual(before);
+    expect(history.redo()).toEqual(edited);
   });
 
   it('keeps both languages and the drawing target tied to a page during a reorder', () => {

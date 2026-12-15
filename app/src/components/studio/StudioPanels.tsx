@@ -2,8 +2,9 @@ import { useId, useState } from 'react';
 import { BookOpen, Check, ChevronRight, Clipboard, FileText, ImagePlus, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH, type StudioContext, type StudioPageContext } from '../../storyboard/contract';
-import { describeStudioPage, studioImageUrl, type Pagination } from './studioRequests';
-import type { StudioPaginationProposal, StudioTurn } from './useStudioChat';
+import type { CharacterExtractionSummary } from './studioCharacterExtraction';
+import { describeStudioPage, MAX_PAGINATION_INSTRUCTIONS_LENGTH, studioImageUrl, type Pagination } from './studioRequests';
+import { studioChatProgressKey, type StudioChatPhase, type StudioPaginationProposal, type StudioTurn } from './useStudioChat';
 import type { useStudioMaterials } from './useStudioMaterials';
 
 interface DirectionFieldProps {
@@ -48,9 +49,12 @@ interface ManuscriptProps {
   source: string;
   filename?: string;
   attached: boolean;
+  revising: boolean;
   loading: boolean;
   canSend: boolean;
   canPaginate: boolean;
+  instructions: string;
+  setInstructions: (text: string) => void;
   setSource: (text: string) => void;
   chooseSource: () => void;
   attachSource: () => void;
@@ -58,23 +62,38 @@ interface ManuscriptProps {
   makePages: () => void;
 }
 
-export function StudioManuscriptPanel({ source, filename, attached, loading, canSend, canPaginate, setSource, chooseSource, attachSource, paginate, makePages }: ManuscriptProps) {
+export function StudioManuscriptPanel({ source, filename, attached, revising, loading, canSend, canPaginate,
+  instructions, setInstructions, setSource, chooseSource, attachSource, paginate, makePages }: ManuscriptProps) {
   const { t } = useTranslation();
   const id = useId();
   return (
     <div className="studio-field studio-manuscript-field">
-      <label htmlFor={id} className="sr-only">{t('studio.manuscript')}</label>
-      {filename && <span className="studio-file-label" title={filename}><FileText size={13} />{filename}</span>}
-      <textarea id={id} data-studio-manuscript value={source} onChange={event => setSource(event.target.value)}
-        maxLength={MAX_STUDIO_SOURCE_LENGTH} placeholder={t('studio.manuscriptHint')} rows={4} />
-      <div className="studio-actions">
+      {(!revising || source) && <>
+        <label htmlFor={id} className={revising ? undefined : 'sr-only'}>{t('studio.manuscript')}</label>
+        {filename && <span className="studio-file-label" title={filename}><FileText size={13} />{filename}</span>}
+        <textarea id={id} data-studio-manuscript value={source} onChange={event => setSource(event.target.value)} readOnly={revising}
+          maxLength={MAX_STUDIO_SOURCE_LENGTH} placeholder={t('studio.manuscriptHint')} rows={4} />
+      </>}
+      {!revising && <div className="studio-actions">
         <button type="button" className="studio-button" onClick={chooseSource} disabled={loading}><FileText size={15} />{t('studio.openManuscript')}</button>
         {!attached && source.trim() && <button type="button" className="studio-button" onClick={attachSource}>{t('studio.attachManuscript')}</button>}
-        <button type="button" className="studio-button" onClick={makePages} disabled={!source.trim() || !canPaginate}>{t('studio.createFromScript')}</button>
+      </div>}
+      {canPaginate && <div className="studio-field studio-pagination-instructions">
+        <label htmlFor={`${id}-instructions`}>{t('studio.paginationInstructions')}</label>
+        <textarea id={`${id}-instructions`} data-studio-pagination-instructions rows={2} value={instructions}
+          onChange={event => setInstructions(event.target.value)} maxLength={MAX_PAGINATION_INSTRUCTIONS_LENGTH}
+          aria-describedby={`${id}-guidance`} placeholder={t('studio.paginationInstructionsHint')} />
+        <p id={`${id}-guidance`} className="studio-help">{t('studio.paginationLanguageHint')}</p>
+      </div>}
+      <div className="studio-actions">
+        {!revising && <button type="button" className="studio-button" onClick={makePages} disabled={!source.trim() || !canPaginate}>{t('studio.createFromScript')}</button>}
         <button type="button" className="studio-button studio-button--primary" onClick={paginate}
-          disabled={!source.trim() || !canSend || !canPaginate}>{t('studio.paginate')}</button>
+          disabled={(!revising && !source.trim()) || !canSend || !canPaginate}>
+          {t(revising ? 'studio.reviseWithAi' : 'studio.paginate')}
+        </button>
       </div>
-      {canPaginate ? <p className="studio-help">{t('studio.scriptHint')}</p> : <p className="studio-help">{t('studio.paginationBlocked')}</p>}
+      {!canPaginate && <p className="studio-help">{t('studio.paginationBlocked')}</p>}
+      {canPaginate && !revising && <p className="studio-help">{t('studio.scriptHint')}</p>}
     </div>
   );
 }
@@ -162,12 +181,36 @@ export function StudioStoryboardPanel({ context, page, selectPage, save }: {
   );
 }
 
-export function StudioHistory({ turns, phase, canRetry, retry, openQueue }: {
+export function StudioCharacterExtractionStatus({ summary }: { summary: CharacterExtractionSummary }) {
+  const { t } = useTranslation();
+  const changed = summary.added > 0 || summary.updated > 0;
+  return (
+    <div className="grid gap-1" role="status" data-studio-character-extraction-result>
+      <p className={changed ? 'studio-turn-confirmed' : 'studio-help'}>
+        {changed && <Check size={13} aria-hidden="true" />}
+        {[
+          t('studio.characterExtractionAdded', { count: summary.added }),
+          t('studio.characterExtractionUpdated', { count: summary.updated }),
+          t('studio.characterExtractionReferences', { count: summary.references }),
+        ].join(' · ')}
+      </p>
+      {summary.missingReferences > 0 && <p className="studio-help">
+        {t('studio.characterExtractionMissingReferences', { count: summary.missingReferences })}
+      </p>}
+      {summary.skipped > 0 && <p className="studio-help">
+        {t('studio.characterExtractionSkipped', { count: summary.skipped })}
+      </p>}
+    </div>
+  );
+}
+
+export function StudioHistory({ turns, phase, canRetry, retry, openQueue, openCharacters }: {
   turns: StudioTurn[];
-  phase: 'preview' | 'responding' | null;
+  phase: StudioChatPhase;
   canRetry: boolean;
   retry: (turn: StudioTurn) => void;
   openQueue: () => void;
+  openCharacters: () => void;
 }) {
   const { t } = useTranslation();
   const last = turns[turns.length - 1];
@@ -179,9 +222,16 @@ export function StudioHistory({ turns, phase, canRetry, retry, openQueue }: {
           <p className="studio-turn-context"><strong>{t('studio.you')}</strong><span>{describeStudioPage(t, turn.page)} · {turn.language}</span></p>
           <p className="studio-turn-text studio-turn-text--request">{turn.intent.userLabel ?? turn.intent.message}</p>
           {turn.reply && <div className="studio-turn-reply"><strong>{t('studio.codex')}</strong><p className="studio-turn-text">{turn.reply}</p></div>}
-          {turn.status === 'pending' && <p className="studio-help">{t(phase === 'preview' ? 'studio.preparingPreview' : 'studio.thinking')}</p>}
+          {turn.status === 'pending' && <p className="studio-help">
+            {t(studioChatProgressKey(phase, turn.previewSkipped))}
+          </p>}
           {turn.status === 'stopped' && <p className="studio-help">{t('studio.stopped')}</p>}
-          {turn.status === 'applied' && <p className="studio-turn-confirmed"><Check size={13} />{t('studio.updated')}</p>}
+          {turn.characterExtraction ? <>
+            <StudioCharacterExtractionStatus summary={turn.characterExtraction} />
+            <button type="button" className="studio-turn-queue" onClick={openCharacters}>
+              {t('studio.viewCharacters')}<ChevronRight size={13} aria-hidden="true" />
+            </button>
+          </> : turn.status === 'applied' && <p className="studio-turn-confirmed"><Check size={13} />{t('studio.updated')}</p>}
           {Boolean(turn.enqueued) && <button type="button" className="studio-turn-queue" onClick={openQueue}>
             {t('studio.jobsAdded', { count: turn.enqueued })}<ChevronRight size={13} />
           </button>}
@@ -266,7 +316,7 @@ export function StudioPaginationPanel({ proposal, error, change, confirm, revise
         {hasPages && <p className="studio-help">{t('studio.reviewWarning')}</p>}
         {error && <p className="studio-error-text" role="alert">{error}</p>}
         <div className="studio-actions studio-actions--end">
-          {revise && <button type="button" className="studio-button" onClick={revise}>{t('studio.reviseProposal')}</button>}
+          {revise && <button type="button" className="studio-button" onClick={revise}>{t('studio.revisePagination')}</button>}
           <button type="button" className="studio-button" onClick={dismiss}>{t('common.cancel')}</button>
           <button type="button" className="studio-button studio-button--primary" onClick={confirm}><BookOpen size={15} />{t(hasPages ? 'studio.replacePages' : 'studio.createPages')}</button>
         </div>

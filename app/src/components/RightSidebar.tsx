@@ -1,6 +1,6 @@
 import { effectsFromMode } from '../text-design/effects';
 import { useState, useEffect, useId, useRef, type ReactNode } from 'react';
-import { PenTool, Type, MessageCircle, Maximize2, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, Pipette, Trash2, Copy, ClipboardPaste, Sparkles } from 'lucide-react';
+import { PenTool, Type, MessageCircle, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, Pipette, Trash2, Copy, ClipboardPaste, Sparkles } from 'lucide-react';
 import { HexColorPicker } from 'react-colorful';
 import { useTranslation } from 'react-i18next';
 import type {
@@ -22,6 +22,7 @@ import {
 import { hasStoryTitle } from '../story/script';
 import { ScriptPanel } from './right-sidebar/ScriptPanel';
 import { ContentLanguageSwitcher } from './ContentLanguageSwitcher';
+import { CanvasSettings } from './right-sidebar/CanvasSettings';
 import { TextReadabilityControls } from './right-sidebar/TextReadabilityControls';
 import {
   normalizeStoryTextWidthPercent,
@@ -134,6 +135,7 @@ interface RightSidebarProps {
   setActiveContentLanguage: (language: string) => void;
   addContentLanguage: (language: string, seed?: ProjectLanguageSeed) => void;
   removeContentLanguage: (language: string) => void;
+  renameContentLanguage: (source: string, target: string, expectedLastModified: string) => void;
   imgMeta: { width: number, height: number, sizeMB: string } | null;
   canvasW: number;
   canvasH: number;
@@ -520,6 +522,7 @@ export function RightSidebar({
   setActiveContentLanguage,
   addContentLanguage,
   removeContentLanguage,
+  renameContentLanguage,
   imgMeta,
   canvasW,
   canvasH,
@@ -658,6 +661,7 @@ export function RightSidebar({
               onChange={setActiveContentLanguage}
               onAdd={addContentLanguage}
               onRemove={removeContentLanguage}
+              onRename={renameContentLanguage}
             />
             {/* Tab Header */}
             <div role="tablist" aria-label={t('rightSidebar.tabs')}
@@ -749,62 +753,11 @@ export function RightSidebar({
               )}
 
 
-              {/* Canvas Settings */}
-              <div className="border-b border-border pb-2">
-                <button onClick={() => setOpenSections(s => ({...s, canvas: !s.canvas}))} className="flex items-center justify-between w-full py-1.5 hover:text-foreground transition-colors">
-                  <div className="flex items-center gap-2">
-                    <Maximize2 size={14} className="text-emerald-500" />
-                    <span className="font-bold text-sm">{t('rightSidebar.canvas')}</span>
-                  </div>
-                  <ChevronDown size={14} className={`text-muted-foreground transition-transform ${openSections.canvas ? 'rotate-180' : ''}`} />
-                </button>
-                {openSections.canvas && (
-                <div className="flex flex-col gap-3 pt-2">
-                {imgMeta && (canvasW !== imgMeta.width || canvasH !== imgMeta.height) && (
-                  <div className="text-xs bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 rounded-md px-2 py-1.5">
-                    {t('rightSidebar.canvasMismatch', {
-                      imageWidth: imgMeta.width,
-                      imageHeight: imgMeta.height,
-                      canvasWidth: canvasW,
-                      canvasHeight: canvasH,
-                    })}
-                  </div>
-                )}
-                <div className="flex items-center gap-2">
-                  <div className="flex flex-col gap-1 flex-1">
-                    <label className="text-xs text-muted-foreground">{t('rightSidebar.width')}</label>
-                    <input 
-                      type="number" 
-                      className="w-full bg-background border border-border rounded-md p-1.5 text-sm text-center font-mono focus:ring-1 focus:ring-primary outline-none"
-                      value={canvasW}
-                      onChange={(e) => updateProjectState({ canvas_width: parseInt(e.target.value) || 1024 })}
-                    />
-                  </div>
-                  <span className="text-muted-foreground mt-5">×</span>
-                  <div className="flex flex-col gap-1 flex-1">
-                    <label className="text-xs text-muted-foreground">{t('rightSidebar.height')}</label>
-                    <input 
-                      type="number" 
-                      className="w-full bg-background border border-border rounded-md p-1.5 text-sm text-center font-mono focus:ring-1 focus:ring-primary outline-none"
-                      value={canvasH}
-                      onChange={(e) => updateProjectState({ canvas_height: parseInt(e.target.value) || 1024 })}
-                    />
-                  </div>
-                </div>
-                <button
-                  className="text-xs bg-muted hover:bg-muted/80 border border-border rounded-md px-3 py-1.5 text-muted-foreground hover:text-foreground transition-colors"
-                  onClick={() => {
-                    if (imgMeta) {
-                      updateProjectState({ canvas_width: imgMeta.width, canvas_height: imgMeta.height });
-                    }
-                  }}
-                  disabled={!imgMeta}
-                >
-                  {t('rightSidebar.matchImage')} {imgMeta ? `(${imgMeta.width}×${imgMeta.height})` : ''}
-                </button>
-                </div>
-                )}
-              </div>
+              {projectState && <CanvasSettings
+                width={canvasW} height={canvasH} fixed={Boolean(projectState.canvas_size_fixed)} imageSize={imgMeta}
+                open={openSections.canvas} onToggle={() => setOpenSections(sections => ({ ...sections, canvas: !sections.canvas }))}
+                onApply={(width, height) => updateProjectState({ canvas_width: width, canvas_height: height, canvas_size_fixed: true })}
+              />}
 
               {/* Author Settings — Cover only */}
               {selectedIdx === 0 && (

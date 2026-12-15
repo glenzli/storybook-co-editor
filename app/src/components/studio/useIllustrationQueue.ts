@@ -2,9 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
+import { getStoryboard } from '../../project/storyboard';
 import { isStudioImageFilename, type StudioContext, type StudioDockProps, type StudioPageContext } from '../../storyboard/contract';
 import type { StudioModelSelection } from './studioModels';
-import type { IllustrationRequest } from './studioRequests';
+import { storyIllustrationReferences, type IllustrationRequest } from './studioRequests';
 
 type JobStatus = 'queued' | 'drawing' | 'applying' | 'review' | 'applied' | 'kept' | 'failed';
 const SERVICE_ERRORS = new Set([
@@ -52,7 +53,8 @@ function captureJob(props: StudioDockProps, request: IllustrationRequest, select
 }
 
 function illustrationAppearance(props: StudioDockProps, context: StudioContext) {
-  return JSON.stringify([context.style, props.project.storyboard?.references ?? [], context.canvasWidth, context.canvasHeight]);
+  const { references, characters } = getStoryboard(props.project);
+  return JSON.stringify([context.style, references, characters, context.canvasWidth, context.canvasHeight]);
 }
 
 function illustrationTargetMatches(job: IllustrationJob, props: StudioDockProps) {
@@ -171,9 +173,7 @@ export function useIllustrationQueue(getProps: () => StudioDockProps, selection:
 
     const job = { ...queued, selection: chosen, appearance: illustrationAppearance(live, context) };
     const pageIndex = context.pages.find(page => page.id === job.page.id)!.index;
-    const precedingImage = live.project.visible_images.slice(0, pageIndex).reverse().find(isStudioImageFilename);
-    const references = [...new Set([...(live.project.storyboard?.references ?? []), precedingImage])]
-      .filter(isStudioImageFilename).filter(filename => filename !== job.original).slice(0, 4);
+    const { references, characters } = storyIllustrationReferences(live.project, pageIndex, job.original);
     const instructions = [
       context.style && `Art direction:\n${context.style}`,
       job.page.scene && `Scene:\n${job.page.scene}`,
@@ -199,6 +199,7 @@ export function useIllustrationQueue(getProps: () => StudioDockProps, selection:
           height: context.canvasHeight,
           sourceImage: job.original,
           references,
+          characters,
         });
         if (!isStudioImageFilename(image.filename)) throw new Error(t('studio.invalidReply'));
         candidate = image.filename;
