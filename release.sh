@@ -130,17 +130,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新 / What's New
 
-- 改进文字设计建议与局部候选筛选，支持多层颜料底纹。
-- 网页出版包保留编辑器中的颜料绘制顺序、透明度、模糊与裁切效果。
-- 网页出版包按各语言设置导出版权页，与 PDF 共用文字排版。
-- 修复清单数字精度变化导致的完整性校验失败，保留已有格式兼容性。
-- 网页出版格式更新至 20260908.02，配套阅读器需支持该版本。
+- 新增故事工作台。可以粘贴或导入原稿、审阅分页、添加画风参考，并把配图加入队列。
+- 可在右侧对话里选择 Codex 模型和推理强度，直接修改当前页的配文与版式。重绘完成后可比较原图与候选图，再采用新图。
+- Codex 桌面端可以通过本机 Storybook MCP 预览当前页、编辑内容或提交绘图请求。
+- 桌面端支持批量导入、拖放和粘贴图片。Chrome 扩展及浏览器收图接入已退役，已有绘本项目可直接打开。
+- 文字底纹增加透明白色柔边样式，最近项目可以逐条从列表中移除。
 
-- Improved text-design suggestions and local candidate filtering, with layered pigment washes.
-- Web publications preserve the editor's pigment pass order, opacity, blur, and clipping.
-- Web publications include copyright pages according to each language's settings, sharing text layout with PDF exports.
-- Fixed integrity-check failures caused by numeric precision changes while retaining earlier format support.
-- Updated the web publication format to 20260908.02; consuming readers must support this version.
+- Story Studio brings manuscript import, pagination review, style references, and an illustration queue to the editor.
+- Choose a Codex model and reasoning effort in sidebar chat. Apply caption and layout edits to the selected page, then compare a redraw with the original before adopting it.
+- Codex Desktop can preview and edit pages or queue illustration requests through the local Storybook MCP connection.
+- Import local images in batches, drag files into the editor, or paste a copied image. The Chrome extension and its browser capture connection have been retired. Existing storybook projects still open in the editor.
+- Text backgrounds support soft translucent white washes. Remove individual entries from the recent projects list.
 
 ### 下载内容 / Downloads
 

@@ -4,23 +4,23 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, and export electronic and print PDFs. The development build adds **Story Studio**, a sidebar where you can chat with Codex to turn a manuscript into pages, illustrate them in a shared style, and revise the page you have selected.
+Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, and export electronic and print PDFs. In **Story Studio**, chat with Codex in the sidebar to turn a manuscript into pages, illustrate them in a shared style, and revise the selected page.
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
 [Download a release](https://github.com/glenzli/storybook-co-editor/releases) · [Run the development build](#local-development)
 
-## *Havoc in Heaven* Demo (Development Preview)
+## *Havoc in Heaven* Demo
 
 ![Page 2 of Havoc in Heaven with the adopted redraw, the updated caption, and the live Codex conversation in the sidebar.](docs/images/story-studio-chat-en.webp)
 
-We opened a copy of *Havoc in Heaven* in the macOS development editor and used one live **GPT-6.2 Sol · Max** request to revise the caption on story page 2 and queue a redraw.
+We opened a copy of *Havoc in Heaven* in the macOS editor and used one live **GPT-6.2 Sol · Max** request to revise the caption on story page 2 and queue a redraw.
 
 ### From Manuscript to First Illustration
 
 > The Monkey King leapt into the clouds. He swung his golden staff, and the whole palace shook. At the edge of the cloud sea, he saw distant halls stretching across the horizon. The wind whipped the clouds as celestial guards rushed in from every side.
 
-1. In the development build, open **Settings → AI support** and enable **In-editor AI**. Create a project and choose **Paste manuscript** on the canvas. You can also use `+` in Chat to open a `.txt`, `.md`, or `.docx` file.
+1. Open **Settings → AI support** and enable **In-editor AI**. Create a project and choose **Paste manuscript** on the canvas. You can also use `+` in Chat to open a `.txt`, `.md`, or `.docx` file.
 2. Choose **Paginate with AI**. In **Review proposed pages**, check and edit each caption and illustration direction, then select **Create pages**. Once created, drag story pages to reorder them. You can also create pages directly from a script with consecutive numbered tags.
 3. Open **Style** in the Chat sidebar, save your art direction, and add up to four reference images. In **Queue**, illustrate a selected page or fill the missing illustrations. A first illustration fills its waiting page when ready. You can also add existing artwork from a local file.
 
@@ -52,7 +52,7 @@ The `.scproj` saves applied manuscripts, art direction and references, storyboar
 - **Image adjustments**: adjust brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL per page, with background processing based on a selected color.
 - **Project storage**: `.scproj` packages contain project data, image assets, and trash. The app supports recent projects, autosave, Save As, undo, and redo; multilingual editions can share artwork while keeping scripts and text styles independent.
 - **PDF export**: export page-by-page electronic PDFs or print PDFs based on paper, binding, and printer margins. Publication metadata, copyright pages, and electronic PDF permissions are supported.
-- **Codex (optional)** supports pagination, page edits, illustration, and redraw comparison in the development build's Story Studio.
+- **Codex (optional)** supports pagination, page edits, illustration, and redraw comparison in Story Studio.
 - **MCP (optional)** lets connected local clients read the project and its pages, apply edits, or queue illustrations. Writes check the project revision.
 
 <details>
@@ -69,7 +69,7 @@ The `.scproj` saves applied manuscripts, art direction and references, storyboar
 - The current release targets Apple silicon macOS and has not been Apple-notarized.
 - Editing, storage, image processing, and PDF export run locally. Codex polishing, creation, and redraw send the relevant text, instructions, and selected reference images to the active model service.
 - MCP listens only on `127.0.0.1:14320` and uses a random local token. The token grants read and write access to the open project and should be shared only with trusted local clients.
-- The regular MCP resources provide project data and scripts. The development build's `preview_editor_page` tool can request a composite page preview, and `edit_storybook` can submit illustration requests to the desktop queue. The `.scproj` package includes adopted illustrations.
+- The regular MCP resources provide project data and scripts. Use `preview_editor_page` to request a composite page preview and `edit_storybook` to submit illustration requests to the desktop queue. The `.scproj` package includes adopted illustrations.
 - PDF permissions record the publisher's intended restrictions. Screenshots and specialized tools can still bypass them. Open passwords apply to one export and are not stored in the project.
 
 ## Installation
@@ -107,7 +107,7 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 
 ### Chat Inside the Editor
 
-Sign in to Codex on your Mac, then open **Settings → AI support** in the development build and enable **In-editor AI** to use **Chat**. Built-in chat and illustration run through the local Codex App Server. Project files, manual editing, and PDF export work independently of AI.
+Sign in to Codex on your Mac, then open **Settings → AI support** and enable **In-editor AI** to use **Chat**. Built-in chat and illustration run through the local Codex App Server. Project files, manual editing, and PDF export work independently of AI.
 
 Chat requests can include the selected page's text, illustration direction, art direction, layout, and preview. Asking for pagination or explicitly attaching the manuscript sends its text. Illustration requests can use style references, art from a preceding page for continuity, and the current artwork for redraws.
 

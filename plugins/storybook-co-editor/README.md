@@ -1,6 +1,6 @@
 # Storybook Co-Editor for Codex
 
-1. In a development build of Storybook Co-Editor, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
+1. In Storybook Co-Editor 1.6.0 or later, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
 2. From the Storybook Co-Editor repository, register this local plugin catalog.
 
    ```sh
