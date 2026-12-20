@@ -4,14 +4,18 @@ vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));
 
 import {
   buildStoryPages,
+  drawStoryPageText,
   getStoryTextReadabilityPaint,
   layoutStoryPageText,
   type StoryPage,
 } from '../utils/storyPageRenderer';
-import type { ProjectState } from '../project/model';
+import type { ProjectState, TextAlignment } from '../project/model';
+import { normalizeStoryTextLineHeight, normalizeTextAlignment } from '../story/textLayout';
+import { buildPublishedTextLayers } from './export';
+import { createAdaptiveWashPath, createSoftWashPath, effectsFromLegacyMode, effectsFromMode } from '../text-design/effects';
 
 describe('publication text layout', () => {
-  it('freezes wrapped lines in final canvas coordinates', () => {
+  function layoutCaption(text: string, width: number, maxWidthPercent = 100, alignment?: TextAlignment) {
     const context = {
       font: '',
       save: vi.fn(),
@@ -21,7 +25,7 @@ describe('publication text layout', () => {
     const page: StoryPage = {
       index: 0,
       role: 'cover',
-      width: 200,
+      width,
       height: 100,
       image: {
         source: 'blank://fixture',
@@ -44,25 +48,31 @@ describe('publication text layout', () => {
       },
       textLayers: [{
         id: 'main',
-        text: 'abcdefghijk',
+        text,
         fontFamily: 'serif',
         fontWeight: 300,
         fontSize: 20,
         color: '#ffffff',
+        alignment,
         readabilityMode: 'panel',
         readabilityStrength: 55,
-        maxWidthPercent: 52,
+        maxWidthPercent,
         offsetX: 5,
         offsetY: 0,
       }],
     };
 
     const [layout] = layoutStoryPageText(context, page);
+    return { context, layout, page };
+  }
+
+  it('freezes wrapped lines in final canvas coordinates', () => {
+    const { context, layout } = layoutCaption('abcdefghijk', 200, 52);
 
     expect(layout.sourceText).toBe('abcdefghijk');
     expect(layout.lines).toEqual([
-      { text: 'abcdefghij', x: 105, y: 30 },
-      { text: 'k', x: 105, y: 60 },
+      { text: 'abcdefghij', x: 105, y: 30, width: 100 },
+      { text: 'k', x: 105, y: 60, width: 10 },
     ]);
     expect(layout.fontSize).toBe(20);
     expect(layout.fontWeight).toBe(300);
@@ -84,6 +94,196 @@ describe('publication text layout', () => {
       feather: 0,
       path: null,
     });
+  });
+
+  it('uses the configured line-height factor in layout, backdrop geometry and frozen publication lines', () => {
+    const { context, page } = layoutCaption('abcdefghij\nk', 200, 90);
+    page.textLayers[0].lineHeightFactor = 2;
+    const [wide] = layoutStoryPageText(context, page);
+    expect(wide.lineHeight).toBe(40);
+    expect(wide.lines.map(line => line.y)).toEqual([20, 60]);
+    expect(wide.bounds.height).toBe(80);
+    expect(wide.backdrop?.height).toBe(88);
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    try {
+      const [published] = buildPublishedTextLayers(page);
+      expect(published.style.lineHeight).toBe(40);
+      expect(published.lines.map(line => line.y)).toEqual([20, 60]);
+      expect(published.style.backdropHeight).toBe(88);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(normalizeStoryTextLineHeight(undefined)).toBe(1.5);
+    expect(normalizeStoryTextLineHeight(NaN)).toBe(1.5);
+    expect(normalizeStoryTextLineHeight(0.5)).toBe(1);
+    expect(normalizeStoryTextLineHeight(3)).toBe(2.2);
+  });
+
+  it('uses a common left, middle or right anchor without translating the measured paragraph bounds', () => {
+    const caption = 'abcdefghij\nk';
+    const left = layoutCaption(caption, 200, 52, 'left').layout;
+    const center = layoutCaption(caption, 200, 52, 'center').layout;
+    const right = layoutCaption(caption, 200, 52, 'right').layout;
+    expect(left.bounds).toEqual({ x: 55, y: 0, width: 100, height: 60 });
+    expect(center.bounds).toEqual(left.bounds);
+    expect(right.bounds).toEqual(left.bounds);
+    expect(left.lines.map(line => [line.x, line.width])).toEqual([[55, 100], [55, 10]]);
+    expect(center.lines.map(line => [line.x, line.width])).toEqual([[105, 100], [105, 10]]);
+    expect(right.lines.map(line => [line.x, line.width])).toEqual([[155, 100], [155, 10]]);
+    expect(left.backdrop).toEqual(center.backdrop);
+    expect(right.backdrop).toEqual(center.backdrop);
+    expect(left.maxWidth).toBe(104);
+  });
+
+  it.each([['left', 47.5], ['center', 62.5], ['right', 77.5]] as const)(
+    'draws %s alignment using shared geometry at PDF viewport scale and offset', (alignment, anchor) => {
+      const { page } = layoutCaption('abcdef\nab', 200, 90, alignment);
+      page.textLayers[0].readabilityMode = 'none';
+      const canvas = {
+        font: '', textAlign: '', textBaseline: '', fillStyle: '',
+        save: vi.fn(), restore: vi.fn(), fillText: vi.fn(),
+        measureText(text: string) { return { width: text.length * Number(this.font.match(/([0-9.]+)px/)?.[1]) / 2 }; },
+      };
+      drawStoryPageText(canvas as unknown as CanvasRenderingContext2D, page, { x: 10, y: 20, width: 100, height: 50 });
+      expect(canvas.textAlign).toBe(alignment);
+      expect(canvas.textBaseline).toBe('bottom');
+      expect(canvas.fillText.mock.calls).toEqual([['abcdef', anchor, 35], ['ab', anchor, 50]]);
+    });
+
+  it('keeps the aligned wash envelope as wide as the longest measured line', () => {
+    const { page, context } = layoutCaption('abcdefghij\nk', 200, 90, 'left');
+    page.textLayers[0].readabilityMode = 'wash';
+    const effects = effectsFromLegacyMode('wash', 55);
+    page.textLayers[0].effects = effects;
+    const [left] = layoutStoryPageText(context, page);
+    page.textLayers[0].alignment = 'right';
+    const [right] = layoutStoryPageText(context, page);
+    const backdrop = left.backdrop!;
+    expect(backdrop.path).toBe(createAdaptiveWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height,
+      [100, 100], backdrop.paddingX, effects));
+    expect(right.backdrop?.path).toBe(backdrop.path);
+  });
+
+  it('keeps a wide continuous soft wash around the measured paragraph for every alignment', () => {
+    const { page, context } = layoutCaption('abcdefghij\nk', 200, 90);
+    page.textLayers[0].effects = effectsFromMode('wash', 55);
+    const [center] = layoutStoryPageText(context, page);
+    const backdrop = center.backdrop!;
+    expect(backdrop.paddingX).toBeCloseTo(20.8);
+    expect(backdrop.paddingY).toBeCloseTo(13.6);
+    expect(backdrop.width).toBeCloseTo(center.bounds.width + backdrop.paddingX * 2);
+    expect(backdrop.height).toBeCloseTo(center.bounds.height + backdrop.paddingY * 2);
+    expect(backdrop.path).toBe(createSoftWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height, backdrop.radius));
+    expect(backdrop.pigment).toHaveLength(2);
+    for (const alignment of ['left', 'right'] as const) {
+      page.textLayers[0].alignment = alignment;
+      expect(layoutStoryPageText(context, page)[0].backdrop).toEqual(backdrop);
+    }
+  });
+
+  it('draws both soft paint passes with scaled coordinates, color, opacity and blur in the PDF Canvas path', () => {
+    const { page } = layoutCaption('abcdef\nab', 200, 90, 'right');
+    page.textLayers[0].effects = { ...effectsFromMode('wash', 55), color: '#aabbcc' };
+    const viewport = { x: 10, y: 20, width: 100, height: 50 };
+    const fills: { path: string; filter: string; color: string; opacity: number }[] = [];
+    vi.stubGlobal('Path2D', class { constructor(public path: string) {} });
+    try {
+      const context = {
+        font: '', textAlign: '', textBaseline: '', fillStyle: '', filter: '', globalAlpha: 1,
+        save: vi.fn(), restore() { this.globalAlpha = 1; }, fillText: vi.fn(), stroke: vi.fn(), clip: vi.fn(),
+        measureText(text: string) { return { width: text.length * Number(this.font.match(/([0-9.]+)px/)?.[1]) / 2 }; },
+        fill(path: { path: string }) {
+          fills.push({ path: path.path, filter: this.filter, color: this.fillStyle, opacity: this.globalAlpha });
+        },
+      };
+      const ctx = context as unknown as CanvasRenderingContext2D;
+      const backdrop = layoutStoryPageText(ctx, page, viewport)[0].backdrop!;
+      expect(backdrop.paddingX).toBeCloseTo(10.4);
+      expect(backdrop.feather).toBeCloseTo(7.7);
+      drawStoryPageText(ctx, page, viewport);
+      expect(fills).toEqual(backdrop.pigment!.map(pass => ({
+        path: pass.path, filter: `blur(${pass.blur}px)`, color: 'rgba(170,187,204,0.550)', opacity: pass.opacity,
+      })));
+      expect(context.stroke).not.toHaveBeenCalled();
+      expect(context.clip).not.toHaveBeenCalled();
+      expect(context.fillText).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('uses two displaced, shadow-only passes for the same PDF layout when Canvas.filter is absent', () => {
+    const { page } = layoutCaption('abcdef\nab', 200, 90, 'right');
+    page.textLayers[0].effects = { ...effectsFromMode('wash', 55), color: '#aabbcc' };
+    const viewport = { x: 10, y: 20, width: 100, height: 50 };
+    vi.stubGlobal('Path2D', class { constructor(public path: string) {} });
+    try {
+      const fills: { path: string; fillStyle: string; shadowColor: string; shadowBlur: number; alpha: number }[] = [];
+      const transform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      const context = {
+        font: '', textAlign: '', textBaseline: '', canvas: { width: 120 }, miterLimit: 10,
+        fillStyle: '', shadowColor: '', shadowBlur: 0, globalAlpha: 1, shadowOffsetX: 0,
+        getTransform: () => transform, setTransform: vi.fn(),
+        save: vi.fn(), restore() { this.globalAlpha = 1; }, fillText: vi.fn(), stroke: vi.fn(), clip: vi.fn(),
+        measureText(text: string) { return { width: text.length * Number(this.font.match(/([0-9.]+)px/)?.[1]) / 2 }; },
+        fill(path: { path: string }) {
+          fills.push({ path: path.path, fillStyle: this.fillStyle, shadowColor: this.shadowColor,
+            shadowBlur: this.shadowBlur, alpha: this.globalAlpha });
+        },
+      };
+      const ctx = context as unknown as CanvasRenderingContext2D;
+      const backdrop = layoutStoryPageText(ctx, page, viewport)[0].backdrop!;
+      drawStoryPageText(ctx, page, viewport);
+      expect(context).not.toHaveProperty('filter');
+      expect(fills).toEqual(backdrop.pigment!.map(pass => ({
+        path: pass.path, fillStyle: '#000000', shadowColor: 'rgba(170,187,204,0.550)',
+        shadowBlur: pass.blur * 2, alpha: pass.opacity,
+      })));
+      expect(context.setTransform).toHaveBeenCalledTimes(2);
+      expect(context.fillText).toHaveBeenCalledTimes(2);
+      expect(context.stroke).not.toHaveBeenCalled();
+      expect(context.clip).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps "for" intact when a line has room for only its first letter', () => {
+    const caption = 'Mom gives me a wink and holds it up when my tummy grumbles like a hungry bear waiting for breakfast.';
+    const { layout } = layoutCaption(caption, 1000, 87);
+    const lines = layout.lines.map(line => line.text);
+
+    expect(lines).toEqual([
+      'Mom gives me a wink and holds it up when my tummy grumbles like a hungry bear waiting',
+      'for breakfast.',
+    ]);
+    expect(lines.join(' ')).toBe(caption);
+  });
+
+  it('retains explicit breaks and spacing on lines with room for it', () => {
+    const caption = 'Mom  winks \r\n\r\n  Hold up   for breakfast. ';
+    const { layout } = layoutCaption(caption, 140);
+
+    expect(layout.lines.map(line => line.text)).toEqual(['Mom  winks ', '', '  Hold up', 'for breakfast.']);
+    expect(layout.sourceText).toBe(caption);
+  });
+
+  it.each([
+    { caption: '小熊睡了，花也睡了。', width: 40, lines: ['小熊睡', '了，花也', '睡了。'] },
+    { caption: 'らいおん「run」だ。', width: 50, lines: ['らいおん', '「run」', 'だ。'] },
+  ])('wraps $caption at natural boundaries', ({ caption, width, lines }) => {
+    const { layout } = layoutCaption(caption, width);
+
+    expect(layout.lines.map(line => line.text)).toEqual(lines);
+    expect(lines.join('')).toBe(caption);
+  });
+
+  it('keeps graphemes intact when a token needs emergency wrapping', () => {
+    const caption = 'Go 👩‍👧e\u0301abc!';
+    const { layout } = layoutCaption(caption, 30);
+
+    expect(layout.lines.map(line => line.text)).toEqual(['Go', '👩‍👧', 'e\u0301a', 'bc!']);
+    expect(layout.sourceText).toBe(caption);
   });
 
   it('resolves legacy readability and per-page width without changing old project files', () => {
@@ -113,11 +313,14 @@ describe('publication text layout', () => {
 
     expect(pages[0].textLayers[0].readabilityMode).toBe('outline');
     expect(pages[0].textLayers[0].fontWeight).toBe(400);
+    expect(pages[0].textLayers[0].alignment).toBe('center');
     expect(pages[1].textLayers[0]).toMatchObject({
       readabilityMode: 'wash',
       readabilityStrength: 70,
       maxWidthPercent: 48,
     });
+    expect(normalizeTextAlignment(undefined)).toBe('center');
+    expect(normalizeTextAlignment('unknown')).toBe('center');
   });
 
   it('uses a soft halo without adding a hard stroke or backdrop', () => {

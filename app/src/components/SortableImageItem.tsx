@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { ImageIcon, Trash2 } from 'lucide-react';
+import { Ellipsis, ImageIcon, Printer, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useThumbnail } from '../hooks/useThumbnail';
 import type { ProAdjustments } from '../utils/imageProcessor';
@@ -20,15 +20,17 @@ interface SortableImageItemProps {
   onDelete: (id: string, index: number) => void;
   onContextMenu?: (e: React.MouseEvent, id: string, idx: number) => void;
   hasTitle?: boolean;
+  isBackCover?: boolean;
   imageAdjustment?: ImageAdjustments;
   textOverlays?: StoryTextLayer[];
   storyPlaceholder?: StudioBlankPageProps;
+  printOnly?: boolean;
   canvasHeight?: number;
   canvasSize?: number; // canvas width for scaling text
 }
 
 
-export const SortableImageItem = memo(function SortableImageItem({ id, sortableId, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, imageAdjustment, textOverlays, storyPlaceholder, canvasSize, canvasHeight }: SortableImageItemProps) {
+export const SortableImageItem = memo(function SortableImageItem({ id, sortableId, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, isBackCover, imageAdjustment, textOverlays, storyPlaceholder, printOnly, canvasSize, canvasHeight }: SortableImageItemProps) {
   const { t } = useTranslation();
   const pageRef = useRef<HTMLDivElement>(null);
   const [textScale, setTextScale] = useState(0.2);
@@ -41,9 +43,10 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
   } = useSortable({ id: sortableId ?? id });
 
   const pageNumber = hasTitle ? idx - 1 : idx;
-  const pageLabel = storyPlaceholder?.label ?? (idx === 0
+  const pageLabel = storyPlaceholder?.label ?? (isBackCover ? t('studio.backCover') : idx === 0
     ? t('studio.cover')
     : hasTitle && idx === 1 ? t('studio.titlePage') : t('studio.page', { number: pageNumber }));
+  const pageBadge = isBackCover || idx === 0 || (hasTitle && idx === 1) ? pageLabel : pageNumber;
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -113,6 +116,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
       {...attributes} 
       {...listeners}
       aria-label={pageLabel}
+      aria-description={printOnly ? t('rightSidebar.printOnly') : undefined}
       aria-current={isSelected ? 'page' : undefined}
       onClick={() => onSelect(idx)}
       onContextMenu={(e) => onContextMenu?.(e, id, idx)}
@@ -121,9 +125,9 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
       }`}
     >
       {storyPlaceholder ? (
-        <div className="studio-paper-thumbnail" style={{ aspectRatio: `${canvasSize || 1024} / ${canvasHeight || 1024}` }}>
+        <div className={`studio-paper-thumbnail${printOnly ? ' studio-paper-thumbnail--print-only' : ''}`} style={{ aspectRatio: `${canvasSize || 1024} / ${canvasHeight || 1024}` }}>
           <div className="studio-paper-thumbnail-header">
-            <span>{idx === 0 || (hasTitle && idx === 1) ? pageLabel : pageNumber}</span>
+            <span>{pageBadge}</span>
             <span><ImageIcon aria-hidden="true" size={11} />{t('studio.pendingShort')}</span>
           </div>
           <p>{storyPlaceholder.text || storyPlaceholder.scene}</p>
@@ -131,7 +135,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
       ) : (
         <>
           <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded backdrop-blur-sm z-10">
-            {idx === 0 || (hasTitle && idx === 1) ? pageLabel : pageNumber}
+            {pageBadge}
           </div>
           <div ref={pageRef} className="relative w-full overflow-hidden" style={{ backgroundColor: bgColor !== 'transparent' ? bgColor : undefined }}>
             <img
@@ -147,6 +151,15 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
         </>
       )}
       
+      {printOnly && <span title={t('rightSidebar.printOnly')} className={`absolute bottom-1 ${storyPlaceholder ? 'right-1' : 'left-1'} z-10 rounded bg-black/60 p-1 text-white`}>
+        <Printer size={12} aria-hidden="true" />
+      </span>}
+      {onContextMenu && <button type="button" data-page-options-button title={t('rightSidebar.pageOptions')} aria-label={t('rightSidebar.pageOptions')}
+        aria-haspopup="menu" onPointerDown={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}
+        onClick={event => onContextMenu(event, id, idx)}
+        className={`absolute right-8 top-1 z-10 rounded bg-black/60 p-1.5 text-white backdrop-blur-sm hover:bg-black/80 focus-visible:opacity-100 ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
+        <Ellipsis size={12} aria-hidden="true" />
+      </button>}
       <button 
         onClick={(e) => { e.stopPropagation(); onDelete(id, idx); }}
         className="absolute top-1 right-1 p-1.5 bg-red-500/80 hover:bg-red-500 text-white rounded-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity z-10 backdrop-blur-sm"

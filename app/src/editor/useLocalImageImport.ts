@@ -99,16 +99,24 @@ export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTi
   useEffect(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
+    let manuscriptDrag = false;
     getCurrentWebview().onDragDropEvent(event => {
       if (disposed) return;
       const payload = event.payload;
       if (payload.type === 'leave') {
+        manuscriptDrag = false;
         setDragging(false);
         return;
       }
+      if (payload.type === 'enter' || payload.type === 'drop') {
+        manuscriptDrag = payload.paths.some(path => /\.(txt|md|docx)$/i.test(path));
+      }
       if (payload.type === 'drop') setDragging(false);
       const { x, y } = payload.position;
-      const studioTarget = inStudio(document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio));
+      const target = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio);
+      const studioTarget = inStudio(target)
+        || (manuscriptDrag && context.current.enabled && Boolean(target?.closest('[data-conversation-sidebar]')));
+      if (payload.type === 'drop') manuscriptDrag = false;
       if (studioTarget) {
         setDragging(false);
         if (payload.type === 'drop') {

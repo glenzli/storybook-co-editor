@@ -3,7 +3,7 @@ mod codex_binary;
 mod codex_image_edit;
 mod codex_mcp_config;
 mod codex_polish;
-mod codex_text_design;
+mod editor_tools;
 mod local_image_import;
 mod local_server;
 mod mcp_server;
@@ -18,6 +18,7 @@ mod publication_image;
 mod storyboard_assets;
 mod storyboard_chat;
 mod storyboard_jobs;
+mod storyboard_page_feedback;
 mod storybook_editor_bridge;
 mod system_fonts;
 
@@ -38,7 +39,6 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             app.manage(mcp_server::McpTokenState::default());
-            app.manage(codex_text_design::TextDesignTasks::default());
             app.manage(ProjectManager::default());
             app.manage(storyboard_chat::StoryboardChats::default());
             app.manage(storyboard_jobs::StoryboardJobs::default());
@@ -62,8 +62,6 @@ pub fn run() {
             mcp_server::rotate_mcp_access_token,
             codex_mcp_config::install_mcp_into_codex,
             codex_polish::list_codex_models,
-            codex_text_design::review_text_design,
-            codex_text_design::cancel_text_design,
             codex_polish::polish_story_with_codex,
             codex_polish::translate_story_with_codex,
             codex_image_edit::redraw_image_with_codex,
@@ -73,9 +71,17 @@ pub fn run() {
             codex_image_edit::discard_codex_image_variant,
             storyboard_assets::storyboard_read_source,
             storyboard_assets::storyboard_import_reference,
+            storyboard_assets::storyboard_collect_style_references,
             storyboard_chat::storyboard_chat,
+            storyboard_chat::close_storyboard_chat,
             storyboard_jobs::storyboard_cancel,
             codex_image_edit::storyboard_illustrate,
+            codex_image_edit::storyboard_generate_character_reference,
+            codex_image_edit::storyboard_generate_style_reference,
+            codex_image_edit::storyboard_promote_character_reference,
+            storyboard_page_feedback::storyboard_plan_page_feedback,
+            codex_image_edit::storyboard_refine_page,
+            codex_image_edit::storyboard_revise_scene,
             codex_image_edit::storyboard_promote,
             storybook_editor_bridge::storybook_editor_reply,
             system_fonts::get_system_fonts,

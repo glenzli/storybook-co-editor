@@ -1,16 +1,61 @@
-import type { ProjectState, StoryCharacter, TextReadabilityMode } from '../project/model';
-import { isStoryboardPageId, isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
+import type { ProjectInfo, ProjectState, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
+import { isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
-import type { StoryImageLayer, StoryPage, StoryTextLayer } from '../utils/storyPageRenderer';
+import type { StoryImageLayer, StoryPage, StoryTextLayer, StoryTextTypography } from '../utils/storyPageRenderer';
+import { isStudioFontFamilyName, type StudioFontOption } from '../utils/fonts';
 import type { useStudioModels } from '../components/studio/studioModels';
+import type { PageFeedbackMode, StudioClarification } from '../components/studio/studioRequests';
+import type { CharacterExtractionSummary } from '../components/studio/studioCharacterExtraction';
+
+export type StudioTarget = { kind: 'page'; id: string } | { kind: 'character'; id: string } | { kind: 'style' } | { kind: 'script' };
+
+export interface StudioPageEdit {
+  type: 'edit';
+  pageId: string;
+  text?: string;
+  scene?: string;
+  textLayer?: 'main' | 'author';
+  typographyScope?: 'page' | 'bodyDefault';
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: 300 | 400 | 700;
+  lineHeight?: number;
+  offsetX?: number;
+  offsetY?: number;
+  color?: string;
+  alignment?: TextAlignment;
+  readability?: TextReadabilityMode;
+  strength?: number;
+  maxWidth?: number;
+  outlineStrength?: number;
+  haloStrength?: number;
+  backdropTint?: string;
+  backdropFeather?: number;
+  brightness?: number;
+  exposure?: number;
+  temperature?: number;
+  scale?: number;
+  imageOffsetX?: number;
+  imageOffsetY?: number;
+  highlights?: number;
+  shadows?: number;
+  contrast?: number;
+  saturation?: number;
+  tint?: number;
+  canvasColor?: string;
+  removeColor?: string;
+  removeStrength?: number;
+  resetImage?: true;
+}
 
 export type StudioAction =
   | { type: 'paginate'; cover: string; author: string; title: string | null; pages: { text: string; scene: string }[] }
-  | { type: 'edit'; pageId: string; text?: string; scene?: string; offsetX?: number; offsetY?: number;
-      color?: string; readability?: TextReadabilityMode; strength?: number; maxWidth?: number;
-      brightness?: number; exposure?: number; temperature?: number; scale?: number }
+  | StudioPageEdit
   | { type: 'style'; style: string }
-  | { type: 'illustrate'; pageId: string; instructions: string }
+  | { type: 'editScript'; edits: { pageId: string; text: string }[]; cover?: string; author?: string }
+  | { type: 'editScenes'; edits: { pageId: string; scene: string }[] }
+  | { type: 'editCharacter'; characterId: string; description: string }
+  | { type: 'illustrate'; pageId: string; instructions: string; review?: boolean; candidateId?: string }
   | { type: 'select'; pageId: string }
   | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[] }
   | { type: 'artwork'; pageId: string; filename: string };
@@ -24,7 +69,10 @@ export interface StudioPageContext {
   scene: string;
   hasImage: boolean;
   printOnly: boolean;
+  editable: boolean;
+  isBackCover: boolean;
   textStyle?: Omit<StoryTextLayer, 'id' | 'text'>;
+  authorTextStyle?: Omit<StoryTextLayer, 'id' | 'text'>;
   imageAdjustments: Omit<StoryImageLayer, 'source'>;
 }
 
@@ -35,8 +83,11 @@ export interface StudioCharacterBox {
   bottom: number;
 }
 
+export type StudioCharacterCropSource = 'preview' | 'artwork';
+
 export interface StudioCharacterExtraction {
   pageId: string;
+  cropSource?: StudioCharacterCropSource | null;
   cards: Array<{
     name: string;
     description: string;
@@ -53,18 +104,77 @@ export interface StudioContext {
   canvasWidth: number;
   canvasHeight: number;
   author: string;
+  coverText?: string;
   style: string;
   referenceCount: number;
   characters: Pick<StoryCharacter, 'id' | 'name' | 'description'>[];
+  fontOptions?: StudioFontOption[];
+  bodyDefaultTypography?: StoryTextTypography;
   pages: StudioPageContext[];
 }
 
 export type StudioActivity = 'idle' | 'working' | 'review';
 
+export interface StudioToolPageBasis {
+  mode: PageFeedbackMode;
+  pageId?: string;
+  candidateId?: string;
+  illustrationScene?: string;
+  candidateImage?: string;
+}
+
+export interface StudioToolRequest {
+  requestId: string;
+  workspaceId: string;
+  expectedLastModified: string;
+  language: string;
+  expiresAt: number;
+  plan: unknown;
+  attachments?: string[];
+  source?: string;
+  message?: string;
+  target?: StudioTarget;
+  pageFeedback?: StudioToolPageBasis;
+}
+
+export interface StudioToolReceipt {
+  workspaceId: string;
+  lastModified: string;
+  language: string;
+  selectedPageId: string | null;
+  status: 'applied' | 'review' | 'queued' | 'clarify' | 'replied';
+  changed: boolean;
+  queued: number;
+  reply?: string;
+  target?: StudioTarget;
+  revealTarget?: StudioTarget;
+  clarification?: StudioClarification;
+  targetChoices?: StudioTarget[];
+  characterExtraction?: CharacterExtractionSummary;
+  review?: { kind: 'pagination' | 'character' | 'style' | 'page'; id: string };
+}
+
+export type StudioToolHandler = (request: StudioToolRequest, signal: AbortSignal) => Promise<StudioToolReceipt>;
+
+export interface StudioPendingCandidates {
+  pageIllustrations: { id: string; pageId: string; workspaceId: string; language: string; projectRevision: string;
+    status: 'queued' | 'drawing' | 'applying' | 'review'; candidateImage?: string; scene?: string }[];
+  characterDesigns: { id: string; name: string; filename: string; existingCharacterId?: string }[];
+  styleDesigns: { id: string; filename: string; description: string }[];
+  pagination?: { id?: string; projectRevision: string; stale: boolean };
+}
+
+export interface StudioToolRegistration {
+  execute: StudioToolHandler;
+  pendingCandidates: () => StudioPendingCandidates;
+}
+
 export interface StudioDockProps {
   workspaceId: string;
   project: ProjectState;
+  getProjectSnapshot: () => ProjectInfo | null;
   language: string;
+  systemFonts?: readonly string[];
   selectedIndex: number | null;
   enabled: boolean;
   available: boolean;
@@ -78,11 +188,13 @@ export interface StudioDockProps {
   selectPage: (index: number) => void;
   apply: (actions: StudioAction[], expectedLastModified: string) => void;
   preview: (pageId?: string, signal?: AbortSignal) => Promise<string>;
-  extractCharacterReferences: (pageId: string, boxes: (StudioCharacterBox | null)[], expectedLastModified: string, signal?: AbortSignal) => Promise<(string | undefined)[]>;
+  extractCharacterReferences: (pageId: string, boxes: (StudioCharacterBox | null)[], expectedLastModified: string,
+    signal?: AbortSignal, cropSource?: StudioCharacterCropSource) => Promise<(string | undefined)[]>;
   context: () => StudioContext;
   undo: () => void;
   canUndo: boolean;
-  registerImages: (handler: ((actions: StudioAction[]) => number) | null) => void;
+  prepareGeneration: (workspaceId: string, expectedLastModified: string) => Promise<{ workspaceId: string }>;
+  registerStudioTools: (registration: StudioToolRegistration | null) => void;
 }
 
 type StudioActionType = StudioAction['type'];
@@ -91,6 +203,7 @@ type FieldRule = { validate: (value: unknown) => boolean; optional?: true };
 export const MAX_STUDIO_PAGES = 120;
 export const MAX_STUDIO_SOURCE_LENGTH = 256_000;
 export const MAX_STUDIO_REFERENCES = 6;
+export const MAX_STUDIO_ATTACHMENTS = 6;
 export const STUDIO_CHARACTER_BOX_SCALE = 1000;
 
 const MAX_STUDIO_ACTIONS = 120;
@@ -100,12 +213,45 @@ const boundedText = (limit: number) => (value: unknown) => (
 );
 const pageText = (value: unknown) => typeof value === 'string' && boundedText(8_000)(value) && getStoryTags(value).length === 0;
 const sceneText = boundedText(4_000);
+export const isStudioSceneText = (value: unknown): value is string => sceneText(value);
 const boundedNumber = (min: number, max: number) => (value: unknown) => (
   typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
 );
+const hexColor = (value: unknown) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+const typographyFields = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight'] as const;
+const imagePatchFields = ['brightness', 'exposure', 'temperature', 'scale', 'imageOffsetX', 'imageOffsetY',
+  'highlights', 'shadows', 'contrast', 'saturation', 'tint', 'canvasColor', 'removeColor', 'removeStrength'] as const;
+const textStyleFields = [...typographyFields, 'offsetX', 'offsetY', 'color', 'alignment', 'readability',
+  'strength', 'maxWidth', 'outlineStrength', 'haloStrength', 'backdropTint', 'backdropFeather'] as const;
+
+export function isStudioPageEditScopeAllowed(action: StudioPageEdit, role?: StudioPageContext['role']): boolean {
+  const hasImagePatch = imagePatchFields.some(field => action[field] !== undefined);
+  if (action.resetImage && hasImagePatch) return false;
+  if (action.typographyScope === 'bodyDefault' && (action.textLayer === 'author'
+      || (role !== undefined && role !== 'body') || !typographyFields.some(field => action[field] !== undefined))) return false;
+  if (action.textLayer === 'author') {
+    return (role === undefined || role === 'cover') && action.text === undefined && action.scene === undefined
+      && !action.resetImage && !hasImagePatch && textStyleFields.some(field => action[field] !== undefined);
+  }
+  return action.fontSize === undefined || action.fontSize >= 12;
+}
+
+export function isStudioFontEditAllowed(action: StudioPageEdit, currentFamily: string, options: readonly StudioFontOption[]): boolean {
+  if (action.fontFamily === undefined && action.fontWeight === undefined) return true;
+  const font = options.find(option => option.family === (action.fontFamily ?? currentFamily));
+  return !!font && (action.fontWeight === undefined || font.weights.includes(action.fontWeight));
+}
 export const isStudioImageFilename = (value: unknown): value is string => (
   typeof value === 'string' && value.length <= 255 && /^[\p{L}\p{N}_-][\p{L}\p{N} ()_.-]*\.(png|jpe?g|webp|gif|bmp|tiff?)$/iu.test(value)
 );
+export const isStudioGeneratedImageFilename = (value: unknown): value is string => (
+  typeof value === 'string' && /^codex-[0-9a-f]{64}\.png$/.test(value)
+);
+export function isStudioAttachments(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_STUDIO_ATTACHMENTS
+    && Array.from(value).every(isStoryboardReferenceFilename)
+    && new Set(value).size === value.length;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -132,6 +278,16 @@ function readFields(value: unknown, fields: Record<string, FieldRule>): boolean 
 const required = (validate: FieldRule['validate']): FieldRule => ({ validate });
 const optional = (validate: FieldRule['validate']): FieldRule => ({ validate, optional: true });
 
+export function isStudioTarget(value: unknown, context: StudioContext): value is StudioTarget {
+  if (!isRecord(value)) return false;
+  const { kind, id, ...extra } = value;
+  if (Object.keys(extra).length) return false;
+  if (kind === 'style' || kind === 'script') return !hasOwn(value, 'id');
+  if (!isStoryboardPageId(id)) return false;
+  if (kind === 'character') return context.characters.some(card => card.id === id);
+  return kind === 'page' && context.pages.some(page => page.id === id);
+}
+
 const characterCoordinate = required(value => typeof value === 'number' && Number.isInteger(value)
   && value >= 0 && value <= STUDIO_CHARACTER_BOX_SCALE);
 
@@ -143,7 +299,6 @@ export function isStudioCharacterBox(value: unknown): value is StudioCharacterBo
 
 export function parseStudioCharacterExtraction(value: unknown, context: StudioContext): StudioCharacterExtraction | null {
   if (value === undefined || value === null) return null;
-  const selectedPage = context.pages.find(page => page.id === context.selectedPageId);
   const knownIds = new Set(context.characters.map(character => character.id));
   const cardFields = {
     name: required(name => typeof name === 'string' && Boolean(name.trim()) && boundedText(MAX_CHARACTER_NAME_LENGTH)(name)),
@@ -151,8 +306,9 @@ export function parseStudioCharacterExtraction(value: unknown, context: StudioCo
     existingCharacterId: required(id => id === null || (isStoryboardPageId(id) && knownIds.has(id))),
     box: required(box => box === null || isStudioCharacterBox(box)),
   };
-  if (!selectedPage?.hasImage || selectedPage.printOnly || !readFields(value, {
-    pageId: required(id => isStoryboardPageId(id) && id === selectedPage.id),
+  if (!readFields(value, {
+    pageId: required(id => isStoryboardPageId(id) && context.pages.some(page => page.id === id && page.hasImage)),
+    cropSource: optional(source => source === null || source === 'preview' || source === 'artwork'),
     cards: required(cards => Array.isArray(cards) && cards.length <= MAX_STORY_CHARACTERS
       && Array.from(cards).every(card => readFields(card, cardFields))),
   })) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
@@ -167,19 +323,49 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     author: required(pageText),
     title: required(value => value === null || pageText(value)),
     pages: required(value => Array.isArray(value) && value.length > 0 && value.length <= MAX_STUDIO_PAGES
-      && Array.from(value).every(page => readFields(page, { text: required(pageText), scene: required(sceneText) }))),
+      && Array.from(value).every(page => readFields(page, { text: required(pageText), scene: required(isStudioSceneText) }))),
   },
   edit: {
-    pageId: required(isStoryboardPageId), text: optional(pageText), scene: optional(sceneText),
+    pageId: required(isStoryboardPageId), text: optional(pageText), scene: optional(isStudioSceneText),
+    textLayer: optional(value => value === 'main' || value === 'author'),
+    typographyScope: optional(value => value === 'page' || value === 'bodyDefault'),
+    fontFamily: optional(isStudioFontFamilyName), fontSize: optional(boundedNumber(8, 100)),
+    fontWeight: optional(value => value === 300 || value === 400 || value === 700),
+    lineHeight: optional(boundedNumber(1, 2.2)),
     offsetX: optional(boundedNumber(-16_384, 16_384)), offsetY: optional(boundedNumber(-16_384, 16_384)),
-    color: optional(value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)),
+    color: optional(hexColor),
+    alignment: optional(value => value === 'left' || value === 'center' || value === 'right'),
     readability: optional(value => ['none', 'outline', 'halo', 'wash', 'panel'].includes(value as string)),
     strength: optional(boundedNumber(0, 100)), maxWidth: optional(boundedNumber(30, 96)),
+    outlineStrength: optional(boundedNumber(0, 100)), haloStrength: optional(boundedNumber(0, 100)),
+    backdropTint: optional(hexColor), backdropFeather: optional(boundedNumber(0, 100)),
     brightness: optional(boundedNumber(-100, 100)), exposure: optional(boundedNumber(-100, 100)),
     temperature: optional(boundedNumber(-100, 100)), scale: optional(boundedNumber(0.1, 3)),
+    imageOffsetX: optional(boundedNumber(-100, 100)), imageOffsetY: optional(boundedNumber(-100, 100)),
+    highlights: optional(boundedNumber(-100, 100)), shadows: optional(boundedNumber(-100, 100)),
+    contrast: optional(boundedNumber(-100, 100)), saturation: optional(boundedNumber(-100, 100)),
+    tint: optional(boundedNumber(-100, 100)),
+    canvasColor: optional(value => value === 'transparent' || hexColor(value)),
+    removeColor: optional(hexColor), removeStrength: optional(boundedNumber(0, 100)),
+    resetImage: optional(value => value === true),
   },
   style: { style: required(boundedText(8_000)) },
-  illustrate: { pageId: required(isStoryboardPageId), instructions: required(boundedText(8_000)) },
+  editScript: {
+    edits: required(value => Array.isArray(value) && value.length <= MAX_STUDIO_PAGES
+      && Array.from(value).every(edit => readFields(edit, { pageId: required(isStoryboardPageId), text: required(pageText) }))
+      && new Set(value.map(edit => edit.pageId)).size === value.length),
+    cover: optional(pageText),
+    author: optional(pageText),
+  },
+  editScenes: {
+    edits: required(value => Array.isArray(value) && value.length > 0 && value.length <= MAX_STUDIO_PAGES
+      && Array.from(value).every(edit => readFields(edit, { pageId: required(isStoryboardPageId),
+        scene: required(scene => isStudioSceneText(scene) && Boolean(scene.trim())) }))
+      && new Set(value.map(edit => edit.pageId)).size === value.length),
+  },
+  editCharacter: { characterId: required(isStoryboardPageId), description: required(boundedText(MAX_CHARACTER_DESCRIPTION_LENGTH)) },
+  illustrate: { pageId: required(isStoryboardPageId), instructions: required(boundedText(8_000)),
+    review: optional(value => typeof value === 'boolean'), candidateId: optional(isStoryboardPageId) },
   select: { pageId: required(isStoryboardPageId) },
   materials: {
     source: optional(boundedText(MAX_STUDIO_SOURCE_LENGTH)),
@@ -202,9 +388,27 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
     const { type, ...fields } = action;
     if (!local && (type === 'materials' || type === 'artwork')) throw new Error('STUDIO_LOCAL_ACTION_ONLY');
     if (!readFields(fields, actionFields[type as StudioActionType])) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
+    if (type === 'edit' && !isStudioPageEditScopeAllowed(action as unknown as StudioPageEdit)) {
+      throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
+    }
+    if (type === 'editScript' && Array.isArray(fields.edits) && !fields.edits.length
+        && fields.cover === undefined && fields.author === undefined) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
+    if (type === 'illustrate' && fields.candidateId !== undefined && fields.review !== true) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     return action as StudioAction;
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
+  if (actions.some(action => action.type === 'editScenes') && actions.length !== 1) {
+    throw new Error('STUDIO_INVALID_BATCH');
+  }
+  const scriptEdits = actions.filter(action => action.type === 'editScript');
+  if (scriptEdits.length > 1 || (scriptEdits.length && actions.some(action => action.type !== 'editScript'
+      && action.type !== 'edit' && action.type !== 'editCharacter'))) {
+    throw new Error('STUDIO_INVALID_BATCH');
+  }
+  const roleEdits = actions.filter(action => action.type === 'editCharacter');
+  if (new Set(roleEdits.map(action => action.characterId)).size !== roleEdits.length) {
+    throw new Error('STUDIO_INVALID_BATCH');
+  }
   return actions;
 }
 

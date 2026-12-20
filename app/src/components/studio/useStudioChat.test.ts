@@ -1,0 +1,1108 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ProjectHistory, sameProjectContent } from '../../project/history';
+import { createProjectLanguage } from '../../project/languages';
+import type { ProjectState } from '../../project/model';
+import { getStoryboard } from '../../project/storyboard';
+import type { StudioDockProps, StudioTarget, StudioToolRequest } from '../../storyboard/contract';
+import { applyStudioBatch } from '../../storyboard/operations';
+import { buildStudioContext } from '../../storyboard/preview';
+import { parseStoryScript } from '../../story/script';
+import { useStudioChat, type StudioIntent, type StudioTurn } from './useStudioChat';
+import { applyStudioStyleDesign, drawStudioStyleDesign } from './useStudioStyleDesign';
+
+const transport = vi.hoisted(() => ({ invoke: vi.fn(), sampleBackdrop: vi.fn() }));
+// This harness exercises the hooks through their real callbacks without a browser DOM.
+// The candidate review hooks only use a layout effect to mark themselves mounted.
+vi.mock('react', async importOriginal => ({
+  ...await importOriginal<typeof import('react')>(), useLayoutEffect: (effect: () => unknown) => { effect(); },
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: transport.invoke }));
+vi.mock('../../text-design/backdropTint', () => ({ sampleNaturalBackdropTint: transport.sampleBackdrop }));
+vi.mock('../../i18n', () => ({ default: { t: (key: string) => key }, localizeAppError: String }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+const scene = 'A lantern on the river bank';
+const revisedScene = 'A pale paper lantern on a quiet river bank at dawn';
+const candidateScene = 'A lit paper lantern reflected in the water';
+const caption = 'Mao found the light.';
+const direction = 'Watercolor on ivory paper';
+const character = { id: 'role-mao', name: '毛毛', description: 'Blue coat', reference: `style-ref-${'a'.repeat(64)}.png` };
+const fox = { id: 'role-fox', name: 'Fox', description: 'Red scarf', reference: `style-ref-${'b'.repeat(64)}.png` };
+const uploaded = `style-ref-${'c'.repeat(64)}.png`;
+const approvedStyle = `style-ref-${'d'.repeat(64)}.png`;
+const styleImage = `codex-${'d'.repeat(64)}.png`;
+const roleImage = `codex-${'e'.repeat(64)}.png`;
+const roleReference = `style-ref-${'e'.repeat(64)}.png`;
+const roleTarget = { kind: 'character', id: character.id } as const;
+const selection = { model: 'gpt-6.2-sol', effort: 'max' };
+const response = { threadId: 'thread-lantern', reply: '', actions: [] };
+
+function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Parameters<typeof useStudioChat>[4]) {
+  let project: ProjectState = {
+    project_name: 'Lantern', last_modified: 'revision-0', canvas_width: 320, canvas_height: 240,
+    visible_images: [], trashed_images: [], default_language: 'en-US',
+    languages: { 'en-US': createProjectLanguage('en-US') },
+  };
+  if (!empty) project = applyStudioBatch(project, 'en-US', [
+    { type: 'paginate', cover: 'Lantern', author: 'Mao', title: null, pages: [
+      { text: caption, scene }, { text: 'He went home.', scene: 'Path through the woods' },
+      ...Array.from({ length: bodyPages - 2 }, (_, index) => ({ text: `Caption ${index + 3}.`, scene: `Original direction ${index + 3}` })),
+    ] },
+    { type: 'style', style: direction },
+    { type: 'materials', references: ['style.png'], source: 'Private manuscript', characters: [character, fox] },
+  ]).state;
+  const [, pageId, otherPageId] = getStoryboard(project).page_ids;
+  if (illustrated && !empty) project = applyStudioBatch(project, 'en-US', [{ type: 'artwork', pageId, filename: 'adopted.png' }]).state;
+  const original = project;
+  const history = new ProjectHistory<ProjectState>(structuredClone, 10, sameProjectContent);
+  history.reset(original);
+
+  let revision = 0;
+  let language = 'en-US';
+  let selectedPageId: string | null = pageId ?? null;
+  let workspaceId = 'lantern-book';
+  const getProjectSnapshot = () => ({ workspace_id: workspaceId, state: project });
+  const apply = vi.fn<StudioDockProps['apply']>((actions, expectedRevision) => {
+    expect(expectedRevision).toBe(project.last_modified);
+    const { state: next, selectedPageId: selected } = applyStudioBatch(project, language, actions, true);
+    if (!sameProjectContent(next, project)) project = { ...next, last_modified: `revision-${++revision}` };
+    if (selected !== undefined) selectedPageId = selected;
+    history.push(project);
+  });
+  const preview = vi.fn<StudioDockProps['preview']>().mockResolvedValue('data:image/png;base64,mock');
+  const prepareGeneration = vi.fn<StudioDockProps['prepareGeneration']>().mockImplementation(async workspaceId => ({ workspaceId }));
+  const extractCharacterReferences = vi.fn<StudioDockProps['extractCharacterReferences']>();
+  const getProps = (): StudioDockProps => ({
+    workspaceId, enabled: true, available: true, project, getProjectSnapshot, apply, preview, language,
+    selectedIndex: selectedPageId ? getStoryboard(project).page_ids.indexOf(selectedPageId) : null,
+    panelActive: true, focusRequest: 0, openManuscriptRequest: 0, onActivityChange: vi.fn(),
+    models: { selection, efforts: ['max'], catalog: [], loading: false, error: null, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
+    onSettings: vi.fn(), onImportImages: vi.fn(), selectPage: vi.fn(), extractCharacterReferences,
+    undo: vi.fn(), canUndo: false, prepareGeneration, registerStudioTools: vi.fn(),
+    context: () => buildStudioContext(getProjectSnapshot(), language, selectedPageId),
+  });
+  const enqueue = vi.fn().mockReturnValue(1);
+  const stageIllustration = vi.fn<NonNullable<StudioIntent['pageFeedback']>['stageIllustration']>().mockReturnValue(true);
+  let chat!: ReturnType<typeof useStudioChat>;
+  function Session() {
+    chat = useStudioChat(getProps, selection, true, enqueue, queueTools);
+    return null;
+  }
+  renderToStaticMarkup(createElement(Session));
+  return {
+    chat, pageId, otherPageId, original, history, apply, preview, enqueue, stageIllustration, extractCharacterReferences, project: () => project, getProps, prepareGeneration,
+    choosePage: (id: string | null) => { selectedPageId = id; },
+    chooseWorkspace: (id: string) => { workspaceId = id; },
+    changeLanguage: (tag: string) => { language = tag; },
+    updateProject: (update: (state: ProjectState) => ProjectState) => { project = update(project); },
+  };
+}
+
+const pageResponse = (pageId: string, action: 'scene' | 'illustration') => ({
+  ...response, target: { kind: 'page', id: pageId }, pageFeedbackPageId: pageId,
+  pageFeedback: { action, scene: revisedScene, reply: null },
+});
+
+function questionHandle(overrides: Partial<StudioTurn> = {}): StudioTurn {
+  const [, wire] = transport.invoke.mock.lastCall!;
+  return {
+    id: wire.requestId, startedAt: 0, status: 'clarify', intent: { message: wire.message },
+    pageId: wire.context.selectedPageId, language: wire.context.language, ...overrides,
+  };
+}
+
+beforeEach(() => { transport.invoke.mockReset(); transport.sampleBackdrop.mockReset(); });
+
+describe('Studio clarification continuation', () => {
+  it('answers a structured question from the captured page, source, candidate, references and thread even after selecting another page', async () => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply, enqueue, project, original } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    const option = { kind: 'answer' as const, label: 'Closer framing', answer: 'Crop closer to the lantern while keeping the dawn colors.', target: null };
+    const source = 'Original manuscript for this turn.';
+    const attachments = [uploaded, approvedStyle];
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'General reply', target, clarification: {
+      question: 'Which framing?', options: [option, { kind: 'answer', label: 'Retain framing', answer: 'Keep the scene wide.', target: null }],
+    } });
+    await chat.send({ message: 'Refine the framing.', source, target, attachments,
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    // The selected page, input array and caller's turn projection are independent of the captured question.
+    const staleProjection = questionHandle({ pageId: otherPageId, intent: { message: 'Another draft', source: 'New source', attachments: [] } });
+    choosePage(otherPageId);
+    attachments.length = 0;
+    const fallback = vi.fn();
+    const started = vi.fn();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+
+    await chat.answerClarification(staleProjection, { kind: 'answer', option }, fallback, started);
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_chat', expect.objectContaining({
+      threadId: response.threadId, message: option.answer, target, source, attachments: [uploaded, approvedStyle],
+      context: expect.objectContaining({ selectedPageId: pageId, language: 'en-US' }),
+      pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene },
+    })]);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(started).toHaveBeenCalledOnce();
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, pageId, [uploaded, approvedStyle], option.answer);
+    expect(project()).toBe(original);
+    expect(enqueue).not.toHaveBeenCalled();
+
+    await expect(chat.answerClarification(staleProjection, { kind: 'answer', option }, fallback, started)).resolves.toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(started).toHaveBeenCalledOnce();
+  });
+
+  it.for(['style', 'different page'] as const)('keeps an ordinary answer in Auto even if the model guessed a %s target', async guessed => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply, preview } = setup();
+    const guessedTarget = guessed === 'style' ? { kind: 'style' } : { kind: 'page', id: otherPageId };
+    const option = { kind: 'answer' as const, label: 'Use role colors', answer: 'Keep the page composition and use Mao’s established role colors.', target: null };
+    const source = 'Original context for the illustration.';
+    const attachments = [uploaded, approvedStyle];
+    transport.invoke.mockResolvedValueOnce({ ...response, target: guessedTarget, clarification: { question: 'Which colors?', options: [option,
+      { kind: 'answer', label: 'Keep colors', answer: 'Preserve the existing colors.', target: null }] } });
+    await chat.send({ message: 'Refine the illustration.', source, attachments,
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    expect(transport.invoke.mock.calls[0][1].target).toBeUndefined();
+    const question = questionHandle();
+    choosePage(otherPageId);
+    const fallback = vi.fn();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+    await chat.answerClarification(question, { kind: 'answer', option }, fallback);
+
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, message: option.answer,
+      source, attachments, context: { selectedPageId: pageId }, pageFeedback: { mode: 'auto', illustrationScene: candidateScene } });
+    expect(transport.invoke.mock.calls[1][1].target).toBeUndefined();
+    expect(fallback).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, pageId, attachments, option.answer);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.for(['legacy target', 'legacy structured target', 'typed target'] as const)('uses a fresh page basis for a different target from a %s clarification', async kind => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply } = setup();
+    const originalPage = { kind: 'page', id: pageId } as const;
+    const otherPage = { kind: 'page', id: otherPageId } as const;
+    const message = 'Adjust the dawn in the illustration.';
+    const legacyOption = { label: 'Second page', answer: 'Adjust the illustration of the second page to dawn.', target: otherPage };
+    const legacyAlternate = { label: 'First page', answer: 'Adjust the first illustration.', target: originalPage };
+    const option = { kind: 'target' as const, ...legacyOption };
+    const options = kind === 'legacy structured target' ? [legacyOption, legacyAlternate] : [option, { kind: 'target', ...legacyAlternate }];
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'Which page?', ...(kind === 'legacy target'
+      ? { targetChoices: [originalPage, otherPage] }
+      : { clarification: { question: 'Which page?', options } }) });
+    await chat.send({ message, attachments: [uploaded], pageFeedback: { mode: 'illustration', illustrationScene: candidateScene, stageIllustration } });
+    const question = questionHandle();
+    choosePage(null);
+    const stageFresh = vi.fn<NonNullable<StudioIntent['pageFeedback']>['stageIllustration']>().mockReturnValue(true);
+    const fallback = vi.fn(() => ({ mode: 'scene' as const, illustrationScene: 'Unrelated current candidate', stageIllustration: stageFresh }));
+    transport.invoke.mockResolvedValueOnce({ ...response, target: otherPage, pageFeedbackPageId: otherPageId,
+      pageFeedback: { action: 'refine', scene: null, reply: null } });
+    await chat.answerClarification(question, kind === 'legacy target'
+      ? { kind: 'target', target: otherPage, label: option.label } : { kind: 'answer', option }, fallback);
+
+    const instruction = kind === 'legacy target' ? message : option.answer;
+    expect(fallback).toHaveBeenCalledExactlyOnceWith(instruction, [uploaded]);
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_chat', expect.objectContaining({
+      threadId: response.threadId, message: instruction, target: otherPage, attachments: [uploaded],
+      pageFeedback: { mode: 'illustration', pageId, illustrationScene: candidateScene },
+      context: expect.objectContaining({ selectedPageId: pageId }),
+    })]);
+    expect(stageFresh).toHaveBeenCalledExactlyOnceWith(undefined, otherPageId, [uploaded], instruction);
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('carries the original pagination draft, manuscript and attachments into a structured answer', async () => {
+    const { chat, apply } = setup(false);
+    const target = { kind: 'script' } as const;
+    const source = 'The source story for the draft.';
+    const draft = { type: 'paginate' as const, cover: 'Lantern', author: '', title: null, pages: [{ text: caption, scene }] };
+    const capturedDraft = structuredClone(draft);
+    const option = { kind: 'answer' as const, label: 'Two pages', answer: 'Revise the draft to exactly two body pages.', target: null };
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'How many pages?', options: [option,
+      { kind: 'answer', label: 'One page', answer: 'Revise the draft to one body page.' }] } });
+    await chat.send({ message: 'Revise the draft.', source, target, proposal: draft, attachments: [uploaded] });
+    const question = questionHandle();
+    draft.pages[0].text = 'Changed elsewhere';
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [{ ...capturedDraft, pages: [...capturedDraft.pages, { text: 'Ending', scene: 'Dark sky' }] }] });
+    await expect(chat.answerClarification(question, { kind: 'answer', option })).resolves.toMatchObject({ destination: 'proposal' });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, message: option.answer, target, source,
+      attachments: [uploaded], context: { draftStoryboard: capturedDraft } });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('repins the chosen role card when a question on an explicitly attached page offers a different target', async () => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply, enqueue, project, original } = setup();
+    const pageTarget = { kind: 'page', id: pageId } as const;
+    const option = { kind: 'target' as const, label: 'Role card', answer: 'Edit Mao’s reusable character description to include a yellow scarf.', target: roleTarget };
+    const source = 'The original attached context.';
+    transport.invoke.mockResolvedValueOnce({ ...response, target: pageTarget, clarification: { question: 'Change this page or Mao’s card?',
+      options: [option, { kind: 'target', label: 'Page', answer: 'Change only the page’s scene.', target: pageTarget }] } });
+    await chat.send({ message: 'Change Mao.', target: pageTarget, source, attachments: [uploaded],
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    const question = questionHandle();
+    choosePage(otherPageId);
+    const description = 'Blue coat and a yellow scarf';
+    const action = { type: 'editCharacter', characterId: character.id, description };
+    const stageFresh = vi.fn<NonNullable<StudioIntent['pageFeedback']>['stageIllustration']>().mockReturnValue(true);
+    transport.invoke.mockResolvedValueOnce({ ...response, target: roleTarget, actions: [action] });
+    await chat.answerClarification(question, { kind: 'answer', option }, () => ({ mode: 'auto', stageIllustration: stageFresh }));
+
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, message: option.answer,
+      target: roleTarget, source, attachments: [uploaded], pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene },
+      context: { selectedPageId: pageId } });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([action], 'revision-0');
+    expect(project().storyboard?.characters).toEqual([{ ...character, description }, fox]);
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(stageFresh).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.for(['legacy', 'model'] as const)('accepts a manual Auto answer to an open %s question and keeps the original page basis', async kind => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    const questionText = 'Do you want a new illustration?';
+    transport.invoke.mockResolvedValueOnce({ ...response, target, ...(kind === 'legacy' ? { pageFeedbackPageId: pageId,
+      pageFeedback: { action: 'clarify', scene: null, reply: questionText } } : { clarification: { question: questionText, options: [] } }) });
+    await chat.send({ message: 'What about dawn?', pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    const question = questionHandle();
+    choosePage(otherPageId);
+    const answer = 'Only update the storyboard scene, do not draw.';
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'scene'));
+    await chat.answerClarification(question, { kind: 'manual', answer });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, message: answer,
+      context: { selectedPageId: pageId }, pageFeedback: { mode: 'auto', illustrationScene: candidateScene } });
+    expect(transport.invoke.mock.calls[1][1].target).toBeUndefined();
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, scene: revisedScene }], 'revision-0');
+    expect(stageIllustration).not.toHaveBeenCalled();
+  });
+
+  it('guards the active language and captured editor revision and refuses a forged or removed option before starting', async () => {
+    const { chat, pageId, changeLanguage, updateProject, project, apply } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    const original = project();
+    const option = { kind: 'target' as const, label: 'Mao', answer: 'Update Mao’s role card.', target: roleTarget };
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'Which subject?', options: [option,
+      { kind: 'target', label: 'Page', answer: 'Update the page’s scene.', target }] } });
+    await chat.send({ message: 'Change the character.' });
+    const question = questionHandle();
+    const started = vi.fn();
+    changeLanguage('zh-CN');
+    await expect(chat.answerClarification(question, { kind: 'answer', option }, undefined, started)).resolves.toBeUndefined();
+    changeLanguage('en-US');
+    await expect(chat.answerClarification(question, { kind: 'answer', option: { ...option, answer: 'Injected answer' } }, undefined, started)).resolves.toBeUndefined();
+    const forgedKind = { ...option, kind: 'answer' } as unknown as typeof option;
+    await expect(chat.answerClarification(question, { kind: 'answer', option: forgedKind }, undefined, started)).resolves.toBeUndefined();
+    updateProject(state => ({ ...state, storyboard: { ...state.storyboard!, characters: [fox] } }));
+    await expect(chat.answerClarification(question, { kind: 'answer', option }, undefined, started)).resolves.toBeUndefined();
+    // Even a reused revision token cannot make an edited source image the original question's source.
+    updateProject(() => ({ ...original, visible_images: [original.visible_images[0], 'different-art.png', ...original.visible_images.slice(2)] }));
+    await expect(chat.answerClarification(question, { kind: 'answer', option }, undefined, started)).resolves.toBeUndefined();
+    expect(started).not.toHaveBeenCalled();
+    expect(transport.invoke).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('invalidates an older question, admits only the latest option once, and ignores a double click before the next result', async () => {
+    const { chat } = setup();
+    const option = { kind: 'answer' as const, label: 'Closer view', answer: 'Crop closer to the lantern.', target: null };
+    const clarification = { question: 'Which view?', options: [option, { kind: 'answer', label: 'Wide view', answer: 'Keep the full composition.' }] };
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification }).mockResolvedValueOnce({ ...response, clarification });
+    await chat.send({ message: 'What about the first view?' });
+    const first = questionHandle();
+    await chat.send({ message: 'What about the other view?' });
+    const latest = questionHandle();
+    const answer = { kind: 'answer' as const, option };
+    const started = vi.fn();
+    await expect(chat.answerClarification(first, answer, undefined, started)).resolves.toBeUndefined();
+    await expect(chat.send(first.intent, first)).resolves.toBeUndefined();
+    let complete!: (result: unknown) => void;
+    transport.invoke.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const pending = chat.answerClarification(latest, answer, undefined, started);
+    await expect(chat.answerClarification(latest, answer, undefined, started)).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledTimes(3));
+    expect(started).toHaveBeenCalledOnce();
+    complete({ ...response, reply: 'I understand.' });
+    await pending;
+    await expect(chat.answerClarification(latest, answer, undefined, started)).resolves.toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses the latest selected instruction after chained questions while retaining the original candidate', async () => {
+    const { chat, pageId, stageIllustration, apply } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    const orientation = { kind: 'answer' as const, label: 'Portrait', answer: 'Use a portrait composition.', target: null };
+    const framing = { kind: 'answer' as const, label: 'Close crop', answer: 'Keep the portrait composition and crop closely around the lantern.', target: null };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, clarification: { question: 'Which orientation?', options: [orientation,
+      { kind: 'answer', label: 'Landscape', answer: 'Use a landscape composition.' }] } })
+      .mockResolvedValueOnce({ ...response, target, clarification: { question: 'How close?', options: [framing,
+        { kind: 'answer', label: 'Wide crop', answer: 'Keep the whole shoreline.' }] } })
+      .mockResolvedValueOnce({ ...response, target, pageFeedbackPageId: pageId, pageFeedback: { action: 'refine', scene: null, reply: null } });
+    await chat.send({ message: 'Change the composition.', target,
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    const first = questionHandle();
+    await chat.answerClarification(first, { kind: 'answer', option: orientation });
+    const second = questionHandle();
+    await expect(chat.answerClarification(first, { kind: 'answer', option: orientation })).resolves.toBeUndefined();
+    await chat.answerClarification(second, { kind: 'answer', option: framing });
+    expect(transport.invoke.mock.calls.slice(1).map(([, args]) => ({ message: args.message, threadId: args.threadId,
+      scene: args.pageFeedback.illustrationScene }))).toEqual([
+      { message: orientation.answer, threadId: response.threadId, scene: candidateScene },
+      { message: framing.answer, threadId: response.threadId, scene: candidateScene },
+    ]);
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(undefined, pageId, undefined, framing.answer);
+    expect(apply).not.toHaveBeenCalled();
+  });
+});
+
+describe('unified Storybook Studio conversation', () => {
+  it('illustrates both a legacy title and an unconfigured print-only final page through the same thread', async () => {
+    const { chat, pageId, otherPageId, updateProject, apply, enqueue, getProps, project } = setup(false);
+    updateProject(state => ({ ...state, visible_images: state.visible_images.map((source, index) => index === 1 ? 'blank://legacy-title' : index === 2 ? 'blank://legacy-last' : source),
+      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nLantern\n[Title]\nA story about light\n[1]\nHe went home.') },
+      page_settings: { '1': { print_only: true }, '2': { print_only: true } } }));
+    const target = { kind: 'page' as const, id: pageId };
+    const edit = { type: 'edit', pageId, text: 'A quiet story', scene: revisedScene };
+    const draw = { type: 'illustrate', pageId, instructions: 'Illustrate the title page', review: true };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [edit, draw] });
+    await chat.send({ message: 'Draw for the title.', target });
+    expect(transport.invoke.mock.calls[0][1]).toMatchObject({ target, context: { selectedPageId: pageId, pages: [
+      expect.objectContaining({ role: 'cover' }), expect.objectContaining({ id: pageId, role: 'title', editable: true, printOnly: true }),
+      expect.objectContaining({ id: otherPageId, role: 'body', editable: true, printOnly: true, isBackCover: false }),
+    ] } });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, text: edit.text }], 'revision-0');
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, proposedScene: revisedScene }], selection);
+    expect(getProps().context().pages[1]).toMatchObject({ text: edit.text, scene, printOnly: true });
+    expect(project().page_settings).toEqual({ '1': { print_only: true }, '2': { print_only: true } });
+
+    const last = { ...draw, pageId: otherPageId, instructions: 'Compose a back-cover illustration.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'page', id: otherPageId }, actions: [last] });
+    await chat.send({ message: 'Draw the final page as a back cover.' });
+    expect(transport.invoke.mock.lastCall![1]).toMatchObject({ threadId: response.threadId, target: undefined, context: { selectedPageId: pageId } });
+    expect(enqueue).toHaveBeenLastCalledWith([last], selection);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(project().print_settings?.has_back_cover).toBeUndefined();
+  });
+
+  it('returns actual review and pending role metadata to the next persistent Codex turn without pre-rendering a preview', async () => {
+    const { chat, project, preview } = setup();
+    const design = { name: 'Mica', description: 'Silver hood', existingCharacterId: null, instructions: 'Draw the standalone role', layout: 'single' };
+    transport.invoke.mockResolvedValueOnce({ ...response, characterDesign: design }).mockResolvedValueOnce({ filename: roleImage });
+    await expect(chat.send({ message: 'Give the protagonist a reference.' })).resolves.toMatchObject({ destination: 'characters' });
+    const requestId = transport.invoke.mock.calls[0][1].requestId;
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'The design is pending review.' });
+    await chat.send({ message: 'Is it ready to review?' });
+    const [, wire] = transport.invoke.mock.lastCall!;
+    expect(wire).toMatchObject({ threadId: response.threadId,
+      executionReceipt: { requestId, status: 'review', projectRevision: project().last_modified, changed: false,
+        review: { kind: 'character', id: requestId } },
+      context: { pendingCandidates: { characterDesigns: [{ id: requestId, name: 'Mica', filename: roleImage }] } } });
+    expect(wire).not.toHaveProperty('preview');
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it('stages and adopts an external role and returns the external clarification without fabricating an internal chat turn', async () => {
+    const { chat, project, apply } = setup(false, true);
+    const signal = new AbortController().signal;
+    const rolePlan = { ...response, threadId: 'external-mcp', characterDesign: {
+      name: 'Mica', description: 'Silver hood', existingCharacterId: null, instructions: 'Standalone three-view', layout: 'front-side-back',
+    } };
+    const external = (requestId: string, plan: unknown): StudioToolRequest => ({ requestId, workspaceId: 'lantern-book',
+      expectedLastModified: project().last_modified, language: 'en-US', expiresAt: Date.now() + 60_000, plan });
+    transport.invoke.mockResolvedValueOnce({ filename: roleImage });
+    const receipt = await chat.executeExternal(external('role-request', rolePlan), signal);
+    expect(receipt).toMatchObject({ status: 'review', changed: false, queued: 0, review: { kind: 'character', id: 'role-request' } });
+    expect(transport.invoke.mock.calls.map(([command]) => command)).toEqual(['storyboard_generate_character_reference']);
+    expect(apply).not.toHaveBeenCalled();
+    transport.invoke.mockResolvedValueOnce(roleReference);
+    await chat.characterDesign.adopt('role-request');
+    expect(getStoryboard(project()).characters).toEqual([{ id: expect.any(String), name: 'Mica', description: 'Silver hood', reference: roleReference }]);
+
+    const stylePlan = { ...response, threadId: 'external-mcp', target: { kind: 'style' }, styleDesign: {
+      description: 'Soft ink', instructions: 'A standalone style sample', proposedStyle: 'Soft ink', references: { attachmentFilenames: [], pageIds: [] },
+    } };
+    transport.invoke.mockResolvedValueOnce({ filename: styleImage });
+    await expect(chat.executeExternal(external('style-request', stylePlan), signal)).resolves.toMatchObject({ status: 'review', changed: false,
+      review: { kind: 'style', id: 'style-request' } });
+    transport.invoke.mockResolvedValueOnce(approvedStyle);
+    await expect(chat.styleDesign.adopt('style-request')).resolves.toBe(true);
+    expect(getStoryboard(project()).style).toBe('Soft ink');
+
+    const question = { question: 'Cool or warm?', options: [
+      { kind: 'answer', label: 'Cool', answer: 'Use cool colors.', target: null },
+      { kind: 'answer', label: 'Warm', answer: 'Use warm colors.', target: null },
+    ] };
+    const result = await chat.executeExternal(external('clarify-request', { ...response, threadId: 'external-mcp', clarification: question }), signal);
+    expect(result).toMatchObject({ status: 'clarify', changed: false, clarification: question });
+    expect(transport.invoke.mock.calls.some(([command]) => command === 'storyboard_chat')).toBe(false);
+    expect(await chat.answerClarification({ id: 'clarify-request' } as StudioTurn, { kind: 'manual', answer: 'Warm' })).toBeUndefined();
+  });
+
+  it('preflights the model-selected candidate before any accompanying caption edit and passes its actual ID to the queue', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(),
+    };
+    const prepare = vi.mocked(queueTools.prepareRequests);
+    const { chat, pageId, project, getProps, apply } = setup(true, false, 2, queueTools);
+    const job = { id: 'actual-review', workspaceId: 'lantern-book', language: 'en-US', page: getProps().context().pages[1],
+      original: 'adopted.png', instructions: '', status: 'review' as const, variant: 1, candidate: styleImage, proposedScene: candidateScene };
+    vi.mocked(queueTools.getPendingJobs).mockReturnValue([job]);
+    const captionEdit = { type: 'edit', pageId, text: 'A new caption.', scene: revisedScene };
+    const draw = { type: 'illustrate', pageId, instructions: 'Refine the chosen candidate', review: true, candidateId: job.id };
+    const plan = { ...response, target: { kind: 'page', id: pageId }, actions: [captionEdit, draw] };
+    prepare.mockReturnValueOnce(null);
+    transport.invoke.mockResolvedValueOnce(plan);
+    await expect(chat.send({ message: 'Use the earlier result.' })).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    expect(transport.invoke.mock.calls[0][1].context.pendingCandidates.pageIllustrations).toEqual([{
+      id: job.id, pageId, workspaceId: 'lantern-book', language: 'en-US', projectRevision: 'revision-0',
+      status: 'review', candidateImage: styleImage, scene: candidateScene,
+    }]);
+
+    const staged = vi.fn(() => {
+      expect(getProps().context().pages[1].text).toBe(captionEdit.text);
+      expect(getProps().context().pages[1].scene).toBe(scene);
+      return 1;
+    });
+    prepare.mockReturnValueOnce(staged);
+    transport.invoke.mockResolvedValueOnce(plan);
+    await chat.send({ message: 'Refine this exact pending version.' });
+    const nativeRequest = transport.invoke.mock.lastCall![1];
+    expect(prepare).toHaveBeenLastCalledWith([{ ...draw, proposedScene: revisedScene, originRequestId: nativeRequest.requestId }], selection);
+    expect(staged).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, text: captionEdit.text }], 'revision-0');
+    expect(getStoryboard(project()).scenes[pageId]).toBe(scene);
+  });
+
+  it.for([
+    { empty: true, existing: false, layout: 'front-side-back' },
+    { empty: false, existing: false, layout: 'single' },
+    { empty: false, existing: true, layout: 'front-side-back' },
+  ] as const)('executes the model’s standalone role plan in Auto ($empty, $existing, $layout)', async ({ empty, existing, layout }) => {
+    const { chat, project, original, apply, prepareGeneration, preview } = setup(!empty, empty);
+    const message = '把那位盐粒一样发亮的人先留在故事外，我想看看她的模样。';
+    const source = 'Private manuscript attached to this request.';
+    const draft = { type: 'paginate' as const, cover: 'Lantern', author: '', title: null, pages: [{ text: caption, scene }] };
+    const characterDesign = { name: existing ? character.name : 'Mica', description: 'A silver hood and round shoes',
+      existingCharacterId: existing ? character.id : null, instructions: 'Draw the complete standalone design on plain paper.', layout };
+    transport.invoke.mockResolvedValueOnce({ ...response, characterDesign, ...(existing && { target: roleTarget }) })
+      .mockResolvedValueOnce({ filename: roleImage }).mockResolvedValueOnce(roleReference);
+
+    await expect(chat.send({ message, source, proposal: draft, attachments: [uploaded] })).resolves.toMatchObject({ destination: 'characters' });
+    const [, wire] = transport.invoke.mock.calls[0];
+    expect(wire).toMatchObject({ message, source, target: undefined, attachments: [uploaded],
+      context: { selectedPageId: empty ? null : original.storyboard!.page_ids[1], draftStoryboard: draft } });
+    expect(wire.context.pages.map((page: { id: string }) => page.id)).toEqual(getStoryboard(original).page_ids);
+    expect(prepareGeneration).toHaveBeenCalledExactlyOnceWith('lantern-book', 'revision-0');
+    expect(prepareGeneration.mock.invocationCallOrder[0]).toBeLessThan(transport.invoke.mock.invocationCallOrder[0]);
+    expect(preview).not.toHaveBeenCalled();
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_generate_character_reference', { request: expect.objectContaining({
+      name: characterDesign.name, description: characterDesign.description, instructions: characterDesign.instructions,
+      layout, attachments: [uploaded], ...(existing && { existingReference: character.reference }),
+    }) }]);
+    expect(apply).not.toHaveBeenCalled();
+    await chat.characterDesign.adopt(wire.requestId);
+    const cards = getStoryboard(project()).characters;
+    expect(cards.find(card => card.name === characterDesign.name)).toEqual(existing ? { ...character, reference: roleReference }
+      : { id: expect.any(String), name: 'Mica', description: characterDesign.description, reference: roleReference });
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(apply).toHaveBeenCalledTimes(1);
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'The adopted role is available.' });
+    const adoptedRevision = project().last_modified;
+    await chat.send({ message: 'Keep the character for later.' });
+    expect(transport.invoke.mock.lastCall![1]).toMatchObject({ threadId: response.threadId,
+      executionReceipt: { threadId: response.threadId, requestId: wire.requestId, status: 'applied', projectRevision: adoptedRevision },
+      context: { pendingCandidates: { characterDesigns: [] } } });
+  });
+
+  it('draws a model-selected style candidate from a nonselected page without suppressing the pending pagination context', async () => {
+    const { chat, pageId, otherPageId, updateProject, project, apply, prepareGeneration } = setup();
+    updateProject(state => applyStudioBatch(state, 'en-US', [{ type: 'artwork', pageId: otherPageId, filename: 'second.png' }]).state);
+    const before = project();
+    const draft = { type: 'paginate' as const, cover: 'Lantern', author: '', title: null, pages: [{ text: caption, scene }] };
+    const message = '让纸上的气息和第二幅互相呼应。';
+    const styleDesign = { description: 'Soft copper etching', instructions: 'A sample of the reusable style', proposedStyle: 'Fine copper etching',
+      references: { attachmentFilenames: [uploaded], pageIds: [otherPageId] } };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'style' }, styleDesign })
+      .mockResolvedValueOnce({ filename: styleImage }).mockResolvedValueOnce(approvedStyle);
+    await expect(chat.send({ message, proposal: draft, attachments: [uploaded] })).resolves.toMatchObject({ destination: 'style' });
+    const [, wire] = transport.invoke.mock.calls[0];
+    expect(wire).toMatchObject({ message, target: undefined, context: { selectedPageId: pageId, draftStoryboard: draft } });
+    expect(wire).not.toHaveProperty('preview');
+    expect(prepareGeneration.mock.invocationCallOrder[0]).toBeLessThan(transport.invoke.mock.invocationCallOrder[0]);
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_generate_style_reference', { request: expect.objectContaining({
+      description: styleDesign.description, instructions: styleDesign.instructions, attachments: [uploaded], pageIds: [otherPageId],
+    }) }]);
+    expect(apply).not.toHaveBeenCalled();
+    await expect(chat.styleDesign.adopt(wire.requestId)).resolves.toBe(true);
+    expect(getStoryboard(project()).style).toBe(styleDesign.proposedStyle);
+    expect(getStoryboard(project()).references).toEqual(['style.png', approvedStyle]);
+    expect(project().visible_images).toEqual(before.visible_images);
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a pending pagination proposal through independent model operations and refuses its stale confirmation', async () => {
+    const { chat, project, apply } = setup(false, true);
+    const source = 'Source text';
+    const draft = { type: 'paginate' as const, cover: 'Lantern', author: '', title: null, pages: [{ text: caption, scene }] };
+    chat.proposeManualPages(draft, source);
+    const style = { type: 'style' as const, style: 'Charcoal on laid paper' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'style' }, actions: [style] });
+    await chat.send({ message: '后面都沾一点木炭留下的粉。', source, proposal: draft });
+    expect(getStoryboard(project()).style).toBe(style.style);
+    expect(chat.newConversation()).toBe(false);
+    await expect(chat.confirmProposal()).resolves.toBe(false);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([style], 'revision-0');
+    expect(project().visible_images).toEqual([]);
+
+    const fresh = { ...draft, pages: [{ text: 'Updated caption', scene }] };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'script' }, actions: [fresh] });
+    await expect(chat.send({ message: '把这份稿再整理一次。', source, proposal: draft })).resolves.toMatchObject({ destination: 'proposal' });
+    await expect(chat.confirmProposal()).resolves.toBe(true);
+    expect(project().visible_images).toHaveLength(2);
+    expect(getStoryboard(project()).style).toBe(style.style);
+  });
+
+  it('admits attachment, manuscript, and explicit-target-only turns and lets the model ask what an image is for', async () => {
+    const { chat, pageId, prepareGeneration, apply } = setup();
+    await expect(chat.send({ message: '   ' })).resolves.toBeUndefined();
+    expect(transport.invoke).not.toHaveBeenCalled();
+    expect(prepareGeneration).not.toHaveBeenCalled();
+
+    const option = { kind: 'answer' as const, label: 'Visual reference', answer: 'Save the attached image as a book reference.', target: null };
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'What should I do with this image?', options: [option,
+      { kind: 'answer', label: 'Discuss only', answer: 'Describe the image only.', target: null }] } });
+    await chat.send({ message: '', attachments: [uploaded] });
+    expect(transport.invoke.mock.calls[0][1]).toMatchObject({ message: '', target: undefined, attachments: [uploaded], context: { selectedPageId: pageId } });
+    expect(apply).not.toHaveBeenCalled();
+    const question = questionHandle();
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'style' }, styleReferences: { attachmentFilenames: [uploaded], pageIds: [] } })
+      .mockResolvedValueOnce([uploaded]);
+    await chat.answerClarification(question, { kind: 'answer', option });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ message: option.answer, target: undefined, threadId: response.threadId, attachments: [uploaded] });
+    expect(apply).toHaveBeenCalledOnce();
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'Manuscript received.' })
+      .mockResolvedValueOnce({ ...response, target: roleTarget, reply: 'Character received.' });
+    await chat.send({ message: '', source: 'A manuscript' });
+    await chat.send({ message: '', target: roleTarget });
+    expect(transport.invoke.mock.calls[3][1]).toMatchObject({ message: '', source: 'A manuscript', threadId: response.threadId });
+    expect(transport.invoke.mock.calls[4][1]).toMatchObject({ message: '', target: roleTarget, threadId: response.threadId });
+  });
+
+  it('sends only a current candidate image bound to its real page and stops a late plan if that candidate is resolved', async () => {
+    const { chat, pageId, otherPageId, stageIllustration, apply } = setup();
+    const isCandidateCurrent = vi.fn().mockReturnValue(false);
+    const target = { kind: 'page', id: otherPageId } as const;
+    const pageFeedback = { mode: 'auto' as const, pageId: otherPageId, illustrationScene: candidateScene,
+      candidateImage: styleImage, isCandidateCurrent, stageIllustration };
+    await chat.send({ message: '从这一张继续。', target, pageFeedback });
+    expect(transport.invoke).not.toHaveBeenCalled();
+    isCandidateCurrent.mockReturnValue(true);
+    transport.invoke.mockImplementationOnce(async () => {
+      isCandidateCurrent.mockReturnValue(false);
+      return pageResponse(otherPageId, 'illustration');
+    });
+    await expect(chat.send({ message: '从这一张继续。', target, pageFeedback })).resolves.toBeUndefined();
+    expect(transport.invoke.mock.calls[0][1]).toMatchObject({ context: { selectedPageId: pageId }, target,
+      pageFeedback: { mode: 'auto', pageId: otherPageId, illustrationScene: candidateScene, candidateImage: styleImage } });
+    expect(transport.invoke.mock.calls[0][1]).not.toHaveProperty('preview');
+    expect(transport.invoke.mock.calls[0][1].pageFeedback).not.toHaveProperty('isCandidateCurrent');
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('samples the predicted final typography and adopts the whole AI text style in one history edit', async () => {
+    const { chat, pageId, original, history, apply, project, enqueue } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    const wash = { type: 'edit', pageId, readability: 'wash', strength: 68 };
+    const typography = { type: 'edit', pageId, fontSize: 30, lineHeight: 1.8, color: '#292929', alignment: 'left', offsetX: 20, brightness: 12 };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [wash, typography] });
+    transport.sampleBackdrop.mockResolvedValueOnce('#ddccbb');
+    await chat.send({ message: 'Use a soft backdrop and adjust this caption.', target });
+    expect(transport.sampleBackdrop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/adopted.png', adjustments: expect.objectContaining({ brightness: 12 }) }),
+      textLayers: [expect.objectContaining({ fontSize: 30, lineHeightFactor: 1.8, color: '#292929', alignment: 'left', offsetX: 20 })],
+    }), 'main', expect.any(AbortSignal));
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ ...wash, backdropTint: '#ddccbb' }, typography], 'revision-0');
+    expect(project().languages!['en-US'].page_text_overrides?.['1'].text_effects).toMatchObject({ wash_style: 'soft', color: '#ddccbb' });
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(history.undo()).toEqual(original);
+    expect(history.canUndo).toBe(false);
+  });
+
+  it('drops a sampled formatting batch when the artwork changed even if its revision token was reused', async () => {
+    const { chat, pageId, apply, updateProject } = setup();
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'page', id: pageId },
+      actions: [{ type: 'edit', pageId, readability: 'wash' }] });
+    let finish!: (color: string) => void;
+    transport.sampleBackdrop.mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }));
+    const pending = chat.send({ message: 'Use a natural backdrop.' });
+    await vi.waitFor(() => expect(transport.sampleBackdrop).toHaveBeenCalledOnce());
+    updateProject(state => ({ ...state, visible_images: [state.visible_images[0], 'different.png', ...state.visible_images.slice(2)] }));
+    finish('#112233');
+    await expect(pending).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('cancels ongoing local formatting on Stop without applying or cancelling a completed model request', async () => {
+    const { chat, pageId, apply, enqueue } = setup();
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'page', id: pageId },
+      actions: [{ type: 'edit', pageId, readability: 'wash' }] });
+    transport.sampleBackdrop.mockImplementationOnce(() => new Promise(() => {}));
+    const pending = chat.send({ message: 'Use a natural backdrop.' });
+    await vi.waitFor(() => expect(transport.sampleBackdrop).toHaveBeenCalledOnce());
+    const signal = transport.sampleBackdrop.mock.calls[0][2];
+    chat.stop();
+    expect(signal.aborted).toBe(true);
+    await expect(pending).resolves.toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('keeps one thread across ordinary, page, role and style messages and captures each edition language', async () => {
+    const { chat, stageIllustration, changeLanguage, pageId } = setup();
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'Let’s review this page.' })
+      .mockResolvedValueOnce(pageResponse(pageId, 'scene'))
+      .mockResolvedValueOnce({ ...response, target: roleTarget, reply: 'Mao is already in Characters.' })
+      .mockResolvedValueOnce({ ...response, target: { kind: 'style' }, reply: 'The book uses watercolor.' });
+    await chat.send({ message: 'What do you think?' });
+    await chat.send({ message: 'Change the scene to dawn.', pageFeedback: { mode: 'scene', stageIllustration } });
+    changeLanguage('zh-CN');
+    await chat.send({ message: '毛毛有角色卡吗？', target: roleTarget });
+    await chat.send({ message: '用的是什么画风？', target: { kind: 'style' } });
+
+    expect(transport.invoke.mock.calls.map(([name]) => name)).toEqual(Array(4).fill('storyboard_chat'));
+    expect(transport.invoke.mock.calls.map(([, args]) => [args.threadId, args.context.language])).toEqual([
+      [undefined, 'en-US'], ['thread-lantern', 'en-US'], ['thread-lantern', 'zh-CN'], ['thread-lantern', 'zh-CN'],
+    ]);
+    expect(transport.invoke.mock.calls[2][1]).toMatchObject({ ...selection, target: roleTarget });
+    expect(transport.invoke.mock.calls[2][1]).not.toHaveProperty('preview');
+    expect(stageIllustration).not.toHaveBeenCalled();
+  });
+
+  it('updates the existing Mao card from a page turn as a single undoable description edit', async () => {
+    const { chat, pageId, original, history, apply, project, stageIllustration, enqueue } = setup();
+    const description = '蓝外套，佩戴一条黄色围巾。';
+    const action = { type: 'editCharacter', characterId: character.id, description };
+    transport.invoke.mockResolvedValue({ ...response, target: roleTarget, actions: [action] });
+    const outcome = await chat.send({ message: '把角色卡里的毛毛改成佩戴黄色围巾，先不要画图。',
+      pageFeedback: { mode: 'illustration', illustrationScene: candidateScene, stageIllustration } });
+
+    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_chat', expect.objectContaining({
+      context: expect.objectContaining({ selectedPageId: pageId, characters: expect.arrayContaining([
+        { id: character.id, name: character.name, description: character.description },
+      ]) }),
+      target: undefined, pageFeedback: { mode: 'illustration', pageId, illustrationScene: candidateScene },
+    }));
+    expect(apply).toHaveBeenCalledExactlyOnceWith([action], 'revision-0');
+    expect(project().storyboard).toEqual({ ...original.storyboard, characters: [{ ...character, description }, fox] });
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(project().languages).toEqual(original.languages);
+    expect(outcome?.revealTarget).toBeUndefined();
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(history.undo()).toEqual(original);
+    expect(history.canUndo).toBe(false);
+  });
+
+  it('binds an explicit character target to its stable ID for edits and shows it only on an explicit reveal', async () => {
+    const { chat, apply, preview } = setup();
+    const otherTarget = { kind: 'character', id: fox.id } satisfies StudioTarget;
+    transport.invoke.mockResolvedValueOnce({ ...response, target: otherTarget,
+      actions: [{ type: 'editCharacter', characterId: otherTarget.id, description: 'Yellow coat' }] });
+    await expect(chat.send({ message: 'Edit the description', target: roleTarget })).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    transport.invoke.mockResolvedValueOnce({ ...response, target: roleTarget, revealTarget: roleTarget, reply: 'Opening 毛毛.' });
+    await expect(chat.send({ message: 'Open the card', target: roleTarget })).resolves.toMatchObject({ revealTarget: roleTarget });
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it('makes one scene edit when the current instruction cancels image generation even with a drawing hint', async () => {
+    const { chat, pageId, otherPageId, original, history, apply, project, stageIllustration, enqueue } = setup();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'scene'));
+    await chat.send({ message: 'Only change the time to dawn. Don’t draw another image.',
+      pageFeedback: { mode: 'illustration', illustrationScene: candidateScene, stageIllustration } });
+
+    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_chat', expect.objectContaining({
+      workspaceId: 'lantern-book', ...selection,
+      context: expect.objectContaining({ language: 'en-US', selectedPageId: pageId,
+        pages: expect.arrayContaining([expect.objectContaining({ id: pageId, scene, text: caption })]) }),
+      pageFeedback: { mode: 'illustration', pageId, illustrationScene: candidateScene },
+    }));
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, scene: revisedScene }], 'revision-0');
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(project().languages).toEqual(original.languages);
+    expect(project().storyboard?.scenes).toMatchObject({ [pageId]: revisedScene, [otherPageId]: 'Path through the woods' });
+    expect(history.undo()).toEqual(original);
+  });
+
+  it.for(['auto', 'scene', 'illustration'] as const)('stages the authorized image from the captured candidate in %s mode', async mode => {
+    const { chat, pageId, apply, stageIllustration, enqueue, project, original } = setup();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+    await chat.send({ message: 'Change the time to dawn and redraw the illustration now.',
+      pageFeedback: { mode, illustrationScene: candidateScene, stageIllustration } });
+    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_chat', expect.objectContaining({
+      pageFeedback: { mode, pageId, illustrationScene: candidateScene },
+    }));
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, pageId);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it('stages a native visual refinement fallback to plan and draw the paired candidate before adoption', async () => {
+    const { chat, pageId, original, project, stageIllustration, apply, enqueue } = setup();
+    const target = { kind: 'page', id: pageId } as const;
+    transport.invoke.mockResolvedValueOnce({ ...response, target, pageFeedbackPageId: pageId,
+      pageFeedback: { action: 'refine', scene: null, reply: null } });
+    await chat.send({ message: 'Give the lantern a warmer glow.', target, attachments: [uploaded],
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } });
+    expect(transport.invoke.mock.lastCall![1]).toMatchObject({ message: 'Give the lantern a warmer glow.', target,
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene }, attachments: [uploaded] });
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(undefined, pageId, [uploaded]);
+    expect(apply).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it('identifies a candidate by its real page and stages against the verified destination', async () => {
+    const { chat, pageId, otherPageId, choosePage, stageIllustration, apply } = setup();
+    const target = { kind: 'page', id: otherPageId } as const;
+    const intent: StudioIntent = { message: 'Set the scene to dawn and redraw.', target,
+      pageFeedback: { mode: 'auto', illustrationScene: candidateScene, stageIllustration } };
+    transport.invoke.mockImplementationOnce(async () => {
+      choosePage(null);
+      return pageResponse(otherPageId, 'illustration');
+    });
+    await chat.send(intent);
+    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_chat', expect.objectContaining({
+      target, context: expect.objectContaining({ selectedPageId: pageId }), pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene },
+    }));
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, otherPageId);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.for([undefined, 'artwork', 'preview'] as const)('extracts the model-selected illustrated page using only actual crop provenance (%s)', async cropSource => {
+    const { chat, otherPageId, updateProject, preview, extractCharacterReferences, project } = setup();
+    updateProject(state => ({ ...state, ...applyStudioBatch(state, 'en-US', [
+      { type: 'artwork', pageId: otherPageId, filename: 'second.png' },
+    ]).state }));
+    const box = { left: 50, top: 50, right: 150, bottom: 150 };
+    extractCharacterReferences.mockResolvedValueOnce([roleReference]);
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'page', id: otherPageId },
+      characterExtraction: { pageId: otherPageId, ...(cropSource && { cropSource }),
+        cards: [{ name: 'Owl', description: 'White owl', existingCharacterId: null, box }] } });
+    await expect(chat.send({ message: 'Extract the characters from the second page.' })).resolves.toMatchObject({ destination: 'characters' });
+    expect(preview).not.toHaveBeenCalled();
+    if (cropSource) expect(extractCharacterReferences).toHaveBeenCalledExactlyOnceWith(otherPageId, [box], 'revision-0', expect.any(AbortSignal), cropSource);
+    else expect(extractCharacterReferences).not.toHaveBeenCalled();
+    expect(project().storyboard?.characters).toEqual([character, fox,
+      { id: expect.any(String), name: 'Owl', description: 'White owl', ...(cropSource && { reference: roleReference }) }]);
+  });
+
+  it('reports failed queue admission without committing the scene', async () => {
+    const { chat, pageId, apply, stageIllustration } = setup();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+    stageIllustration.mockReturnValueOnce(false);
+    await expect(chat.send({ message: 'Redraw this illustration at dawn now.',
+      pageFeedback: { mode: 'auto', stageIllustration } })).resolves.toBeUndefined();
+    expect(stageIllustration).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('keeps project discussion across a language change while dropping a write planned in the earlier language', async () => {
+    const { chat, changeLanguage, pageId, apply } = setup();
+    transport.invoke.mockImplementationOnce(async () => {
+      changeLanguage('zh-CN');
+      return pageResponse(pageId, 'scene');
+    }).mockResolvedValueOnce({ ...response, reply: '你好。' });
+    await expect(chat.send({ message: 'Change the scene to dawn.' })).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    await chat.send({ message: '你好。' });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId,
+      context: expect.objectContaining({ language: 'zh-CN' }) });
+  });
+
+  it('rejects a changed card or adopted artwork even if the revision token was reused', async () => {
+    const { chat, pageId, apply, stageIllustration, updateProject } = setup();
+    transport.invoke.mockImplementationOnce(async () => {
+      updateProject(state => ({ ...state, storyboard: { ...state.storyboard!, characters: [
+        { ...character, reference: `style-ref-${'c'.repeat(64)}.png` }, fox,
+      ] } }));
+      return { ...response, target: roleTarget, actions: [{ type: 'editCharacter', characterId: character.id, description: 'Yellow scarf' }] };
+    }).mockImplementationOnce(async () => {
+      updateProject(state => ({ ...state, visible_images: [...state.visible_images.slice(0, 1), 'new-art.png', ...state.visible_images.slice(2)] }));
+      return pageResponse(pageId, 'illustration');
+    });
+    await expect(chat.send({ message: 'Update Mao’s role description.' })).resolves.toBeUndefined();
+    await expect(chat.send({ message: 'Redraw at dawn now.', pageFeedback: { mode: 'auto', stageIllustration } })).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    expect(stageIllustration).not.toHaveBeenCalled();
+  });
+
+  it('cancels the unified transport and ignores a late rendering plan', async () => {
+    const { chat, pageId, apply, stageIllustration } = setup();
+    let complete!: (result: unknown) => void;
+    transport.invoke.mockReturnValueOnce(new Promise(resolve => { complete = resolve; })).mockResolvedValueOnce(undefined);
+    const pending = chat.send({ message: 'Draw this page.', pageFeedback: { mode: 'auto', stageIllustration } });
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledOnce());
+    const requestId = transport.invoke.mock.calls[0][1].requestId;
+    chat.stop();
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_cancel', { requestId }]);
+    complete(pageResponse(pageId, 'illustration'));
+    await expect(pending).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    expect(stageIllustration).not.toHaveBeenCalled();
+  });
+
+  it.for([true, false, undefined] as const)('passes the structured first-artwork review policy into the queue (%s)', async review => {
+    const { chat, pageId, enqueue, apply, project, original } = setup(false);
+    const drawing = { type: 'illustrate', pageId, instructions: 'Draw the lantern at dawn.', ...(review !== undefined && { review }) };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [
+      { type: 'edit', pageId, scene: revisedScene }, drawing,
+    ] });
+    await chat.send({ message: '让灯光先落到纸上。' });
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...drawing, review: review ?? true, proposedScene: revisedScene }], selection);
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it('preserves regular first-page queueing and source pagination review', async () => {
+    const { chat, pageId, enqueue, apply, stageIllustration, chooseWorkspace } = setup(false);
+    const action = { type: 'illustrate', pageId, instructions: 'Draw a paper lantern.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [action] });
+    await chat.send({ message: 'Please generate the first illustration now.', pageFeedback: { mode: 'auto', stageIllustration } });
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...action, review: true }], selection);
+    expect(stageIllustration).not.toHaveBeenCalled();
+    const source = 'Source for a new book.';
+    chooseWorkspace('another-book');
+    transport.invoke.mockResolvedValueOnce({ ...response,
+      actions: [{ type: 'paginate', cover: 'Lantern', title: null, author: '', pages: [{ text: caption, scene }] }] });
+    await expect(chat.send({ message: 'Plan pages from this source.', source })).resolves.toMatchObject({ destination: 'proposal' });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ workspaceId: 'another-book', threadId: undefined, source });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('carries the captured visual attachments into an illustration job while a new conversation retains project roles', async () => {
+    const { chat, pageId, enqueue, stageIllustration } = setup();
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'The existing style is watercolor.' });
+    await chat.send({ message: 'What is the book style?' });
+    transport.invoke.mockResolvedValueOnce(undefined);
+    expect(chat.newConversation()).toBe(true);
+    expect(transport.invoke).toHaveBeenLastCalledWith('close_storyboard_chat', { workspaceId: 'lantern-book', threadId: response.threadId });
+    const action = { type: 'illustrate', pageId, instructions: 'Use the attached image for the coat.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [action] });
+    const attachments = [uploaded, approvedStyle];
+    const onStarted = vi.fn(() => { attachments.length = 0; });
+    await chat.send({ message: 'Draw the page with these images', attachments }, undefined, onStarted);
+    expect(onStarted).toHaveBeenCalledOnce();
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_chat', expect.objectContaining({
+      threadId: undefined, attachments: [uploaded, approvedStyle],
+      context: expect.objectContaining({ characters: expect.arrayContaining([{ id: character.id, name: character.name, description: character.description }]) }),
+    }));
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...action, review: true, attachments: [uploaded, approvedStyle] }], selection);
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+    await chat.send({ message: 'Refine with this reference.', attachments: [uploaded], pageFeedback: { mode: 'auto', stageIllustration } });
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, pageId, [uploaded]);
+  });
+
+  it('applies model-selected uploaded and page style references with the returned description in one undo', async () => {
+    const { chat, pageId, original, project, history, apply, prepareGeneration } = setup();
+    const styleAction = { type: 'style', style: 'Red ink on smooth paper' };
+    transport.invoke.mockResolvedValueOnce({
+      ...response, target: { kind: 'style' }, actions: [styleAction],
+      styleReferences: { attachmentFilenames: [uploaded], pageIds: [pageId] },
+    }).mockResolvedValueOnce([uploaded, approvedStyle]);
+    const message = 'Let the first painting and this example guide the rest of the book.';
+    await chat.send({ message, attachments: [uploaded] });
+    expect(transport.invoke.mock.calls[0][1]).toMatchObject({ message, target: undefined, attachments: [uploaded] });
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_collect_style_references', {
+      workspaceId: 'lantern-book', expectedLastModified: 'revision-0', language: 'en-US', attachmentFilenames: [uploaded], pageIds: [pageId],
+    });
+    expect(prepareGeneration).toHaveBeenCalledWith('lantern-book', 'revision-0');
+    expect(project().storyboard?.references).toEqual(['style.png', uploaded, approvedStyle]);
+    expect(project().storyboard?.style).toBe(styleAction.style);
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(history.undo()).toEqual(original);
+  });
+
+  it('draws a standalone style candidate and changes style resources only when adopted', async () => {
+    const { getProps, pageId, project, original, history, apply, prepareGeneration } = setup();
+    const description = 'Soft red ink outlines';
+    const start = getProps();
+    transport.invoke.mockResolvedValueOnce({ filename: styleImage }).mockResolvedValueOnce(approvedStyle);
+    const candidate = await drawStudioStyleDesign(getProps, start.getProjectSnapshot()!, start.context(), {
+      description, instructions: 'Draw a sample forest using these visual references.', proposedStyle: description,
+      references: { attachmentFilenames: [uploaded], pageIds: [pageId] },
+    }, selection, 'style-drawing', () => true);
+    expect(candidate).toMatchObject({ filename: styleImage, description });
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_generate_style_reference', {
+      request: expect.objectContaining({ ...selection, style: direction, attachments: [uploaded], pageIds: [pageId], expectedLastModified: 'revision-0' }),
+    });
+    expect(prepareGeneration).toHaveBeenCalledWith('lantern-book', 'revision-0');
+    expect(apply).not.toHaveBeenCalled();
+    await expect(applyStudioStyleDesign(getProps, candidate!, () => true)).resolves.toBe(true);
+    expect(project().storyboard?.style).toBe(description);
+    expect(project().storyboard?.references).toEqual(['style.png', approvedStyle]);
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(history.undo()).toEqual(original);
+  });
+
+  it('routes whole-script polish in the shared conversation and commits the page text once', async () => {
+    const { chat, pageId, otherPageId, project, original, apply, history } = setup();
+    const action = { type: 'editScript', edits: [{ pageId, text: 'Mao discovered the glowing lantern.' }, { pageId: otherPageId, text: 'He returned home quietly.' }] };
+    const target = { kind: 'script' } as const;
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [action] });
+    await chat.send({ message: 'Polish the script, keep all page breaks.', target });
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_chat', expect.objectContaining({ target, ...selection }));
+    expect(transport.invoke.mock.lastCall![1]).not.toHaveProperty('preview');
+    expect(apply).toHaveBeenCalledExactlyOnceWith([action], 'revision-0');
+    expect(project().storyboard).toEqual(original.storyboard);
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(history.undo()).toEqual(original);
+  });
+
+  it('commits cover copy, sparse page edits, and a role description together in the same undoable Auto batch', async () => {
+    const { chat, pageId, otherPageId, project, original, apply, enqueue, history, getProps } = setup();
+    const actions = [
+      { type: 'editScript', edits: [{ pageId, text: 'The lantern glowed.' }], cover: 'A Light on the River', author: 'Lin' },
+      { type: 'edit', pageId: otherPageId, text: 'Home was quiet.', scene: 'A quiet home at dusk', fontSize: 22, offsetX: 12, brightness: 8 },
+      { type: 'editCharacter', characterId: character.id, description: 'Gray coat with blue buttons' },
+    ];
+    transport.invoke.mockResolvedValueOnce({ ...response, actions });
+    await chat.send({ message: 'Apply these refinements.' });
+    expect(apply).toHaveBeenCalledExactlyOnceWith(actions, 'revision-0');
+    expect(parseStoryScript(project().languages!['en-US'].script)).toMatchObject({ author: 'Lin', pageText: new Map([
+      [0, 'A Light on the River'], [1, 'The lantern glowed.'], [2, 'Home was quiet.'],
+    ]) });
+    expect(getProps().context().pages[2]).toMatchObject({ scene: 'A quiet home at dusk', textStyle: { fontSize: 22, offsetX: 12 },
+      imageAdjustments: { adjustments: { brightness: 8 } } });
+    expect(getStoryboard(project()).characters.find(card => card.id === character.id)?.description).toBe('Gray coat with blue buttons');
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(history.undo()).toEqual(original);
+  });
+
+  it('accepts combined text and scene under a script pin and exact caption updates under a page pin', async () => {
+    const { chat, pageId, otherPageId, apply, getProps } = setup();
+    const script = { kind: 'script' } as const;
+    const edit = { type: 'edit', pageId, text: 'The light returned.', scene: 'Lantern in the dawn' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: script, actions: [edit] });
+    await chat.send({ message: 'Apply the selected story changes.', target: script });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([edit], 'revision-0');
+    expect(getProps().context().pages[1]).toMatchObject({ text: edit.text, scene: edit.scene });
+
+    transport.invoke.mockResolvedValueOnce({ ...response, target: script, actions: [{ ...edit, fontSize: 24 }] });
+    await expect(chat.send({ message: 'Do it in the script.', target: script })).resolves.toBeUndefined();
+    expect(apply).toHaveBeenCalledOnce();
+
+    const pin = { kind: 'page', id: otherPageId } as const;
+    const captionEdit = { type: 'edit', pageId: otherPageId, text: 'Quietly, home.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: pin, actions: [captionEdit] });
+    await chat.send({ message: 'Shorten this caption.', target: pin });
+    expect(apply).toHaveBeenLastCalledWith([captionEdit], 'revision-1');
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'page', id: pageId }, actions: [edit] });
+    await expect(chat.send({ message: 'Change this page.', target: pin })).resolves.toBeUndefined();
+    expect(apply).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies all four suggested scene texts through the original Auto conversation without generating artwork', async () => {
+    const { chat, pageId, project, original, history, apply, enqueue, stageIllustration } = setup(true, false, 4);
+    const ids = getStoryboard(original).page_ids.slice(1);
+    const newScenes = ['晨光下的小灯。', '林径上的灯影。', '走近房屋。', '温暖的房间。'];
+    const action = { type: 'editScenes' as const, edits: ids.map((id, index) => ({ pageId: id, scene: newScenes[index] })) };
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: newScenes.map((text, index) => `第 ${index + 1} 页：${text}`).join('\n') });
+    await chat.send({ message: '先列出简化后的前四页分镜文字。' });
+    expect(apply).not.toHaveBeenCalled();
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'script' }, actions: [action], reply: '已应用前四页分镜。' });
+    const message = '你能帮我应用到分镜的内容里去吗？';
+    await chat.send({ message });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ message, threadId: response.threadId, target: undefined,
+      context: { selectedPageId: pageId } });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([action], 'revision-0');
+    const scenes = Object.fromEntries(action.edits.map(({ pageId: id, scene: text }) => [id, text]));
+    expect(project()).toEqual({ ...original, last_modified: 'revision-1', storyboard: { ...original.storyboard!,
+      scenes: { ...original.storyboard!.scenes, ...scenes } } });
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(history.undo()).toEqual(original);
+  });
+
+  it('keeps the captured revision guard for a whole scene-edit batch and accepts a pinned script single-page scene edit', async () => {
+    const { chat, pageId, otherPageId, project, updateProject, apply, enqueue } = setup();
+    const script = { kind: 'script' } as const;
+    const action = { type: 'editScenes' as const, edits: [{ pageId, scene: 'Dawn.' }, { pageId: otherPageId, scene: 'Dusk.' }] };
+    transport.invoke.mockImplementationOnce(async () => {
+      updateProject(state => ({ ...state, last_modified: 'changed-revision' }));
+      return { ...response, target: script, actions: [action] };
+    });
+    await expect(chat.send({ message: '就是简化分镜文本。', target: script })).resolves.toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(project().storyboard!.scenes[pageId]).toBe(scene);
+
+    const single = { ...action, edits: [action.edits[1]] };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: script, actions: [single] });
+    await chat.send({ message: '只应用其中一处。', target: script });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([single], 'changed-revision');
+    expect(project().storyboard!.scenes[otherPageId]).toBe('Dusk.');
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('obeys typed navigation and a later caption-plus-illustration plan in a single Auto thread', async () => {
+    const { chat, pageId, otherPageId, getProps, project, apply, enqueue } = setup();
+    const target = { kind: 'page', id: otherPageId } as const;
+    const selectPage = { type: 'select', pageId: otherPageId };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, revealTarget: target, actions: [selectPage] });
+    await expect(chat.send({ message: 'Go where the lantern’s journey ends.' })).resolves.toMatchObject({ revealTarget: target });
+    expect(transport.invoke.mock.calls[0][1]).toMatchObject({ context: { selectedPageId: pageId }, target: undefined });
+    expect(getProps().context().selectedPageId).toBe(otherPageId);
+
+    const edit = { type: 'edit', pageId: otherPageId, text: 'Home was quiet.', scene: revisedScene };
+    const draw = { type: 'illustrate', pageId: otherPageId, instructions: 'Draw the revised scene.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [edit, draw] });
+    await chat.send({ message: '让余晖沉下来，末尾轻一些。' });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, target: undefined,
+      context: { selectedPageId: otherPageId } });
+    expect(apply.mock.calls[1][0]).toEqual([{ type: 'edit', pageId: otherPageId, text: 'Home was quiet.' }]);
+    expect(project().storyboard?.scenes[otherPageId]).toBe('Path through the woods');
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true, proposedScene: revisedScene }], selection);
+  });
+
+  it('changes the pinned cover author and then both front matter fields through the same conversation', async () => {
+    const { chat, original, project, apply, history, stageIllustration, enqueue } = setup();
+    const target = { kind: 'page', id: original.storyboard!.page_ids[0] } as const;
+    const authorEdit = { type: 'editScript', edits: [], author: 'Lin' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [authorEdit] });
+    await chat.send({ message: '把作者署名改成 Lin', target, pageFeedback: { mode: 'auto', stageIllustration } });
+    const afterAuthor = project();
+    expect(parseStoryScript(afterAuthor.languages!['en-US'].script)).toMatchObject({
+      author: 'Lin', pageText: parseStoryScript(original.languages!['en-US'].script).pageText,
+    });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([authorEdit], 'revision-0');
+    const both = { type: 'editScript', edits: [], cover: 'The River Light', author: 'Mica' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'script' }, actions: [both] });
+    await chat.send({ message: '把书名和作者改为 The River Light 和 Mica' });
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_chat', expect.objectContaining({
+      threadId: response.threadId, context: expect.objectContaining({ author: 'Lin', coverText: 'Lantern' }),
+    }));
+    expect(parseStoryScript(project().languages!['en-US'].script)).toMatchObject({ author: 'Mica', pageText: new Map([
+      [0, 'The River Light'], [1, caption], [2, 'He went home.'],
+    ]) });
+    expect(project().storyboard).toEqual(original.storyboard);
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(project().languages!['en-US'].publication_metadata).toEqual(original.languages!['en-US'].publication_metadata);
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(history.undo()).toEqual(afterAuthor);
+    expect(history.undo()).toEqual(original);
+  });
+});

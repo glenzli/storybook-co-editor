@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use uuid::Uuid;
 
 pub const PROJECT_SCHEMA_VERSION: &str = "20261215.01";
 
@@ -21,6 +22,22 @@ pub struct TextEffects {
     pub feather: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wash_style: Option<WashStyle>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WashStyle {
+    Soft,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -32,7 +49,11 @@ pub struct TextSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u16>,
     pub font_size: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f64>,
     pub text_color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlignment>,
     pub has_shadow: bool,
     pub has_backdrop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,7 +75,9 @@ impl Default for TextSettings {
             font_family: "serif".to_string(),
             font_weight: None,
             font_size: 20.0,
+            line_height: None,
             text_color: "#ffffff".to_string(),
+            text_align: None,
             has_shadow: true,
             has_backdrop: false,
             readability_mode: None,
@@ -72,12 +95,22 @@ impl Default for TextSettings {
 pub struct PageTextOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_effects: Option<TextEffects>,
-    #[serde(default)]
-    pub offset_x: f64,
-    #[serde(default)]
-    pub offset_y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f64>,
     #[serde(default)]
     pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlignment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readability_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,19 +395,44 @@ impl Default for ProjectState {
 }
 
 impl ProjectState {
-    pub(crate) fn new_storybook(options: NewStorybookOptions) -> Result<Self, String> {
-        if !valid_creation_language(&options.language)
-            || !(1..=16_384).contains(&options.canvas_width)
-            || !(1..=16_384).contains(&options.canvas_height)
-        {
-            return Err("PROJECT_CREATION_OPTIONS_INVALID".to_string());
-        }
-        Ok(Self {
-            canvas_width: options.canvas_width,
-            canvas_height: options.canvas_height,
-            canvas_size_fixed: true,
-            ..Self::new_with_language(options.language)
-        })
+    /// The print layout identifies the last actual visible page as a back
+    /// cover when enabled and there is a separate page after the front cover.
+    pub(crate) fn is_back_cover(&self, page_index: usize) -> bool {
+        self.print_settings.has_back_cover
+            && page_index > 0
+            && self.visible_images.len().checked_sub(1) == Some(page_index)
+    }
+
+    pub(crate) fn new_storybook(options: Option<NewStorybookOptions>) -> Result<Self, String> {
+        let mut state = if let Some(options) = options {
+            if !valid_creation_language(&options.language)
+                || !(1..=16_384).contains(&options.canvas_width)
+                || !(1..=16_384).contains(&options.canvas_height)
+            {
+                return Err("PROJECT_CREATION_OPTIONS_INVALID".to_string());
+            }
+            Self {
+                canvas_width: options.canvas_width,
+                canvas_height: options.canvas_height,
+                canvas_size_fixed: true,
+                ..Self::new_with_language(options.language)
+            }
+        } else {
+            Self::default()
+        };
+        let page_ids: Vec<_> = (0..2)
+            .map(|_| format!("draft-{}", Uuid::new_v4()))
+            .collect();
+        state.visible_images = page_ids
+            .iter()
+            .map(|id| format!("blank://story-{id}"))
+            .collect();
+        state.storyboard = Some(Storyboard {
+            page_ids,
+            ..Default::default()
+        });
+        state.language_mut(None)?.script = "[Cover]\n\n[Title]\n".to_string();
+        Ok(state)
     }
 
     fn new_with_language(default_language: String) -> Self {
@@ -522,6 +580,11 @@ impl ProjectState {
     }
 }
 
+/// Match the editor's supported title-page tags in the active story script.
+pub(crate) fn has_story_title(script: &str) -> bool {
+    script.to_ascii_lowercase().contains("[title]") || script.contains("[扉页]")
+}
+
 fn valid_creation_language(tag: &str) -> bool {
     // The editor supplies an Intl-canonical tag. Bound and check its subtag shape at IPC.
     let mut subtags = tag.split('-').peekable();
@@ -628,6 +691,38 @@ mod tests {
     }
 
     #[test]
+    fn back_cover_is_derived_only_from_the_print_setting_and_last_visible_page() {
+        let mut state = ProjectState::default();
+        state.print_settings.has_back_cover = true;
+        assert!(!state.is_back_cover(0));
+        state.visible_images.push("cover.png".to_owned());
+        assert!(!state.is_back_cover(0));
+        state.visible_images.extend([
+            "body.png".to_owned(),
+            "blank://generated-pagination-last".to_owned(),
+        ]);
+        state
+            .page_settings
+            .insert("2".to_owned(), super::PageSettings { print_only: true });
+        assert!(!state.is_back_cover(0));
+        assert!(!state.is_back_cover(1));
+        assert!(state.is_back_cover(2));
+        assert!(!state.is_back_cover(3));
+        assert!(!state.is_back_cover(usize::MAX));
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized.get("isBackCover").is_none());
+        assert!(serialized.get("is_back_cover").is_none());
+        assert_eq!(serialized["page_settings"]["2"]["print_only"], true);
+        let mut restored: ProjectState = serde_json::from_value(serialized).unwrap();
+        assert!(restored.is_back_cover(2));
+        restored.visible_images.push("later.png".to_owned());
+        assert!(!restored.is_back_cover(2));
+        assert!(restored.is_back_cover(3));
+        restored.print_settings.has_back_cover = false;
+        assert!(!restored.is_back_cover(3));
+    }
+
+    #[test]
     fn project_v2_exposes_its_legacy_default_language() {
         let source: serde_json::Value =
             serde_json::from_str(include_str!("../../../fixtures/project-v2.json")).unwrap();
@@ -658,6 +753,8 @@ mod tests {
             .get("canvas_size_fixed")
             .is_none());
         assert_eq!(state.languages["zh-CN"].script, "");
+        assert!(state.visible_images.is_empty());
+        assert!(state.storyboard.is_none());
         assert_eq!(
             state.languages["zh-CN"]
                 .publication_metadata
@@ -667,13 +764,33 @@ mod tests {
         );
     }
 
+    fn assert_initial_front_matter(state: &ProjectState, language: &str) {
+        let board = state.storyboard.as_ref().unwrap();
+        assert_eq!(board.page_ids.len(), 2);
+        assert_ne!(board.page_ids[0], board.page_ids[1]);
+        for (id, image) in board.page_ids.iter().zip(&state.visible_images) {
+            assert!(crate::storyboard_jobs::valid_id(id, 96));
+            assert_eq!(image, &format!("blank://story-{id}"));
+        }
+        assert_eq!(state.visible_images.len(), 2);
+        assert!(board.scenes.is_empty());
+        assert_eq!(
+            state.story_script(Some(language)).unwrap(),
+            "[Cover]\n\n[Title]\n"
+        );
+        assert!(super::has_story_title(
+            state.story_script(Some(language)).unwrap()
+        ));
+        assert!(state.page_settings.is_empty());
+    }
+
     #[test]
     fn project_creation_options_select_the_only_edition_and_fix_the_canvas_size() {
         let options = serde_json::from_value(json!({
             "language": "sr-Latn-RS", "canvasWidth": 1440, "canvasHeight": 1080
         }))
         .unwrap();
-        let state = ProjectState::new_storybook(options).unwrap();
+        let state = ProjectState::new_storybook(Some(options)).unwrap();
         assert_eq!(state.default_language_tag(), "sr-Latn-RS");
         assert_eq!(state.languages.len(), 1);
         let language = &state.languages["sr-Latn-RS"];
@@ -684,10 +801,31 @@ mod tests {
         );
         assert_eq!((state.canvas_width, state.canvas_height), (1440, 1080));
         assert!(state.canvas_size_fixed);
+        assert_initial_front_matter(&state, "sr-Latn-RS");
+        let page_ids = state.storyboard.as_ref().unwrap().page_ids.clone();
         let serialized = serde_json::to_value(state).unwrap();
         assert_eq!(serialized["canvas_size_fixed"], true);
         let restored: ProjectState = serde_json::from_value(serialized).unwrap();
         assert!(restored.canvas_size_fixed);
+        assert_initial_front_matter(&restored, "sr-Latn-RS");
+        assert_eq!(restored.storyboard.unwrap().page_ids, page_ids);
+    }
+
+    #[test]
+    fn legacy_creation_without_options_saves_cover_and_title_with_stable_ids() {
+        let state = ProjectState::new_storybook(None).unwrap();
+        assert_eq!(state.default_language_tag(), "zh-CN");
+        assert_eq!((state.canvas_width, state.canvas_height), (1024, 1024));
+        assert!(!state.canvas_size_fixed);
+        assert_initial_front_matter(&state, "zh-CN");
+        let workspace = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        crate::project_storage::save_state(workspace.path(), &state).unwrap();
+        let restored = crate::project_storage::load_state(workspace.path()).unwrap();
+        assert_initial_front_matter(&restored, "zh-CN");
+        assert_eq!(
+            crate::storyboard_assets::project_page_ids(&restored),
+            state.storyboard.unwrap().page_ids
+        );
     }
 
     #[test]
@@ -701,11 +839,11 @@ mod tests {
             ("en-US", 0, 1024),
             ("en-US", 1024, 16_385),
         ] {
-            let result = ProjectState::new_storybook(NewStorybookOptions {
+            let result = ProjectState::new_storybook(Some(NewStorybookOptions {
                 language: language.to_string(),
                 canvas_width,
                 canvas_height,
-            });
+            }));
             assert!(matches!(result, Err(error) if error == "PROJECT_CREATION_OPTIONS_INVALID"));
         }
     }
@@ -756,16 +894,21 @@ mod tests {
         language.inner_text_settings.readability_mode = Some("halo".to_string());
         language.inner_text_settings.readability_strength = Some(65.0);
         language.inner_text_settings.max_width_percent = Some(72.0);
+        language.inner_text_settings.text_align = Some(super::TextAlignment::Left);
+        language.cover_text_settings.text_align = Some(super::TextAlignment::Center);
+        language.author_text_settings.text_align = Some(super::TextAlignment::Right);
         language.page_text_overrides.insert(
             "1".to_string(),
             super::PageTextOverride {
                 text_effects: None,
-                offset_x: 24.0,
-                offset_y: -18.0,
+                offset_x: Some(24.0),
+                offset_y: Some(-18.0),
                 text_color: Some("#13283a".to_string()),
+                text_align: Some(super::TextAlignment::Right),
                 readability_mode: Some("wash".to_string()),
                 readability_strength: Some(80.0),
                 max_width_percent: Some(48.0),
+                ..Default::default()
             },
         );
 
@@ -781,9 +924,67 @@ mod tests {
             48.0
         );
         let page_override = decoded.page_text_override(Some("zh-CN"), 1).unwrap();
+        assert_eq!(page_override.offset_x, Some(24.0));
+        assert_eq!(page_override.offset_y, Some(-18.0));
         assert_eq!(page_override.readability_mode.as_deref(), Some("wash"));
         assert_eq!(page_override.readability_strength, Some(80.0));
         assert_eq!(page_override.max_width_percent, Some(48.0));
+        assert_eq!(page_override.text_align, Some(super::TextAlignment::Right));
+        assert_eq!(
+            serialized["languages"]["zh-CN"]["inner_text_settings"]["text_align"],
+            "left"
+        );
+        assert_eq!(
+            decoded.languages["zh-CN"].cover_text_settings.text_align,
+            Some(super::TextAlignment::Center)
+        );
+        assert_eq!(
+            decoded.languages["zh-CN"].author_text_settings.text_align,
+            Some(super::TextAlignment::Right)
+        );
+        assert!(serialized["languages"]["zh-CN"]["title_text_settings"]
+            .get("text_align")
+            .is_none());
+        assert_eq!(
+            decoded.languages["zh-CN"].title_text_settings.text_align,
+            None
+        );
+    }
+
+    #[test]
+    fn language_and_page_typography_round_trip_without_materializing_inherited_offsets() {
+        let mut state = ProjectState::default();
+        let language = state.languages.get_mut("zh-CN").unwrap();
+        language.inner_text_settings.line_height = Some(1.8);
+        language.inner_text_settings.offset_y = -12.0;
+        language.author_text_settings.line_height = Some(1.2);
+        language.page_text_overrides.insert(
+            "2".into(),
+            serde_json::from_value(json!({
+                "font_family": "Yozai", "font_size": 24, "font_weight": 300, "line_height": 2.0
+            }))
+            .unwrap(),
+        );
+        let serialized = serde_json::to_value(&state).unwrap();
+        let override_json = &serialized["languages"]["zh-CN"]["page_text_overrides"]["2"];
+        assert!(override_json.get("offset_x").is_none());
+        assert!(override_json.get("offset_y").is_none());
+        assert!(serialized["languages"]["zh-CN"]["title_text_settings"]
+            .get("line_height")
+            .is_none());
+        let decoded: ProjectState = serde_json::from_value(serialized.clone()).unwrap();
+        let language = &decoded.languages["zh-CN"];
+        assert_eq!(language.inner_text_settings.line_height, Some(1.8));
+        assert_eq!(language.inner_text_settings.offset_y, -12.0);
+        assert_eq!(language.author_text_settings.line_height, Some(1.2));
+        let page = &language.page_text_overrides["2"];
+        assert_eq!(page.font_family.as_deref(), Some("Yozai"));
+        assert_eq!(page.font_size, Some(24.0));
+        assert_eq!(page.font_weight, Some(300));
+        assert_eq!(page.line_height, Some(2.0));
+        assert_eq!(page.offset_x, None);
+        assert_eq!(page.offset_y, None);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), serialized);
     }
     #[test]
     fn composite_effects_round_trip_per_language_and_page() {
@@ -802,6 +1003,11 @@ mod tests {
             serialized["languages"]["zh-CN"]["inner_text_settings"]["text_effects"]["seed"],
             230
         );
+        assert!(
+            serialized["languages"]["zh-CN"]["inner_text_settings"]["text_effects"]
+                .get("wash_style")
+                .is_none()
+        );
         assert_eq!(
             decoded.languages["zh-CN"]
                 .inner_text_settings
@@ -816,5 +1022,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page.text_effects.unwrap().color.as_deref(), Some("#ffeedd"));
+    }
+
+    #[test]
+    fn natural_soft_wash_round_trips_on_language_and_page_text() {
+        let effects = serde_json::json!({
+            "outline": 0, "halo": 0, "backdrop": "wash", "strength": 65,
+            "seed": 1, "roughness": 0, "feather": 80, "color": "#f4e2d0",
+            "wash_style": "soft"
+        });
+        let mut state = ProjectState::default();
+        let language = state.languages.get_mut("zh-CN").unwrap();
+        language.author_text_settings.text_effects =
+            Some(serde_json::from_value(effects.clone()).unwrap());
+        language.page_text_overrides.insert(
+            "1".into(),
+            serde_json::from_value(
+                serde_json::json!({"offset_x": 12, "offset_y": -5, "text_effects": effects}),
+            )
+            .unwrap(),
+        );
+        let serialized = serde_json::to_value(&state).unwrap();
+        let decoded: ProjectState = serde_json::from_value(serialized.clone()).unwrap();
+        let language = &decoded.languages["zh-CN"];
+        let author = language.author_text_settings.text_effects.as_ref().unwrap();
+        let page = language.page_text_overrides["1"]
+            .text_effects
+            .as_ref()
+            .unwrap();
+        assert_eq!(author.wash_style, Some(super::WashStyle::Soft));
+        assert_eq!(page.wash_style, author.wash_style);
+        assert_eq!(author.color.as_deref(), Some("#f4e2d0"));
+        assert_eq!(page.color, author.color);
+        assert_eq!(
+            serialized["languages"]["zh-CN"]["author_text_settings"]["text_effects"]["wash_style"],
+            "soft"
+        );
+        assert_eq!(
+            serialized["languages"]["zh-CN"]["page_text_overrides"]["1"]["text_effects"]
+                ["wash_style"],
+            "soft"
+        );
     }
 }

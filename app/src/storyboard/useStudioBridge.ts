@@ -2,11 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getDefaultProjectLanguage, getProjectLanguageTags } from '../project/languages';
-import { sameProjectContent } from '../project/history';
 import type { ProjectInfo, ProjectState } from '../project/model';
-import { isPagePrintOnly } from '../project/pageSettings';
 import { getStoryboard, isStoryboardReferenceFilename, MAX_STORY_CHARACTERS } from '../project/storyboard';
-import { isStudioCharacterBox, parseLocalStudioActions, parseStudioActions, requireStudioLanguage, type StudioCharacterBox, type StudioDockProps } from './contract';
+import { isStudioCharacterBox, parseLocalStudioActions, requireStudioLanguage,
+  type StudioCharacterBox, type StudioCharacterCropSource, type StudioDockProps, type StudioToolRegistration, type StudioToolRequest } from './contract';
 import { applyStudioBatch } from './operations';
 import { buildStudioContext, previewWorkspacePage, renderCharacterReferenceCrops } from './preview';
 
@@ -15,21 +14,21 @@ const CHARACTER_REFERENCE_DEADLINE_MS = 7_000;
 export interface BridgeHost {
   workspaceId: string | null;
   language: string;
-  aiAvailable: boolean;
+  systemFonts?: readonly string[];
   getProjectSnapshot: () => ProjectInfo | null;
   getSelectedPageId: (state: ProjectState) => string | null;
   selectPageId: (pageId: string) => void;
   updateProjectState: (state: ProjectState, guard: { workspaceId: string; expectedLastModified: string }) => ProjectState | null;
+  prepareGeneration: StudioDockProps['prepareGeneration'];
 }
 
-export interface EditorRequest {
+export interface EditorRequest extends Partial<Pick<StudioToolRequest, 'plan' | 'attachments' | 'source' | 'message' | 'target' | 'pageFeedback'>> {
   requestId: string;
-  kind: 'context' | 'preview' | 'edit';
+  kind: 'context' | 'preview' | 'studio_tool';
   workspaceId: string;
   language?: string;
   expectedLastModified?: string;
   pageId?: string;
-  actions?: unknown;
   expiresAt: number;
 }
 
@@ -69,13 +68,14 @@ export async function extractWorkspaceCharacterReferences(
   boxes: (StudioCharacterBox | null)[],
   expectedLastModified: string,
   signal?: AbortSignal,
+  cropSource: StudioCharacterCropSource = 'preview',
 ): Promise<(string | undefined)[]> {
   signal?.throwIfAborted();
   if (!expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
   const { snapshot, language } = requireOpenProject(getHost(), workspaceId, expectedLastModified);
   const index = getStoryboard(snapshot.state).page_ids.indexOf(pageId);
   const image = snapshot.state.visible_images[index];
-  if (!image || image.startsWith('blank://') || isPagePrintOnly(snapshot.state, index)
+  if ((cropSource !== 'preview' && cropSource !== 'artwork') || !image || image.startsWith('blank://')
     || boxes.length > MAX_STORY_CHARACTERS || !Array.from(boxes).every(box => box === null || isStudioCharacterBox(box))) {
     throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
   }
@@ -96,7 +96,7 @@ export async function extractWorkspaceCharacterReferences(
   const references = Array<string | undefined>(boxes.length).fill(undefined);
   let card = 0;
   try {
-    for await (const dataUrl of renderCharacterReferenceCrops(snapshot, language, pageId, boxes, controller.signal)) {
+    for await (const dataUrl of renderCharacterReferenceCrops(snapshot, language, pageId, boxes, controller.signal, cropSource)) {
       verifyPage();
       controller.signal.throwIfAborted();
       if (dataUrl) {
@@ -123,66 +123,68 @@ export async function extractWorkspaceCharacterReferences(
   return references;
 }
 
-interface StudioImageQueue {
+interface RegisteredStudioTools extends StudioToolRegistration {
   workspaceId: string;
-  enqueue: NonNullable<Parameters<StudioDockProps['registerImages']>[0]>;
 }
 
-export function bindStudioEditorRequests(getHost: () => BridgeHost, getImages: () => StudioImageQueue | null) {
+export function bindStudioEditorRequests(getHost: () => BridgeHost, getTools: () => RegisteredStudioTools | null = () => null) {
   let disposed = false;
+  const pending = new Set<AbortController>();
+  const withDeadline = async <T>(request: EditorRequest, operation: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    requireLiveRequest(request);
+    const controller = new AbortController();
+    pending.add(controller);
+    const timer = setTimeout(() => controller.abort(new Error('STUDIO_REQUEST_EXPIRED')), request.expiresAt - Date.now());
+    try {
+      return await operation(controller.signal);
+    } finally {
+      clearTimeout(timer);
+      pending.delete(controller);
+    }
+  };
   const stop = listen<EditorRequest>('storybook-editor-request', event => {
     if (disposed) return;
     const request = event.payload;
     const respond = async (): Promise<object> => {
       requireLiveRequest(request);
       const current = getHost();
-      const { snapshot, language } = requireOpenProject(current, request.workspaceId, request.expectedLastModified);
+      const initial = requireOpenProject(current, request.workspaceId, request.expectedLastModified);
+      const snapshot = initial.snapshot;
+      const { language } = initial;
       if (request.kind === 'context') {
-        const context = buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state));
+        await current.prepareGeneration(snapshot.workspace_id, snapshot.state.last_modified);
         requireLiveRequest(request);
-        return context;
+        const live = getHost();
+        const fresh = requireOpenProject(live, request.workspaceId, snapshot.state.last_modified);
+        requireStudioLanguage(language, fresh.language);
+        const context = buildStudioContext(fresh.snapshot, language, live.getSelectedPageId(fresh.snapshot.state), live.systemFonts);
+        const tools = getTools();
+        return { ...context, ...(tools?.workspaceId === snapshot.workspace_id && { pendingCandidates: tools.pendingCandidates() }) };
       }
       if (typeof request.expectedLastModified !== 'string' || !request.expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
       requireStudioLanguage(request.language, language);
       if (request.kind === 'preview') {
         const id = request.pageId ?? current.getSelectedPageId(snapshot.state);
         if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
-        const dataUrl = await previewWorkspacePage(snapshot, language, id);
-        requireLiveRequest(request);
-        const live = requireOpenProject(getHost(), request.workspaceId, request.expectedLastModified);
-        requireStudioLanguage(language, live.language);
-        return { dataUrl };
+        return withDeadline(request, async signal => {
+          const dataUrl = await previewWorkspacePage(snapshot, language, id, signal);
+          signal.throwIfAborted();
+          requireLiveRequest(request);
+          const live = requireOpenProject(getHost(), request.workspaceId, request.expectedLastModified);
+          requireStudioLanguage(language, live.language);
+          return { dataUrl };
+        });
       }
-      if (request.kind !== 'edit') throw new Error('STUDIO_INVALID_REQUEST');
-
-      const actions = parseStudioActions(request.actions);
-      if (actions.some(action => action.type === 'illustrate')
-          && actions.some(action => action.type !== 'illustrate' && action.type !== 'select')) {
-        throw new Error('STUDIO_SUBMIT_ILLUSTRATIONS_SEPARATELY');
+      if (request.kind === 'studio_tool') {
+        const tools = getTools();
+        if (tools?.workspaceId !== request.workspaceId) throw new Error('STUDIO_TOOL_UNAVAILABLE');
+        const toolRequest: StudioToolRequest = { requestId: request.requestId, workspaceId: request.workspaceId,
+          expectedLastModified: request.expectedLastModified, language, expiresAt: request.expiresAt, plan: request.plan,
+          attachments: request.attachments, source: request.source, message: request.message,
+          target: request.target, pageFeedback: request.pageFeedback };
+        return withDeadline(request, signal => tools.execute(toolRequest, signal));
       }
-      const batch = applyStudioBatch(snapshot.state, language, actions);
-      const changed = !sameProjectContent(snapshot.state, batch.state);
-      let state = snapshot.state;
-      let queued = 0;
-      const enqueue = getImages();
-      requireLiveRequest(request);
-      if (batch.illustrations.length > 0) {
-        if (!current.aiAvailable || enqueue?.workspaceId !== request.workspaceId) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
-        queued = enqueue.enqueue(batch.illustrations);
-      } else if (changed) {
-        state = current.updateProjectState(batch.state, {
-          workspaceId: request.workspaceId, expectedLastModified: request.expectedLastModified,
-        }) ?? state;
-      }
-      if (batch.selectedPageId) current.selectPageId(batch.selectedPageId);
-      return {
-        workspaceId: request.workspaceId,
-        lastModified: state.last_modified,
-        language,
-        selectedPageId: current.getSelectedPageId(state),
-        changed,
-        queued,
-      };
+      throw new Error('STUDIO_INVALID_REQUEST');
     };
     const reply = (value: { result: object } | { error: string }) => (
       disposed ? undefined : invoke('storybook_editor_reply', { requestId: request.requestId, ...value })
@@ -192,24 +194,26 @@ export function bindStudioEditorRequests(getHost: () => BridgeHost, getImages: (
   });
   return () => {
     disposed = true;
+    for (const controller of pending) controller.abort(new Error('PROJECT_WORKSPACE_CHANGED'));
+    pending.clear();
     void stop.then(unsubscribe => unsubscribe()).catch(console.error);
   };
 }
 
 export function useStudioBridge(host: BridgeHost) {
   const latest = useRef(host);
-  const images = useRef<StudioImageQueue | null>(null);
+  const tools = useRef<RegisteredStudioTools | null>(null);
   useLayoutEffect(() => { latest.current = host; });
 
-  const registerImages = useCallback<StudioDockProps['registerImages']>(enqueue => {
-    if (enqueue && host.workspaceId) images.current = { workspaceId: host.workspaceId, enqueue };
-    else if (images.current?.workspaceId === host.workspaceId) images.current = null;
+  const registerStudioTools = useCallback<StudioDockProps['registerStudioTools']>(registration => {
+    if (registration && host.workspaceId) tools.current = { workspaceId: host.workspaceId, ...registration };
+    else if (tools.current?.workspaceId === host.workspaceId) tools.current = null;
   }, [host.workspaceId]);
 
   const context = useCallback<StudioDockProps['context']>(() => {
     const current = latest.current;
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined);
-    return buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state));
+    return buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state), current.systemFonts);
   }, [host.workspaceId]);
 
   const preview = useCallback<StudioDockProps['preview']>(async (pageId, signal) => {
@@ -231,13 +235,13 @@ export function useStudioBridge(host: BridgeHost) {
   const apply = useCallback<StudioDockProps['apply']>((actions, expectedLastModified) => {
     const current = latest.current;
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined, expectedLastModified);
-    const batch = applyStudioBatch(snapshot.state, language, parseLocalStudioActions(actions), true);
+    const batch = applyStudioBatch(snapshot.state, language, parseLocalStudioActions(actions), true, current.systemFonts);
     if (batch.illustrations.length > 0) throw new Error('STUDIO_SUBMIT_ILLUSTRATIONS_SEPARATELY');
     current.updateProjectState(batch.state, { workspaceId: snapshot.workspace_id, expectedLastModified });
     if (batch.selectedPageId) current.selectPageId(batch.selectedPageId);
   }, [host.workspaceId]);
 
-  useEffect(() => bindStudioEditorRequests(() => latest.current, () => images.current), []);
+  useEffect(() => bindStudioEditorRequests(() => latest.current, () => tools.current), []);
 
-  return { apply, context, preview, extractCharacterReferences, registerImages };
+  return { apply, context, preview, extractCharacterReferences, registerStudioTools };
 }

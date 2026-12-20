@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProjectLanguage } from '../project/languages';
 import type { ProjectState } from '../project/model';
 import { MAX_STORY_CHARACTERS } from '../project/storyboard';
-import type { renderStoryPageArtworkToCanvas } from '../utils/storyPageRenderer';
+import type { loadImage, renderStoryPageArtworkToCanvas } from '../utils/storyPageRenderer';
 import { parseStudioCharacterExtraction } from './contract';
 import { buildStudioContext } from './preview';
 import { extractWorkspaceCharacterReferences, type BridgeHost } from './useStudioBridge';
 
 const mocks = vi.hoisted(() => ({
   renderArtwork: vi.fn<typeof renderStoryPageArtworkToCanvas>(),
+  loadRaw: vi.fn<typeof loadImage>(),
   importReference: vi.fn<(command: string, input: { workspaceId: string; dataUrl: string }) => Promise<string>>(),
 }));
 
@@ -16,6 +17,7 @@ vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));
 vi.mock('../utils/storyPageRenderer', async importOriginal => ({
   ...await importOriginal<typeof import('../utils/storyPageRenderer')>(),
   renderStoryPageArtworkToCanvas: mocks.renderArtwork,
+  loadImage: mocks.loadRaw,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.importReference }));
 
@@ -41,7 +43,7 @@ function setup() {
   };
   let selected = pageId;
   const host: BridgeHost = {
-    workspaceId, language: 'en-US', aiAvailable: true,
+    workspaceId, language: 'en-US', prepareGeneration: vi.fn(async workspace => ({ workspaceId: workspace })),
     getProjectSnapshot: () => ({ workspace_id: workspaceId, state }),
     getSelectedPageId: () => selected,
     selectPageId: id => { selected = id; },
@@ -74,6 +76,7 @@ afterEach(() => {
 });
 beforeEach(() => {
   mocks.renderArtwork.mockReset();
+  mocks.loadRaw.mockReset();
   mocks.importReference.mockReset();
 });
 
@@ -90,11 +93,14 @@ describe('character extraction proposal', () => {
     });
   });
 
-  it('rejects a different page and a selected print-only or unillustrated page', () => {
+  it('accepts an actual model-targeted illustrated page including print-only and rejects missing and unillustrated pages', () => {
     const { context, update } = setup();
-    expect(() => parseStudioCharacterExtraction({ pageId: 'page-b', cards: [card] }, context())).toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
+    expect(parseStudioCharacterExtraction({ pageId: 'page-b', cards: [card], cropSource: 'artwork' }, context()))
+      .toMatchObject({ pageId: 'page-b', cropSource: 'artwork' });
+    expect(() => parseStudioCharacterExtraction({ pageId: 'missing', cards: [card] }, context())).toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
+    expect(() => parseStudioCharacterExtraction({ pageId, cards: [card], cropSource: 'some-file.png' }, context())).toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
     update({ page_settings: { '0': { print_only: true } } });
-    expect(() => parseStudioCharacterExtraction({ pageId, cards: [card] }, context())).toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
+    expect(parseStudioCharacterExtraction({ pageId, cards: [card] }, context())).toMatchObject({ pageId });
     update({ page_settings: {}, visible_images: ['blank://story-page-a', 'b.png'] });
     expect(() => parseStudioCharacterExtraction({ pageId, cards: [{ ...card, box: null }] }, context())).toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
   });
@@ -115,6 +121,21 @@ describe('character extraction proposal', () => {
 });
 
 describe('selected-page character reference import', () => {
+  it.for(['title', 'body'] as const)('reads and crops actual artwork from an illustrated print-only %s page', async role => {
+    const { host, context, update } = setup();
+    update({ languages: { 'en-US': createProjectLanguage('en-US', `[Cover]\nCaption on the cover\n${role === 'title' ? '[Title]' : '[1]'}\nReader text`) },
+      page_settings: { '1': { print_only: true } } });
+    expect(context().pages[1]).toMatchObject({ id: 'page-b', role, hasImage: true, printOnly: true, editable: true });
+    expect(parseStudioCharacterExtraction({ pageId: 'page-b', cards: [card], cropSource: 'artwork' }, context())).toMatchObject({ pageId: 'page-b' });
+    canvasFixture();
+    const original = { naturalWidth: 4000, naturalHeight: 2000, width: 10, height: 10 } as HTMLImageElement;
+    mocks.loadRaw.mockResolvedValueOnce(original);
+    await expect(extractWorkspaceCharacterReferences(() => host, workspaceId, 'page-b', [box], revision, undefined, 'artwork'))
+      .resolves.toEqual([reference]);
+    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:14320/images/b.png', expect.any(AbortSignal));
+    expect(host.getProjectSnapshot()?.state.page_settings?.['1']?.print_only).toBe(true);
+  });
+
   it('renders one bounded text-free artwork with exact preview proportions and preserves card order', async () => {
     const { host } = setup();
     const { artwork, drawImage, cropSizes } = canvasFixture();
@@ -129,6 +150,19 @@ describe('selected-page character reference import', () => {
     expect(mocks.importReference.mock.calls).toEqual(Array(2).fill(['storyboard_import_reference', { workspaceId, dataUrl: png }]));
     expect(artwork.width).toBe(0);
     expect(host.updateProjectState).not.toHaveBeenCalled();
+  });
+
+  it('uses original normalized artwork geometry for an inspected page without caption or canvas transforms', async () => {
+    const { host } = setup();
+    const { drawImage, cropSizes } = canvasFixture();
+    const original = { naturalWidth: 4000, naturalHeight: 2000, width: 10, height: 10 } as HTMLImageElement;
+    mocks.loadRaw.mockResolvedValueOnce(original);
+    await expect(extractWorkspaceCharacterReferences(() => host, workspaceId, 'page-b', [box], revision, undefined, 'artwork'))
+      .resolves.toEqual([reference]);
+    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:14320/images/b.png', expect.any(AbortSignal));
+    expect(mocks.renderArtwork).not.toHaveBeenCalled();
+    expect(drawImage).toHaveBeenCalledExactlyOnceWith(original, 400, 500, 2000, 1500, 0, 0, 512, 384);
+    expect(cropSizes).toEqual([[512, 384]]);
   });
 
   it('skips artwork entirely for text-only cards and returns text-only on a recoverable decode error', async () => {

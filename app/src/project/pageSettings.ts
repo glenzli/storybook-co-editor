@@ -1,7 +1,22 @@
 import type { PageSettings, ProjectState } from './model';
+import { isStoryPlaceholder } from './storyboard';
+import type { StoryPageRole } from '../story/script';
 
 export function isPagePrintOnly(projectState: ProjectState, pageIndex: number): boolean {
   return projectState.page_settings?.[String(pageIndex)]?.print_only === true;
+}
+
+export function isBackCoverPage(projectState: Pick<ProjectState, 'print_settings' | 'visible_images'>, pageIndex: number): boolean {
+  return projectState.print_settings?.has_back_cover === true && pageIndex > 0 && pageIndex === projectState.visible_images.length - 1;
+}
+
+export function isStoryDraftPlaceholder(source: string, role: StoryPageRole): boolean {
+  return isStoryPlaceholder(source) || (role === 'title' && source.startsWith('blank://'));
+}
+
+/** Repagination may replace only explicitly planned placeholders or a blank legacy title. */
+export function canRepaginatePlaceholder(source: string, role: StoryPageRole, printOnly: boolean): boolean {
+  return isStoryDraftPlaceholder(source, role) && (role === 'title' || !printOnly);
 }
 
 export function setPagePrintOnly(

@@ -1,4 +1,7 @@
-import type { ProjectLanguage, ProjectState } from './model';
+import type { ProjectLanguage, ProjectState, TextSettings } from './model';
+import { parseStoryScript } from '../story/script';
+import { normalizeStoryTextLineHeight, STORY_TEXT_BOTTOM } from '../story/textLayout';
+import { normalizeStoryTextWidthPercent } from '../text-design/effects';
 
 export type ProjectLanguageSeed = Pick<ProjectLanguage, 'script' | 'publication_metadata'>;
 
@@ -29,8 +32,47 @@ export function isProjectLanguageTagTaken(tags: string[], target: string, source
   return tags.some(tag => tag !== source && (normalizeProjectLanguageTag(tag) || tag) === target);
 }
 
-export function createProjectLanguage(language: string, script = ''): ProjectLanguage {
-  return {
+function estimatedTextTop(text: string, settings: TextSettings | undefined, fontSize: number, canvasWidth: number) {
+  const maxWidth = canvasWidth * normalizeStoryTextWidthPercent(settings?.max_width_percent) / 100;
+  // Estimate extra wrap lines conservatively in whole em units without consulting the DOM or fonts.
+  const charactersPerLine = Math.max(1, Math.floor(maxWidth / fontSize));
+  const rows = text.split(/\r?\n/).reduce((count, line) => (
+    count + Math.max(1, Math.ceil(Array.from(line).length / charactersPerLine))
+  ), 0);
+  return (rows - 1) * fontSize * normalizeStoryTextLineHeight(settings?.line_height) + fontSize * 0.9;
+}
+
+function initializeCoverTextLayout(previous: ProjectLanguage, next: ProjectLanguage, canvasWidth: number, canvasHeight: number): ProjectLanguage {
+  if (next.script === previous.script) return next;
+  const before = parseStoryScript(previous.script);
+  const after = parseStoryScript(next.script);
+  const cover = after.pageText.get(0);
+  if (!cover || !after.author || (before.pageText.get(0) && before.author)) return next;
+  const settings = [previous.cover_text_settings, previous.author_text_settings, next.cover_text_settings, next.author_text_settings];
+  if (settings.some(value => (value?.offset_x ?? 0) !== 0 || (value?.offset_y ?? 0) !== 0)) return next;
+
+  const coverSize = next.cover_text_settings?.font_size || 40;
+  const authorSize = next.author_text_settings?.font_size || 16;
+  const coverTop = estimatedTextTop(cover, next.cover_text_settings, coverSize, canvasWidth);
+  const authorTop = estimatedTextTop(after.author, next.author_text_settings, authorSize, canvasWidth);
+  const gap = 5;
+  if (before.pageText.get(0)) {
+    // Preserve the existing title; only move the newly visible byline.
+    const below = Math.ceil(coverSize / 4 + authorTop + gap);
+    const maximumBelow = STORY_TEXT_BOTTOM - Math.ceil(authorSize / 4 + gap);
+    const maximumAbove = Math.max(1, canvasHeight - STORY_TEXT_BOTTOM - Math.ceil(authorTop + gap));
+    const offset = below <= maximumBelow ? below
+      : -Math.min(maximumAbove, Math.ceil(coverTop + authorSize / 4 + gap));
+    return { ...next, author_text_settings: { ...next.author_text_settings, offset_y: offset } };
+  }
+  // An existing or newly added author remains at the baseline, below the new title.
+  const maximumAbove = Math.max(1, canvasHeight - STORY_TEXT_BOTTOM - Math.ceil(coverTop + gap));
+  const offset = -Math.min(maximumAbove, Math.ceil(authorTop + coverSize / 4 + gap));
+  return { ...next, cover_text_settings: { ...next.cover_text_settings, offset_y: offset } };
+}
+
+export function createProjectLanguage(language: string, script = '', canvasWidth = 1024, canvasHeight = 1024): ProjectLanguage {
+  const next: ProjectLanguage = {
     script,
     cover_text_settings: { font_size: 40 },
     title_text_settings: { font_size: 32 },
@@ -39,6 +81,7 @@ export function createProjectLanguage(language: string, script = ''): ProjectLan
     page_text_overrides: {},
     publication_metadata: { version: 1, language },
   };
+  return initializeCoverTextLayout({ script: '' }, next, canvasWidth, canvasHeight);
 }
 
 function legacyProjectLanguage(projectState: ProjectState): ProjectLanguage {
@@ -105,7 +148,10 @@ export function updateProjectLanguage(
   updates: Partial<ProjectLanguage>,
 ): Pick<ProjectState, 'languages'> {
   const current = getProjectLanguage(projectState, language);
-  const next: ProjectLanguage = { ...current, ...updates };
+  let next: ProjectLanguage = { ...current, ...updates };
+  if (typeof updates.script === 'string') {
+    next = initializeCoverTextLayout(current, next, projectState.canvas_width || 1024, projectState.canvas_height || 1024);
+  }
   if ('publication_metadata' in updates) {
     next.publication_metadata = updates.publication_metadata
       ? { ...updates.publication_metadata, language }
@@ -167,7 +213,7 @@ export function addProjectLanguage(
   const existingLanguages = projectState.languages || {
     [defaultLanguage]: getProjectLanguage(projectState, defaultLanguage),
   };
-  const nextLanguage = createProjectLanguage(language, seed?.script);
+  const nextLanguage = createProjectLanguage(language, seed?.script, projectState.canvas_width || 1024, projectState.canvas_height || 1024);
   if (seed?.publication_metadata) {
     nextLanguage.publication_metadata = {
       ...seed.publication_metadata,

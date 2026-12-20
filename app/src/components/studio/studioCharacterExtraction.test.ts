@@ -38,8 +38,10 @@ function setup(characters: StoryCharacter[] = []) {
     state = { ...result.state, last_modified: 'applied' };
     history.push(state);
   });
-  const extract = (cards: Candidate[], hasPreview = true, signal = new AbortController().signal) => applyStudioCharacterExtraction(
-    () => ({ project: state, context, apply, extractCharacterReferences: crop }), { pageId: 'first', cards },
+  const extract = (cards: Candidate[], hasPreview = true, signal = new AbortController().signal,
+    cropSource?: StudioCharacterExtraction['cropSource']) => applyStudioCharacterExtraction(
+    () => ({ getProjectSnapshot: () => ({ workspace_id: 'book', state }), context, apply, extractCharacterReferences: crop }),
+    { pageId: 'first', cards, cropSource },
     { context: expected, sourceImage: 'first.png', hasPreview }, signal,
   );
   return {
@@ -58,14 +60,13 @@ describe('chat character extraction', () => {
     crop.mockResolvedValueOnce([imageReference('b'), undefined]);
 
     const result = await extract([
-      candidate(' ＭＯＭ ', { description: 'Different clothing' }),
-      candidate('Kid', { box: null, description: 'A red checked coat' }),
+      candidate(' ＭＯＭ ', { existingCharacterId: mom.id, description: 'Different clothing' }),
+      candidate('Kid', { existingCharacterId: child.id, box: null, description: 'A red checked coat' }),
       candidate('Kid', { existingCharacterId: child.id }),
       candidate(' Little   fox ', { description: 'A red scarf' }),
-      candidate('little fox', { description: 'Another description' }),
     ]);
 
-    expect(crop).toHaveBeenCalledExactlyOnceWith('first', [cropBox, cropBox], original.last_modified, expect.any(AbortSignal));
+    expect(crop).toHaveBeenCalledExactlyOnceWith('first', [cropBox, cropBox], original.last_modified, expect.any(AbortSignal), 'preview');
     expect(result).toEqual({ added: 1, updated: 1, references: 1, missingReferences: 1, skipped: 0 });
     expect(apply).toHaveBeenCalledTimes(1);
     expect(state().storyboard?.characters).toEqual([
@@ -87,6 +88,26 @@ describe('chat character extraction', () => {
     expect(getStoryboard(state()).characters[0]).toEqual({ id: expect.any(String), name: 'Fox', description: 'Red scarf' });
   });
 
+  it('crops the native-inspected artwork even without a rendered preview', async () => {
+    const { crop, extract, state } = setup();
+    crop.mockResolvedValueOnce([imageReference('a')]);
+    await expect(extract([candidate('Fox')], false, undefined, 'artwork')).resolves.toMatchObject({ added: 1, references: 1 });
+    expect(crop).toHaveBeenCalledExactlyOnceWith('first', [cropBox], 'initial', expect.any(AbortSignal), 'artwork');
+    expect(getStoryboard(state()).characters[0].reference).toBe(imageReference('a'));
+  });
+
+  it('does not resolve a colliding model-supplied new name or override an explicit stable ID', async () => {
+    const card = { id: 'fox', name: 'Fox', description: '' };
+    const other = { id: 'owl', name: 'Owl', description: '' };
+    const { apply, crop, extract } = setup([card, other]);
+    for (const cards of [[candidate(' ＦＯＸ ')], [candidate('Owl', { existingCharacterId: card.id })],
+      [candidate('Little fox'), candidate(' ＬＩＴＴＬＥ  ＦＯＸ ')]]) {
+      await expect(extract(cards)).rejects.toThrow('STUDIO_INVALID_CHARACTER_EXTRACTION');
+    }
+    expect(crop).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it('lets the user browse another page while cropping the original illustration', async () => {
     const { apply, crop, context, extract, select } = setup();
     crop.mockImplementationOnce(async () => {
@@ -94,18 +115,18 @@ describe('chat character extraction', () => {
       return [imageReference('c')];
     });
     await expect(extract([candidate('Fox')])).resolves.toMatchObject({ added: 1, references: 1 });
-    expect(crop).toHaveBeenCalledExactlyOnceWith('first', [cropBox], 'initial', expect.any(AbortSignal));
+    expect(crop).toHaveBeenCalledExactlyOnceWith('first', [cropBox], 'initial', expect.any(AbortSignal), 'preview');
     expect(context().selectedPageId).toBe('second');
     expect(apply).toHaveBeenCalledTimes(1);
   });
 
-  it('fills an existing card at the limit and skips repeated overflow candidates', async () => {
+  it('fills an existing card by ID at the limit and skips an overflow candidate', async () => {
     const characters = Array.from({ length: MAX_STORY_CHARACTERS }, (_, index) => ({
       id: `card-${index}`, name: `Card ${index}`, description: '',
     }));
     const { crop, extract, state } = setup(characters);
     crop.mockResolvedValueOnce([imageReference('d')]);
-    await expect(extract([candidate('Extra'), candidate(' EXTRA '), candidate('Card 0')])).resolves.toEqual({
+    await expect(extract([candidate('Extra'), candidate('Card 0', { existingCharacterId: characters[0].id })])).resolves.toEqual({
       added: 0, updated: 1, references: 1, missingReferences: 0, skipped: 1,
     });
     expect(state().storyboard?.characters).toHaveLength(MAX_STORY_CHARACTERS);
@@ -115,7 +136,7 @@ describe('chat character extraction', () => {
   it('leaves an already complete match and the project history unchanged', async () => {
     const card = { id: 'fox', name: 'Fox', description: 'Red scarf', reference: imageReference('e') };
     const { apply, crop, extract, history, state } = setup([card]);
-    await expect(extract([candidate(' fox ', { description: 'Blue scarf' })])).resolves.toEqual({
+    await expect(extract([candidate(' fox ', { existingCharacterId: card.id, description: 'Blue scarf' })])).resolves.toEqual({
       added: 0, updated: 0, references: 0, missingReferences: 0, skipped: 0,
     });
     expect(crop).not.toHaveBeenCalled();

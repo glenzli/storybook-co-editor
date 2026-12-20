@@ -4,6 +4,12 @@ export interface ParsedStoryScript {
   hasTitle: boolean;
 }
 
+export type StoryPageRole = 'cover' | 'title' | 'body';
+
+export function getStoryPageRole(index: number, hasTitle: boolean): StoryPageRole {
+  return index === 0 ? 'cover' : index === 1 && hasTitle ? 'title' : 'body';
+}
+
 export interface StoryScriptIssue {
   line: number;
   tag: string;
@@ -64,17 +70,29 @@ export function getStoryPageIndexAtOffset(script: string, offset: number): numbe
   return storyPageIndex(matches[matches.length - 1][1].toLowerCase(), hasStoryTitle(script));
 }
 
+function replaceStoryTagText(script: string, tags: ReturnType<typeof getStoryTags>, index: number, content: string): string {
+  const tag = tags[index];
+  const start = tag.index + tag.key.length + 2;
+  const end = tags[index + 1]?.index ?? script.length;
+  const previous = script.slice(start, end);
+  if (previous.trim() === content) return script;
+  const leading = previous.match(/^\s*/)?.[0] || '\n';
+  const trailing = previous.trim() ? previous.match(/\s*$/)?.[0] || '' : index + 1 < tags.length ? '\n\n' : '';
+  return script.slice(0, start) + leading + content + trailing + script.slice(end);
+}
+
 /** Replace a page's last effective script block without rewriting any other block. */
 export function replaceStoryPageText(script: string, index: number, text: string, keepEmpty = false): string {
   const hasTitle = hasStoryTitle(script);
-  const matches = [...script.matchAll(STORY_TAG_GLOBAL)];
-  const matchIndex = matches.map(match => storyPageIndex(match[1].toLowerCase(), hasTitle)).lastIndexOf(index);
+  const tags = getStoryTags(script);
+  const matchIndex = tags.map(tag => storyPageIndex(tag.key.toLowerCase(), hasTitle)).lastIndexOf(index);
   const content = text.trim();
   if (matchIndex === -1) {
     if (!content && !keepEmpty) return script;
     const label = index === 0 ? 'Cover' : hasTitle && index === 1 ? 'Title' : String(index - (hasTitle ? 1 : 0));
     const block = `[${label}]\n${content}`;
-    const next = matches.find(match => (storyPageIndex(match[1].toLowerCase(), hasTitle) ?? -1) > index);
+    const next = tags.find(tag => (storyPageIndex(tag.key.toLowerCase(), hasTitle) ?? -1) > index
+      || (index === 0 && ['author', '作者'].includes(tag.key.toLowerCase())));
     if (next) {
       const prior = script.slice(0, next.index);
       const separation = prior && !/\n\s*$/.test(prior) ? '\n\n' : '';
@@ -82,14 +100,26 @@ export function replaceStoryPageText(script: string, index: number, text: string
     }
     return `${script.trimEnd()}${script.trim() ? '\n\n' : ''}${block}`;
   }
-  const match = matches[matchIndex];
-  const start = match.index + match[0].length;
-  const end = matches[matchIndex + 1]?.index ?? script.length;
-  const previous = script.slice(start, end);
-  if (previous.trim() === content) return script;
-  const leading = previous.match(/^\s*/)?.[0] || '\n';
-  const trailing = previous.trim() ? previous.match(/\s*$/)?.[0] || '' : matchIndex + 1 < matches.length ? '\n\n' : '';
-  return `${script.slice(0, start)}${leading}${content}${trailing}${script.slice(end)}`;
+  return replaceStoryTagText(script, tags, matchIndex, content);
+}
+
+/** Replace the effective author byline independently of the cover title and body pages. */
+export function replaceStoryAuthorText(script: string, text: string): string {
+  const content = text.trim();
+  if (getStoryTags(content).length) throw new Error('INVALID_STORY_TAGS');
+  const tags = getStoryTags(script);
+  const authorIndex = tags.map(tag => ['author', '作者'].includes(tag.key.toLowerCase())).lastIndexOf(true);
+  if (authorIndex >= 0) return replaceStoryTagText(script, tags, authorIndex, content);
+  if (!content) return script;
+
+  const coverIndex = tags.map(tag => ['cover', '封面'].includes(tag.key.toLowerCase())).lastIndexOf(true);
+  const insertion = tags[coverIndex + 1]?.index ?? script.length;
+  const chinese = tags[coverIndex]?.key === '封面' || (coverIndex < 0 && tags.some(tag => tag.key === '扉页'));
+  const label = chinese ? '作者' : 'Author';
+  const prior = script.slice(0, insertion);
+  const separation = prior && !/\n\s*$/.test(prior) ? '\n\n' : '';
+  const block = '[' + label + ']\n' + content;
+  return prior + separation + block + (insertion < script.length ? '\n\n' + script.slice(insertion) : '');
 }
 
 /** Move text along with existing body pages while keeping front matter tags intact. */

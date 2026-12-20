@@ -8,8 +8,8 @@ owner below; application roots compose owners and do not absorb their policies.
 - `app/src/project/`: TypeScript project data contract, migration, recent-project
   persistence, history, stable page IDs, and reconciliation of pending edits with
   revision-checked native updates.
-- `app/src/text-design/`: Reproducible composite text treatments, adaptive wash
-  contours, bounded local candidate search and per-page application.
+- `app/src/text-design/`: Reproducible composite text treatments, legacy pigment
+  contours, soft backdrop paint, and bounded local tint sampling around measured text.
 - `app/src/story/`: Story script language and its parsing and validation policy.
 - `app/src/storyboard/`: Action validation, batched project edits, and live
   editor context and composite previews for Story Studio and MCP.
@@ -24,7 +24,8 @@ owner below; application roots compose owners and do not absorb their policies.
 - `app/src/components/ai/`: Editor AI preference, client connection controls,
   shared Codex model selection, and review-first proposal dialogs.
 - `app/src/components/studio/`: Manuscript and reference input, chat, pagination
-  review, and active-session illustration queue.
+  review, active-session illustration queue, and the shared executor for accepted
+  editor tool operations. Explicit editor targets and UI modes are supplied as context.
 - `app/src/print/`: Print imposition, print-specific layout policy, and streaming
   sheet captures with logical pages composed inside each capture's DOM clone.
 - `app/src/utils/`: Legacy owner location. It is ratcheted and cannot accept new
@@ -42,13 +43,27 @@ owner below; application roots compose owners and do not absorb their policies.
 - `app/src-tauri/src/local_image_import.rs`: Session-bound local file and clipboard
   image validation, bounded decoding, content-addressed copying, and per-file results.
 - `app/src-tauri/src/mcp_server.rs`: Authenticated loopback MCP transport,
-  access-token generation and rotation lifecycle, resources, and project tools.
+  access-token generation and rotation lifecycle, resources, and shared editor
+  tool registration with a revision-bound transport scope. Legacy batch edits
+  adapt to the same tool parser and executor.
 - `app/src-tauri/src/storybook_editor_bridge.rs`: Active-editor MCP request and
-  reply lifecycle with workspace binding and deadlines.
+  reply lifecycle with workspace binding and deadlines. Approved external tool
+  plans are dispatched to the Studio executor, which returns an actual receipt.
+- `app/src-tauri/src/editor_tools.rs`: Canonical sparse tool catalog and argument
+  parser for Codex App Server dynamic tools and MCP, producing typed editor operations.
 - `app/src-tauri/src/storyboard_assets.rs`: Bounded manuscript extraction,
-  style reference ingestion, and PNG preview validation.
-- `app/src-tauri/src/storyboard_chat.rs` and `storyboard_jobs.rs`: Bounded Codex
-  dialogue, request cancellation, and workspace-bound job lifecycles.
+  style reference ingestion, PNG preview validation, and revision-checked original
+  artwork lookup by normalized project page ID.
+- `app/src-tauri/src/storyboard_chat.rs` and `storyboard_jobs.rs`: Workspace-bound
+  Codex App Server conversation threads, request cancellation and job lifecycles.
+  Codex calls the registered editor tools directly. The app validates compatible
+  operations and stages them for the shared Studio executor when the turn completes.
+  Requested saved manuscripts are returned through the read tool. Requested original
+  artwork or rendered previews are labeled and supplied via bounded multimodal
+  continuation input in the same native thread, preserving source and revision.
+- `app/src-tauri/src/storyboard_page_feedback.rs`: The model-selected page feedback
+  operation contract and its payload validation, shared by chat and the standalone
+  page planner.
 - `app/src-tauri/src/codex_mcp_config.rs`: Confirmed installation of the local
   Storybook MCP registration into the user's Codex configuration.
 - `app/src-tauri/src/codex_binary.rs`: Codex executable discovery and explicit
@@ -58,13 +73,11 @@ owner below; application roots compose owners and do not absorb their policies.
   session lifecycle shared by local Codex features. Story Studio sessions apply
   operation-specific restrictions to local tools, project instructions, and MCP
   servers while using the normal Codex account for model requests.
-- `app/src-tauri/src/codex_text_design.rs`: Cancellable, bounded visual review of
-  rendered candidates through Codex, with isolated temporary inputs and no project writes.
 - `app/src-tauri/src/codex_polish.rs`: Structured story-polish and translation
   proposals, including publication-field localization policy.
 - `app/src-tauri/src/codex_image_edit.rs`: Isolated source-image preparation,
-  Codex image-generation lifecycle, candidate validation, and confirmation-only
-  page creation or image replacement.
+  Codex image-generation lifecycle, labeled artwork and candidate context,
+  candidate validation, and confirmation-only page creation or image replacement.
 - `app/src-tauri/src/lib.rs`: Tauri composition and command registration only.
 - `plugins/storybook-co-editor/`: Local Codex plugin and skill for the app's
   existing authenticated `storybook` connection.

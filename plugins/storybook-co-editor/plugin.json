@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "storybook-co-editor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Collaborate on the active picture book through Storybook Co-Editor’s local tools.",
   "extensions": {
     "com.openai": {
@@ -9,7 +9,7 @@
       "interface": {
         "displayName": "Storybook Co-Editor",
         "shortDescription": "Read, edit, and request illustrations for the active picture book.",
-        "longDescription": "Use the desktop editor’s existing Storybook MCP connection to work with selected pages, review the composed page, and apply revision-checked edits.",
+        "longDescription": "Use the desktop editor’s Storybook MCP connection to inspect artwork and manuscript text, apply revision-checked page edits, and request illustrations or reusable character and style references for review.",
         "category": "Productivity",
         "capabilities": ["Read", "Write"],
         "defaultPrompt": ["Read the selected storybook page and help me revise it."]

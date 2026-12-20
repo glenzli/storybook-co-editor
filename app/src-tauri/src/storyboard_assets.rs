@@ -1,8 +1,9 @@
+use crate::codex_image_edit::valid_image_filename;
 use crate::local_image_import::{
     prepare_clipboard, prepare_file, prepare_image, PreparedImage, MAX_FILE_BYTES,
 };
 use crate::project_manager::ProjectManager;
-use crate::project_model::StoryboardCharacter;
+use crate::project_model::{has_story_title, ProjectState, StoryboardCharacter};
 use crate::storyboard_jobs::valid_id;
 use crate::{project_operations, project_storage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -25,6 +26,7 @@ pub(crate) const REFERENCE_DIRECTORY: &str = "storyboard-references";
 const REFERENCE_PREFIX: &str = "style-ref-";
 const MAX_PREVIEW_BASE64: usize = 10_000_000;
 pub(crate) const MAX_CHARACTERS: usize = 16;
+pub(crate) const MAX_CHAT_ATTACHMENTS: usize = 6;
 const MAX_CHARACTER_NAME_UNITS: usize = 80;
 const MAX_CHARACTER_DESCRIPTION_UNITS: usize = 1000;
 
@@ -214,7 +216,7 @@ pub(crate) fn valid_character_text(name: &str, description: &str) -> bool {
         && !description.contains('\0')
 }
 
-pub(crate) fn validate_characters(characters: &[StoryboardCharacter]) -> Result<(), String> {
+fn valid_storyboard_id(id: &str) -> bool {
     const RESERVED_IDS: &[&str] = &[
         "__defineGetter__",
         "__defineSetter__",
@@ -229,13 +231,16 @@ pub(crate) fn validate_characters(characters: &[StoryboardCharacter]) -> Result<
         "toString",
         "valueOf",
     ];
+    valid_id(id, 96) && !RESERVED_IDS.contains(&id)
+}
+
+pub(crate) fn validate_characters(characters: &[StoryboardCharacter]) -> Result<(), String> {
     if characters.len() > MAX_CHARACTERS {
         return Err("STORYBOARD_CHARACTERS_INVALID".to_string());
     }
     let mut ids = HashSet::new();
     for character in characters {
-        if !valid_id(&character.id, 96)
-            || RESERVED_IDS.contains(&character.id.as_str())
+        if !valid_storyboard_id(&character.id)
             || !ids.insert(&character.id)
             || !valid_character_text(&character.name, &character.description)
         {
@@ -258,7 +263,8 @@ pub(crate) fn reference_path(workspace: &Path, filename: &str) -> Result<PathBuf
     }
     let directory = workspace.join(REFERENCE_DIRECTORY);
     let path = directory.join(filename);
-    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
+    if !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
         || !fs::symlink_metadata(&path)
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_FILE_BYTES)
     {
@@ -267,7 +273,191 @@ pub(crate) fn reference_path(workspace: &Path, filename: &str) -> Result<PathBuf
     Ok(path)
 }
 
-fn persist_reference(workspace: &Path, image: PreparedImage) -> Result<String, String> {
+pub(crate) fn validate_attachment_names(attachments: &[String]) -> Result<(), String> {
+    if attachments.len() > MAX_CHAT_ATTACHMENTS {
+        return Err("STORYBOARD_REFERENCE_LIMIT".to_string());
+    }
+    let mut unique = HashSet::new();
+    if attachments
+        .iter()
+        .any(|filename| !is_reference_filename(filename) || !unique.insert(filename))
+    {
+        return Err("STORYBOARD_REFERENCE_INVALID".to_string());
+    }
+    Ok(())
+}
+
+/// Normalize stored IDs in the same way as the editor's getStoryboard, including legacy projects.
+pub(crate) fn project_page_ids(state: &ProjectState) -> Vec<String> {
+    let stored_ids = state
+        .storyboard
+        .as_ref()
+        .map_or(&[][..], |board| board.page_ids.as_slice());
+    let reserved: HashSet<&str> = stored_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| valid_storyboard_id(id))
+        .collect();
+    let mut assigned = HashSet::with_capacity(state.visible_images.len());
+    state
+        .visible_images
+        .iter()
+        .enumerate()
+        .map(|(index, filename)| {
+            let stored = stored_ids
+                .get(index)
+                .map(String::as_str)
+                .filter(|id| valid_storyboard_id(id) && !assigned.contains(*id));
+            let existing_id = stored.or_else(|| {
+                filename.strip_prefix("blank://story-").filter(|id| {
+                    valid_storyboard_id(id) && !assigned.contains(*id) && !reserved.contains(*id)
+                })
+            });
+            let id = existing_id.map(str::to_owned).unwrap_or_else(|| {
+                let legacy = format!("legacy-{}", index + 1);
+                let mut id = legacy.clone();
+                let mut suffix = 0;
+                while assigned.contains(id.as_str()) || reserved.contains(id.as_str()) {
+                    suffix += 1;
+                    id = format!("{legacy}-{suffix}");
+                }
+                id
+            });
+            assigned.insert(id.clone());
+            id
+        })
+        .collect()
+}
+
+/// Resolve stable IDs into original artwork from the synchronized active project's body.
+/// No client-supplied filename or path selects a page image.
+pub(crate) fn style_page_sources(
+    workspace: &Path,
+    expected_last_modified: &str,
+    language: &str,
+    page_ids: &[String],
+) -> Result<Vec<String>, String> {
+    resolve_page_sources(workspace, expected_last_modified, language, page_ids, true)
+}
+
+/// Resolve original artwork selected by the model for visual inspection, including front matter.
+pub(crate) fn chat_page_sources(
+    workspace: &Path,
+    expected_last_modified: &str,
+    language: &str,
+    page_ids: &[String],
+) -> Result<Vec<String>, String> {
+    resolve_page_sources(workspace, expected_last_modified, language, page_ids, false)
+}
+
+fn resolve_page_sources(
+    workspace: &Path,
+    expected_last_modified: &str,
+    language: &str,
+    page_ids: &[String],
+    body_only: bool,
+) -> Result<Vec<String>, String> {
+    let mut unique = HashSet::new();
+    if page_ids.len() > MAX_CHAT_ATTACHMENTS
+        || page_ids
+            .iter()
+            .any(|id| !valid_storyboard_id(id) || !unique.insert(id))
+        || !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err("STORYBOARD_REFERENCE_INVALID".to_string());
+    }
+    let state = project_storage::load_state(workspace)?;
+    if state.last_modified != expected_last_modified {
+        return Err("STALE_PROJECT_STATE".to_string());
+    }
+    if page_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let script = state
+        .story_script(Some(language))
+        .map_err(|_| "STORYBOARD_REFERENCE_INVALID")?;
+    let has_title = has_story_title(script);
+    let first_body = 1 + usize::from(has_title);
+    let stored_ids = project_page_ids(&state);
+    page_ids
+        .iter()
+        .map(|id| {
+            let index = stored_ids
+                .iter()
+                .position(|stored| stored == id)
+                .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+            let filename = state
+                .visible_images
+                .get(index)
+                .filter(|filename| {
+                    (!body_only || index >= first_body) && valid_image_filename(filename)
+                })
+                .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+            let path = workspace.join(filename);
+            if !fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_FILE_BYTES)
+            {
+                return Err("STORYBOARD_REFERENCE_MISSING".to_string());
+            }
+            Ok(filename.clone())
+        })
+        .collect()
+}
+
+fn collect_style_references(
+    workspace: &Path,
+    expected_last_modified: &str,
+    language: &str,
+    attachment_filenames: &[String],
+    page_ids: &[String],
+) -> Result<Vec<String>, String> {
+    validate_attachment_names(attachment_filenames)?;
+    if attachment_filenames.len() + page_ids.len() == 0
+        || attachment_filenames.len() + page_ids.len() > MAX_CHAT_ATTACHMENTS
+    {
+        return Err("STORYBOARD_REFERENCE_LIMIT".to_string());
+    }
+    let pages = style_page_sources(workspace, expected_last_modified, language, page_ids)?;
+    for filename in attachment_filenames {
+        let _ = prepare_file(&reference_path(workspace, filename)?)?;
+    }
+    let mut filenames = attachment_filenames.to_vec();
+    for filename in pages {
+        let prepared = prepare_file(&workspace.join(filename))?;
+        filenames.push(persist_reference(workspace, prepared)?);
+    }
+    Ok(filenames)
+}
+
+#[tauri::command]
+pub async fn storyboard_collect_style_references(
+    app: AppHandle,
+    workspace_id: String,
+    expected_last_modified: String,
+    language: String,
+    attachment_filenames: Vec<String>,
+    page_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<ProjectManager>();
+        let _guard = manager
+            .operation_lock
+            .lock()
+            .map_err(|_| "PROJECT_LOCK_POISONED")?;
+        let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
+        collect_style_references(
+            &workspace,
+            &expected_last_modified,
+            &language,
+            &attachment_filenames,
+            &page_ids,
+        )
+    })
+    .await
+    .map_err(|_| "STORYBOARD_REFERENCE_WRITE_FAILED".to_string())?
+}
+
+pub(crate) fn persist_reference(workspace: &Path, image: PreparedImage) -> Result<String, String> {
     let filename = format!(
         "{REFERENCE_PREFIX}{:x}.{}",
         Sha256::digest(&image.bytes),
@@ -278,12 +468,27 @@ fn persist_reference(workspace: &Path, image: PreparedImage) -> Result<String, S
     if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
         return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string());
     }
-    if reference_path(workspace, &filename).is_ok() {
-        return Ok(filename);
+    let destination = directory.join(&filename);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == image.bytes.len() as u64 => {
+            let mut existing = Vec::new();
+            File::open(&destination)
+                .and_then(|file| {
+                    file.take(image.bytes.len() as u64 + 1)
+                        .read_to_end(&mut existing)
+                })
+                .map_err(|_| "STORYBOARD_REFERENCE_WRITE_FAILED")?;
+            if existing != image.bytes {
+                return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string());
+            }
+            return Ok(filename);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string()),
     }
     let temporary = directory.join(format!(".import-{}", Uuid::new_v4()));
-    let result = fs::write(&temporary, image.bytes)
-        .and_then(|()| fs::rename(&temporary, directory.join(&filename)));
+    let result =
+        fs::write(&temporary, image.bytes).and_then(|()| fs::rename(&temporary, &destination));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
         return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string());
@@ -356,6 +561,294 @@ pub async fn storyboard_import_reference(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn collecting_style_references_only_resolves_real_body_art_in_the_captured_revision() {
+        let root = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = root.path();
+        let body = prepare_clipboard(1, 1, &[64, 110, 170, 255]).unwrap();
+        let print_art = prepare_clipboard(1, 1, &[210, 100, 50, 255]).unwrap();
+        let uploaded = persist_reference(
+            workspace,
+            prepare_clipboard(1, 1, &[255, 50, 10, 255]).unwrap(),
+        )
+        .unwrap();
+        fs::write(workspace.join("body.png"), &body.bytes).unwrap();
+        fs::write(workspace.join("cover.png"), &body.bytes).unwrap();
+        fs::write(workspace.join("title.png"), &body.bytes).unwrap();
+        fs::write(workspace.join("print.png"), &print_art.bytes).unwrap();
+        let mut state = crate::project_model::ProjectState {
+            last_modified: "revision-1".to_string(),
+            visible_images: vec![
+                "cover.png".to_string(),
+                "title.png".to_string(),
+                "body.png".to_string(),
+                "print.png".to_string(),
+            ],
+            storyboard: Some(crate::project_model::Storyboard {
+                page_ids: vec![
+                    "cover".to_string(),
+                    "title".to_string(),
+                    "body".to_string(),
+                    "print".to_string(),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.language_mut(Some("zh-CN")).unwrap().script =
+            "[Cover]\nBook\n[Title]\nTitle\n[1]\nStory".to_string();
+        state.print_settings.has_back_cover = true;
+        for index in [0, 1, 3] {
+            state.page_settings.insert(
+                index.to_string(),
+                crate::project_model::PageSettings { print_only: true },
+            );
+        }
+        project_storage::save_state(workspace, &state).unwrap();
+        let requested = ["body".to_string()];
+        let collected = collect_style_references(
+            workspace,
+            "revision-1",
+            "zh-CN",
+            std::slice::from_ref(&uploaded),
+            &requested,
+        )
+        .unwrap();
+        assert_eq!(collected[0], uploaded);
+        assert_eq!(
+            fs::read(reference_path(workspace, &collected[1]).unwrap()).unwrap(),
+            body.bytes
+        );
+        assert_eq!(
+            collect_style_references(workspace, "revision-1", "zh-CN", &[], &requested).unwrap(),
+            collected[1..]
+        );
+        let print_references =
+            collect_style_references(workspace, "revision-1", "zh-CN", &[], &["print".to_owned()])
+                .unwrap();
+        assert_eq!(
+            fs::read(reference_path(workspace, &print_references[0]).unwrap()).unwrap(),
+            print_art.bytes
+        );
+        for rejected in ["cover", "title", "missing", "../body.png"] {
+            assert!(collect_style_references(
+                workspace,
+                "revision-1",
+                "zh-CN",
+                &[],
+                &[rejected.to_string()]
+            )
+            .is_err());
+        }
+        assert!(collect_style_references(workspace, "stale", "zh-CN", &[uploaded], &[]).is_err());
+
+        let inspected = ["cover", "title", "body", "print"].map(str::to_owned);
+        assert_eq!(
+            chat_page_sources(workspace, "revision-1", "zh-CN", &inspected).unwrap(),
+            ["cover.png", "title.png", "body.png", "print.png"].map(str::to_owned)
+        );
+        assert_eq!(
+            style_page_sources(workspace, "revision-1", "zh-CN", &inspected[2..]).unwrap(),
+            ["body.png", "print.png"].map(str::to_owned)
+        );
+        let persisted = project_storage::load_state(workspace).unwrap();
+        assert!(persisted.is_back_cover(3));
+        assert_eq!(persisted.storyboard, state.storyboard);
+        assert_eq!(persisted.page_settings.len(), state.page_settings.len());
+        for index in ["0", "1", "3"] {
+            assert!(persisted.page_settings[index].print_only);
+        }
+        for rejected in ["missing", "../body.png"] {
+            assert!(
+                chat_page_sources(workspace, "revision-1", "zh-CN", &[rejected.to_string()])
+                    .is_err()
+            );
+        }
+        assert!(chat_page_sources(workspace, "stale", "zh-CN", &inspected).is_err());
+        assert!(chat_page_sources(workspace, "revision-1", "fr-FR", &inspected).is_err());
+    }
+
+    #[test]
+    fn inspection_resolves_legacy_page_ids_only_to_present_original_artwork() {
+        let root = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = root.path();
+        let art = prepare_clipboard(1, 1, &[64, 110, 170, 255]).unwrap();
+        for filename in ["cover.png", "title.png", "body.png"] {
+            fs::write(workspace.join(filename), &art.bytes).unwrap();
+        }
+        let mut state = crate::project_model::ProjectState {
+            last_modified: "revision-legacy".to_string(),
+            global_script: Some("[封面]\n封面\n[扉页]\n扉页\n[1]\n正文".to_string()),
+            visible_images: [
+                "cover.png",
+                "title.png",
+                "body.png",
+                "missing.png",
+                "blank://page",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Default::default()
+        };
+        state.languages.clear();
+        state.print_settings.has_back_cover = true;
+        state.page_settings.insert(
+            "1".to_string(),
+            crate::project_model::PageSettings { print_only: true },
+        );
+        state.page_settings.insert(
+            "4".to_string(),
+            crate::project_model::PageSettings { print_only: true },
+        );
+        project_storage::save_state(workspace, &state).unwrap();
+
+        let ids = ["legacy-1", "legacy-2", "legacy-3"].map(str::to_owned);
+        assert_eq!(
+            chat_page_sources(workspace, "revision-legacy", "zh-CN", &ids).unwrap(),
+            ["cover.png", "title.png", "body.png"].map(str::to_owned)
+        );
+        assert_eq!(
+            style_page_sources(workspace, "revision-legacy", "zh-CN", &ids[2..]).unwrap(),
+            ["body.png".to_string()]
+        );
+        assert!(style_page_sources(workspace, "revision-legacy", "zh-CN", &ids[..2]).is_err());
+        for invalid in ["legacy-0", "legacy-4", "legacy-5"] {
+            assert!(chat_page_sources(
+                workspace,
+                "revision-legacy",
+                "zh-CN",
+                &[invalid.to_string()]
+            )
+            .is_err());
+        }
+        assert!(
+            project_storage::load_state(workspace)
+                .unwrap()
+                .page_settings["1"]
+                .print_only
+        );
+
+        // Changing the script moves the former title into the body style range.
+        state.global_script = Some("[封面]\n封面\n[1]\n正文".to_string());
+        state.last_modified = "revision-no-title".to_string();
+        state.page_settings.insert(
+            "0".to_string(),
+            crate::project_model::PageSettings { print_only: true },
+        );
+        project_storage::save_state(workspace, &state).unwrap();
+        assert_eq!(
+            chat_page_sources(workspace, "revision-no-title", "zh-CN", &ids).unwrap(),
+            ["cover.png", "title.png", "body.png"].map(str::to_owned)
+        );
+        assert_eq!(
+            style_page_sources(workspace, "revision-no-title", "zh-CN", &ids[1..]).unwrap(),
+            ["title.png", "body.png"].map(str::to_owned)
+        );
+        assert!(style_page_sources(workspace, "revision-no-title", "zh-CN", &ids[..1]).is_err());
+
+        // An actual blank back cover is readable as original artwork once an
+        // image is adopted, with its legacy ID and electronic exclusion intact.
+        assert!(state.is_back_cover(4));
+        assert_eq!(project_page_ids(&state)[4], "legacy-5");
+        fs::write(workspace.join("back.png"), &art.bytes).unwrap();
+        state.visible_images[4] = "back.png".to_owned();
+        state.last_modified = "revision-back-cover".to_owned();
+        project_storage::save_state(workspace, &state).unwrap();
+        let back_cover = ["legacy-5".to_owned()];
+        assert_eq!(
+            chat_page_sources(workspace, "revision-back-cover", "zh-CN", &back_cover).unwrap(),
+            ["back.png"]
+        );
+        assert_eq!(
+            style_page_sources(workspace, "revision-back-cover", "zh-CN", &back_cover).unwrap(),
+            ["back.png"]
+        );
+        assert!(chat_page_sources(workspace, "revision-no-title", "zh-CN", &back_cover).is_err());
+        assert!(chat_page_sources(
+            workspace,
+            "revision-back-cover",
+            "zh-CN",
+            &["legacy-4".to_owned()]
+        )
+        .is_err());
+        let persisted = project_storage::load_state(workspace).unwrap();
+        assert!(persisted.is_back_cover(4));
+        assert!(persisted.page_settings["4"].print_only);
+    }
+
+    #[test]
+    fn normalized_project_page_ids_match_editor_collision_and_placeholder_rules() {
+        let root = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = root.path();
+        let art = prepare_clipboard(1, 1, &[64, 110, 170, 255]).unwrap();
+        for filename in ["cover.png", "body.png", "other.png", "last.png"] {
+            fs::write(workspace.join(filename), &art.bytes).unwrap();
+        }
+        let state = ProjectState {
+            last_modified: "normalized-revision".to_string(),
+            visible_images: [
+                "cover.png",
+                "body.png",
+                "blank://story-draft-x",
+                "other.png",
+                "blank://story-reserved",
+                "last.png",
+                "blank://story-draft-x",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            storyboard: Some(crate::project_model::Storyboard {
+                page_ids: [
+                    "legacy-2",
+                    "legacy-2",
+                    "constructor",
+                    "",
+                    "",
+                    "reserved",
+                    "legacy-4",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            project_page_ids(&state),
+            [
+                "legacy-2",
+                "legacy-2-1",
+                "draft-x",
+                "legacy-4-1",
+                "legacy-5",
+                "reserved",
+                "legacy-4"
+            ]
+            .map(str::to_owned)
+        );
+        project_storage::save_state(workspace, &state).unwrap();
+        let requested = ["legacy-2-1", "legacy-4-1", "reserved"].map(str::to_owned);
+        assert_eq!(
+            chat_page_sources(workspace, "normalized-revision", "zh-CN", &requested).unwrap(),
+            ["body.png", "other.png", "last.png"].map(str::to_owned)
+        );
+        for rejected in [
+            "legacy-3",
+            "constructor",
+            "legacy-02",
+            "draft-x",
+            "legacy-4",
+        ] {
+            assert!(chat_page_sources(
+                workspace,
+                "normalized-revision",
+                "zh-CN",
+                &[rejected.to_string()]
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn word_text_and_storyboard_references_survive_project_archiving() {

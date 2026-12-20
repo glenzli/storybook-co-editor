@@ -1,0 +1,11 @@
+.canvas-workspace {
+  min-width: min(32vw, 15rem);
+}
+
+.canvas-workspace-body {
+  display: flex;
+}
+
+.canvas-viewport {
+  flex: 1 1 0;
+}

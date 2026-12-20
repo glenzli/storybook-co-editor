@@ -1,4 +1,5 @@
 export type TextReadabilityMode = 'none' | 'outline' | 'halo' | 'wash' | 'panel';
+export type TextAlignment = 'left' | 'center' | 'right';
 
 export interface TextEffects {
   outline: number;
@@ -9,14 +10,17 @@ export interface TextEffects {
   roughness: number;
   feather: number;
   color?: string;
+  wash_style?: 'soft';
 }
 
 export interface TextSettings {
   text_effects?: TextEffects;
   font_size?: number;
   text_color?: string;
+  text_align?: TextAlignment;
   font_family?: string;
   font_weight?: number;
+  line_height?: number;
   has_shadow?: boolean;
   has_backdrop?: boolean;
   readability_mode?: TextReadabilityMode;
@@ -30,9 +34,14 @@ export interface TextSettings {
 
 export interface PageTextOverride {
   text_effects?: TextEffects;
-  offset_x: number;
-  offset_y: number;
+  offset_x?: number;
+  offset_y?: number;
+  font_family?: string;
+  font_size?: number;
+  font_weight?: number;
+  line_height?: number;
   text_color?: string;
+  text_align?: TextAlignment;
   readability_mode?: TextReadabilityMode;
   readability_strength?: number;
   max_width_percent?: number;

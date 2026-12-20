@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectState } from '../project/model';
 import { migrateProjectState } from '../project/migrate';
+import { createProjectLanguage } from '../project/languages';
 import { ProjectHistory, sameProjectContent } from '../project/history';
+import { getStoryboard } from '../project/storyboard';
 import { planImageImport, type ImportedImage } from './localImageImport';
 
 const image = (filename: string, status: ImportedImage['status'] = 'new'): ImportedImage => (
@@ -67,6 +69,39 @@ describe('local image import projection', () => {
     expect({ ...empty, ...updates }).toMatchObject({
       visible_images: ['cover.png'], canvas_width: 1024, canvas_height: 1024, canvas_size_fixed: true,
     });
+  });
+
+  it('fills only the selected front matter placeholder and keeps the default title throughout imports', () => {
+    const fresh = { ...project(), canvas_size_fixed: false, visible_images: ['blank://story-draft-cover', 'blank://story-draft-title'],
+      page_settings: {}, storyboard: { page_ids: ['draft-cover', 'draft-title'], scenes: {}, source: '', style: '', references: [] },
+      default_language: 'en-US', languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\n\n[Title]\n') } };
+    const plan = planImageImport(fresh, [image('new-cover.png'), image('new-body.png')], 0);
+    const filled = { ...fresh, ...plan.updates };
+    expect(filled.visible_images).toEqual(['new-cover.png', 'blank://story-draft-title', 'new-body.png']);
+    expect(getStoryboard(filled).page_ids.slice(0, 2)).toEqual(['draft-cover', 'draft-title']);
+    expect(filled).toMatchObject({ canvas_width: 1600, canvas_height: 900 });
+    expect(planImageImport({ ...fresh, canvas_size_fixed: true }, [image('fixed-cover.png')], 0).updates).not.toHaveProperty('canvas_width');
+    const legacy = { ...fresh, visible_images: ['new-cover.png', 'blank://historic-title'], page_settings: { '1': { print_only: true } } };
+    const title = getStoryboard(legacy).page_ids[1];
+    const imported = planImageImport(legacy, [image('title.png')], 1);
+    expect(imported.selectedIndex).toBe(1);
+    const next = { ...legacy, ...imported.updates };
+    expect(next.visible_images).toEqual(['new-cover.png', 'title.png']);
+    expect(getStoryboard(next).page_ids[1]).toBe(title);
+    expect(next.page_settings).toEqual(legacy.page_settings);
+  });
+
+  it('fills a selected generic print-only last page in place, preserving its identity, metadata, and existing art', () => {
+    const original = { ...project(), visible_images: ['cover.png', 'blank://legacy-last'],
+      storyboard: { page_ids: ['cover-id', 'last-id'], scenes: { 'last-id': 'An empty print page' }, source: '', style: '', references: [] } };
+    const imported = planImageImport(original, [image('back-cover.png')], 1);
+    expect(imported.selectedIndex).toBe(1);
+    const next = { ...original, ...imported.updates };
+    expect(next.visible_images).toEqual(['cover.png', 'back-cover.png']);
+    expect(next.storyboard).toEqual(original.storyboard);
+    expect(next.languages).toEqual(original.languages);
+    expect(next.page_settings).toEqual(original.page_settings);
+    expect(next.image_adjustments).toEqual(original.image_adjustments);
   });
 
   it('undoes and redoes the whole batch including multilingual page settings', () => {

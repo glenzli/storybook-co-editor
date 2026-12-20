@@ -41,12 +41,14 @@ export function planImageImport(
   const insertionIndex = hasPlannedPages(state)
     ? Math.min(state.visible_images.length, Math.max(getFrontMatterPageCount(state), requestedIndex)) : requestedIndex;
   const fillsPlaceholder = added.length > 0 && afterIndex !== null
-    && isStoryPlaceholder(state.visible_images[afterIndex] || '');
+    && state.visible_images[afterIndex]?.startsWith('blank://');
   const fill = fillsPlaceholder ? replacePageArtwork(state, afterIndex, added[0].filename) : {};
   const appended = fillsPlaceholder ? added.slice(1) : added;
   const updates: Partial<ProjectState> = appended.length > 0
     ? { ...fill, ...insertPages({ ...state, ...fill }, insertionIndex, appended) } : fill;
-  if (added.length > 0 && state.visible_images.length === 0 && canAutoSizeCanvas(state)) {
+  const newFrontMatter = state.visible_images.length === 2 && getFrontMatterPageCount(state) === 2
+    && state.visible_images.every(isStoryPlaceholder);
+  if (added.length > 0 && (state.visible_images.length === 0 || newFrontMatter) && canAutoSizeCanvas(state)) {
     updates.canvas_width = added[0].width;
     updates.canvas_height = added[0].height;
   }

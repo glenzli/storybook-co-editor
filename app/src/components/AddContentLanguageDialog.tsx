@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, Check, Languages, Loader2, Sparkles, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../i18n';
 import {
@@ -60,6 +60,7 @@ export function AddContentLanguageDialog({
   const [isTranslating, setIsTranslating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [proposal, setProposal] = useState<TranslationProposal | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
   const latestRevisionRef = useRef(projectState.last_modified);
 
   useEffect(() => {
@@ -101,14 +102,12 @@ export function AddContentLanguageDialog({
     };
   }, [isAiAvailable, mode, open, t]);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isTranslating) onClose();
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isTranslating, onClose, open]);
+  useLayoutEffect(() => {
+    if (open && dialog.current && !dialog.current.open) {
+      dialog.current.showModal();
+      dialog.current.querySelector<HTMLInputElement>('input[name="targetLanguage"]')?.focus();
+    }
+  }, [open]);
 
   const sourceContent = useMemo(
     () => getProjectLanguage(projectState, sourceLanguage),
@@ -138,7 +137,7 @@ export function AddContentLanguageDialog({
     }
     if (mode === 'blank') {
       onAdd(target);
-      onClose();
+      dialog.current?.close();
       return;
     }
     if (!canTranslate) return;
@@ -178,7 +177,7 @@ export function AddContentLanguageDialog({
       script: proposal.script.trim(),
       publication_metadata: proposal.publication_metadata,
     });
-    onClose();
+    dialog.current?.close();
   };
 
   const metadata = proposal?.publication_metadata;
@@ -198,14 +197,19 @@ export function AddContentLanguageDialog({
   ].filter((row): row is [string, string] => Boolean(row[1]?.trim())) : [];
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/45 p-4" onClick={isTranslating ? undefined : onClose} role="presentation">
-      <section
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border bg-background shadow-2xl"
-        onClick={event => event.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="add-content-language-title"
-      >
+    <dialog ref={dialog}
+      className="m-auto max-h-[90vh] w-11/12 max-w-2xl overflow-hidden rounded-lg border border-border bg-background p-0 text-foreground shadow-2xl backdrop:bg-black/45"
+      aria-modal="true"
+      aria-labelledby="add-content-language-title"
+      onClose={onClose}
+      onCancel={event => { if (isTranslating) event.preventDefault(); }}
+      onClick={event => {
+        if (isTranslating || event.target !== event.currentTarget) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right
+          || event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.current?.close();
+      }}>
+      <section className="flex max-h-[90vh] min-h-0 flex-col overflow-hidden">
         <header className="flex items-center justify-between border-b border-border px-5 py-4">
           <div className="flex items-center gap-2">
             <Languages size={18} className="text-primary" />
@@ -215,7 +219,7 @@ export function AddContentLanguageDialog({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => dialog.current?.close()}
             disabled={isTranslating}
             className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
             title={t('common.close')}
@@ -273,7 +277,7 @@ export function AddContentLanguageDialog({
                 </section>
               )}
             </div>
-            <footer className="flex items-center justify-between border-t border-border px-5 py-4">
+            <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-5 py-4">
               <button
                 type="button"
                 onClick={() => setProposal(null)}
@@ -299,7 +303,7 @@ export function AddContentLanguageDialog({
                   {t('contentLanguage.targetLanguage')}
                 </span>
                 <input
-                  autoFocus
+                  name="targetLanguage"
                   value={targetLanguage}
                   onChange={event => {
                     setTargetLanguage(event.target.value);
@@ -393,10 +397,10 @@ export function AddContentLanguageDialog({
               )}
             </div>
 
-            <footer className="flex justify-end gap-2 border-t border-border px-5 py-4">
+            <footer className="flex flex-wrap justify-end gap-2 border-t border-border px-5 py-4">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={() => dialog.current?.close()}
                 disabled={isTranslating}
                 className="h-9 rounded-md border border-border px-4 text-sm hover:bg-muted disabled:opacity-40"
               >
@@ -418,6 +422,6 @@ export function AddContentLanguageDialog({
           </form>
         )}
       </section>
-    </div>
+    </dialog>
   );
 }

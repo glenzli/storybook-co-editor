@@ -1,11 +1,12 @@
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectInfo } from '../project/model';
-import { isPagePrintOnly } from '../project/pageSettings';
+import { isBackCoverPage, isPagePrintOnly } from '../project/pageSettings';
 import { getStoryboard } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
-import { waitForProjectFonts } from '../utils/fonts';
-import { boundedRasterSize, buildStoryPages, renderStoryPageArtworkToCanvas, renderStoryPageToCanvas } from '../utils/storyPageRenderer';
-import { STUDIO_CHARACTER_BOX_SCALE, type StudioCharacterBox, type StudioContext } from './contract';
+import { getStudioFontOptions, waitForProjectFonts } from '../utils/fonts';
+import { boundedRasterSize, buildStoryPages, loadImage, renderStoryPageArtworkToCanvas, renderStoryPageToCanvas,
+  resolveStoryTextTypography, type StoryTextLayer } from '../utils/storyPageRenderer';
+import { STUDIO_CHARACTER_BOX_SCALE, type StudioCharacterBox, type StudioCharacterCropSource, type StudioContext } from './contract';
 
 const PREVIEW_MAX_DIMENSION = 640;
 const CHARACTER_ARTWORK_SCALE = 2;
@@ -15,7 +16,25 @@ export function workspaceImageUrl(filename: string): string {
   return filename.startsWith('blank://') ? filename : `http://127.0.0.1:14320/images/${encodeURIComponent(filename)}`;
 }
 
-export function buildStudioContext(snapshot: ProjectInfo, language: string, selectedPageId: string | null): StudioContext {
+function layerTextStyle(layer?: StoryTextLayer) {
+  return layer && {
+    color: layer.color,
+    alignment: layer.alignment,
+    effects: layer.effects,
+    fontFamily: layer.fontFamily,
+    fontSize: layer.fontSize,
+    fontWeight: layer.fontWeight,
+    lineHeightFactor: layer.lineHeightFactor,
+    maxWidthPercent: layer.maxWidthPercent,
+    offsetX: layer.offsetX,
+    offsetY: layer.offsetY,
+    readabilityMode: layer.readabilityMode,
+    readabilityStrength: layer.readabilityStrength,
+  };
+}
+
+export function buildStudioContext(snapshot: ProjectInfo, language: string, selectedPageId: string | null,
+  systemFonts?: readonly string[]): StudioContext {
   const state = resolveProjectLanguageState(snapshot.state, language);
   const board = getStoryboard(state);
   const script = parseStoryScript(state.global_script || '');
@@ -27,25 +46,17 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
     canvasWidth: state.canvas_width,
     canvasHeight: state.canvas_height,
     author: script.author,
+    coverText: script.pageText.get(0) ?? '',
     style: board.style,
     referenceCount: board.references.length,
     characters: board.characters.map(({ id, name, description }) => ({ id, name, description })),
+    fontOptions: getStudioFontOptions(state, systemFonts),
+    bodyDefaultTypography: resolveStoryTextTypography(state.inner_text_settings, 20),
     pages: buildStoryPages(state).map(page => {
       const id = board.page_ids[page.index];
       const { source, ...imageAdjustments } = page.image;
       const main = page.textLayers.find(layer => layer.id === 'main');
-      const textStyle = main && {
-        color: main.color,
-        effects: main.effects,
-        fontFamily: main.fontFamily,
-        fontSize: main.fontSize,
-        fontWeight: main.fontWeight,
-        maxWidthPercent: main.maxWidthPercent,
-        offsetX: main.offsetX,
-        offsetY: main.offsetY,
-        readabilityMode: main.readabilityMode,
-        readabilityStrength: main.readabilityStrength,
-      };
+      const author = page.textLayers.find(layer => layer.id === 'author');
       return {
         id,
         index: page.index,
@@ -55,7 +66,10 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
         scene: board.scenes[id] || '',
         hasImage: !source.startsWith('blank://'),
         printOnly: isPagePrintOnly(state, page.index),
-        textStyle,
+        editable: true,
+        isBackCover: isBackCoverPage(state, page.index),
+        textStyle: layerTextStyle(main),
+        ...(author ? { authorTextStyle: layerTextStyle(author) } : {}),
         imageAdjustments,
       };
     }),
@@ -94,11 +108,13 @@ export async function previewWorkspacePage(snapshot: ProjectInfo, language: stri
   }
 }
 
-function cropCharacterReference(artwork: HTMLCanvasElement, box: StudioCharacterBox): string | undefined {
-  const left = Math.floor(artwork.width * box.left / STUDIO_CHARACTER_BOX_SCALE);
-  const top = Math.floor(artwork.height * box.top / STUDIO_CHARACTER_BOX_SCALE);
-  const right = Math.ceil(artwork.width * box.right / STUDIO_CHARACTER_BOX_SCALE);
-  const bottom = Math.ceil(artwork.height * box.bottom / STUDIO_CHARACTER_BOX_SCALE);
+function cropCharacterReference(artwork: HTMLCanvasElement | HTMLImageElement, box: StudioCharacterBox): string | undefined {
+  const sourceWidth = 'naturalWidth' in artwork ? artwork.naturalWidth : artwork.width;
+  const sourceHeight = 'naturalHeight' in artwork ? artwork.naturalHeight : artwork.height;
+  const left = Math.floor(sourceWidth * box.left / STUDIO_CHARACTER_BOX_SCALE);
+  const top = Math.floor(sourceHeight * box.top / STUDIO_CHARACTER_BOX_SCALE);
+  const right = Math.ceil(sourceWidth * box.right / STUDIO_CHARACTER_BOX_SCALE);
+  const bottom = Math.ceil(sourceHeight * box.bottom / STUDIO_CHARACTER_BOX_SCALE);
   const cropWidth = right - left;
   const cropHeight = bottom - top;
   const [width, height] = boundedRasterSize(cropWidth, cropHeight, CHARACTER_REFERENCE_MAX_DIMENSION);
@@ -122,19 +138,26 @@ export async function* renderCharacterReferenceCrops(
   pageId: string,
   boxes: (StudioCharacterBox | null)[],
   signal?: AbortSignal,
+  cropSource: StudioCharacterCropSource = 'preview',
 ): AsyncGenerator<string | undefined> {
   signal?.throwIfAborted();
-  let artwork: HTMLCanvasElement | undefined;
+  let artwork: HTMLCanvasElement | HTMLImageElement | undefined;
   if (boxes.some(box => box !== null)) {
     const { page } = workspaceStoryPage(snapshot, language, pageId);
     if (page.image.source.startsWith('blank://')) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
-    const [width, height] = boundedRasterSize(page.width, page.height, PREVIEW_MAX_DIMENSION);
-    // Scale the rounded preview raster so normalized boxes map to the exact same page geometry.
-    artwork = await renderStoryPageArtworkToCanvas({ ...page, width: width * CHARACTER_ARTWORK_SCALE, height: height * CHARACTER_ARTWORK_SCALE },
-      PREVIEW_MAX_DIMENSION * CHARACTER_ARTWORK_SCALE, signal).catch(() => {
+    try {
+      if (cropSource === 'artwork') {
+        // Native artwork inspection uses the original file's aspect and no page transformations.
+        artwork = await loadImage(page.image.source, signal);
+      } else {
+        const [width, height] = boundedRasterSize(page.width, page.height, PREVIEW_MAX_DIMENSION);
+        // Scale the rounded preview raster so normalized boxes map to the exact same page geometry.
+        artwork = await renderStoryPageArtworkToCanvas({ ...page, width: width * CHARACTER_ARTWORK_SCALE, height: height * CHARACTER_ARTWORK_SCALE },
+          PREVIEW_MAX_DIMENSION * CHARACTER_ARTWORK_SCALE, signal);
+      }
+    } catch {
       signal?.throwIfAborted();
-      return undefined;
-    });
+    }
   }
   try {
     for (const box of boxes) {
@@ -150,6 +173,6 @@ export async function* renderCharacterReferenceCrops(
       yield dataUrl;
     }
   } finally {
-    if (artwork) releaseCanvas(artwork);
+    if (artwork && !('naturalWidth' in artwork)) releaseCanvas(artwork);
   }
 }

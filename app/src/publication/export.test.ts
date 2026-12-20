@@ -19,7 +19,7 @@ vi.mock('../utils/storyPageRenderer', () => ({
   renderStoryPageArtworkToCanvas: mocks.renderStoryPageArtworkToCanvas,
 }));
 
-import { exportWebPublication, getWebPublicationPageCount } from './export';
+import { buildPublishedTextLayers, exportWebPublication, getWebPublicationPageCount } from './export';
 
 const projectState: ProjectState = {
   schema_version: PROJECT_SCHEMA_VERSION,
@@ -87,7 +87,8 @@ function washTextLayout(): StoryTextLayout {
     alignment: 'center',
     baseline: 'bottom',
     maxWidth: 48,
-    lines: [{ text: 'A quiet line', x: 50, y: 60 }],
+    lines: [{ text: 'A quiet line', x: 50, y: 60, width: 50 }],
+    bounds: { x: 25, y: 30, width: 50, height: 30 },
     stroke: null,
     shadow: null,
     backdrop: {
@@ -126,6 +127,25 @@ describe('web publication export', () => {
     });
     vi.stubGlobal('btoa', () => 'AQ==');
     vi.stubGlobal('atob', () => String.fromCharCode(1));
+  });
+
+  it.each([
+    ['left', 30, [60, 40]],
+    ['center', 60, [60, 60]],
+    ['right', 90, [60, 80]],
+  ] as const)('freezes a %s editor alignment as legacy-compatible centered line coordinates', (alignment, anchor, frozenX) => {
+    mocks.layoutStoryPageText.mockReturnValue([{
+      ...washTextLayout(), alignment,
+      lines: [{ text: 'Wide line', x: anchor, y: 30, width: 60 }, { text: 'Short', x: anchor, y: 60, width: 20 }],
+      bounds: { x: 30, y: 0, width: 60, height: 60 },
+    }]);
+    const [published] = buildPublishedTextLayers(storyPage(0));
+    expect(published.style.align).toBe('center');
+    expect(published.position).toMatchObject({ x: 60, y: 60, anchor: 'center-bottom' });
+    expect(published.lines).toEqual([
+      { text: 'Wide line', x: frozenX[0], y: 30 },
+      { text: 'Short', x: frozenX[1], y: 60 },
+    ]);
   });
 
   it('omits print-only pages and writes contiguous output order and paths', async () => {

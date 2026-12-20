@@ -220,8 +220,8 @@ pub fn set_page_text_position(
                 .entry(page_index.to_string())
                 .or_insert_with(PageTextOverride::default)
         };
-        override_entry.offset_x = offset_x;
-        override_entry.offset_y = offset_y;
+        override_entry.offset_x = Some(offset_x);
+        override_entry.offset_y = Some(offset_y);
         Ok(())
     })
 }

@@ -130,17 +130,19 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新 / What's New
 
-- 在对话中从选中的插画页提取人物。描述与原画裁图会直接存为角色卡，重复提取可复用已有卡片，整批可撤销。
-- 配图和重绘可复用全书的角色卡和项目画风。画风参考图增至六张。
-- 原稿面板支持自定义分页要求。配文默认沿用原稿语言，审阅时可以修改要求并重新分页。
-- 新建绘本可选择内容语言和画布比例。已有项目可改语言标签、切换比例预设或输入精确宽高。
-- 待配图页直接发送页面上下文。有插画的页面预览超时后，聊天也能继续。
+- 右侧会话的「本页」「剧本」「画风」「角色」和「记录」共用一个输入框。通过 @ 指定页面、角色、剧本或画风，附加本轮素材，在同一 Codex 线程连续交流、回答澄清问题或开启新会话。
+- 支持自然语言逐页精修、单独修改分镜文字及从已有候选继续重绘。候选插画与对应配图方向同步审阅、同步采用。可在会话中按需检查原画或合成页面预览。
+- 支持独立设计单视图或正侧背三视图的角色参考图，以及全书画风参考候选。审核后保存到项目，可复用于后续页面。
+- 画布上方的文字和图片工具在右侧临时打开，后台绘制与会话继续保留。封面书名与作者独立排版，正文支持默认设置、按页覆盖、对齐和行距。改进按词换行，描边、柔光晕和局部取色的渐隐底色可组合调整。
+- 新建绘本默认预留可编辑的封面和扉页。封底和仅用于印刷的实际页面也能交由 AI 编辑和配图。可从页面菜单设置仅用于印刷，在项目配置中管理内容语言和画布比例。
+- 内置 Codex App Server 与本机 Storybook MCP 共用编辑器工具，支持按页读取、精确编辑、分页、角色及画风设计和插画候选。修订版本、页 ID 和审核状态在工作台中统一校验，独立 Codex 插件升级为 0.2.0，与应用 1.8.0 的编辑工具配套。
 
-- Ask Chat to extract characters from the selected illustration. Descriptions and crops go straight into reusable character cards. A single undo reverts the batch.
-- Illustration and redraw reuse the book’s character cards and art direction. Each book can hold up to six style reference images.
-- Add pagination instructions in the manuscript panel. Captions default to the manuscript’s language, and you can revise the instructions and paginate again during review.
-- Set the content language and canvas ratio when creating a book. In an existing book, change an edition’s language tag, choose an aspect ratio, or enter exact dimensions.
-- Pages awaiting art send their editing context directly. Chat continues if an illustrated page’s preview times out.
+- This page, Script, Style, Characters, and History share one Conversation input. Use @ to target a page, character, script, or book style, attach material for a request, answer clarification questions, and carry follow-up requests through the same Codex thread.
+- Refine one page in natural language, edit its storyboard direction independently, or build on an existing illustration candidate. The editor stages and adopts artwork together with its matching direction. Codex can inspect original art or composed page previews when needed.
+- Request standalone single-view or front/side/back character sheets and book-wide style reference candidates. Review and save them for reuse across the book.
+- The Text and Image canvas tools open temporary inspectors while the conversation and background illustration work continue. Edit the cover title and author separately, configure body typography defaults and page overrides, and adjust alignment and line spacing. Word wrapping and readability have been improved, with composable outline, halo, and a soft backdrop sampled from nearby artwork.
+- New books include editable cover and title-page placeholders. AI editing and illustration also work on configured back covers and print-only pages. Set a page’s Print only flag in its menu and manage content languages and canvas ratio in Project settings.
+- The built-in Codex App Server and local Storybook MCP share the editor tool catalog for page inspection, precise edits, pagination, reference design, and illustration candidates. The editor checks revisions, stable page IDs, and review state. The separate Codex plugin advances to 0.2.0 for the editor tools in app version 1.8.0.
 
 ### 下载内容 / Downloads
 

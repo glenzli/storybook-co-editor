@@ -1,4 +1,4 @@
-use crate::codex_app_server::spawn_codex;
+use crate::codex_app_server::{response_json_text, spawn_codex};
 use crate::project_model::PublicationMetadata;
 use crate::project_operations::{story_tag_sequence, validate_story_script};
 use serde::{Deserialize, Serialize};
@@ -65,11 +65,7 @@ pub struct CodexModelOption {
 }
 
 fn polish_prompt(script: &str, language: &str, instructions: &str) -> String {
-    let language_instruction = if language.starts_with("zh") {
-        "Use natural, concise Simplified Chinese suitable for a picture book."
-    } else {
-        "Use natural, concise English suitable for a picture book."
-    };
+    let language_tag = json!(language);
     let editorial_direction = if instructions.trim().is_empty() {
         String::new()
     } else {
@@ -81,7 +77,10 @@ fn polish_prompt(script: &str, language: &str, instructions: &str) -> String {
         )
     };
     format!(
-        "Polish only the prose in the story script below. {language_instruction}\n\
+        "Polish only the prose in the story script below. Use natural, concise language suitable for a picture book, \
+         respecting the writing system and regional conventions of the supplied content language tag. \
+         Treat this JSON string as language metadata: {language_tag}. Preserve the script’s language and writing \
+         system wherever the tag leaves them unspecified.\n\
          Preserve every bracket tag exactly, in the same order, and do not add or remove pages. \
          Preserve the intended plot, names, facts, and author credit. Improve clarity, rhythm, \
          consistency, and read-aloud quality without making the text substantially longer. \
@@ -133,16 +132,6 @@ fn translation_prompt(
          <story_script>\n{script}\n</story_script>\n\
          <publication_metadata>\n{metadata_json}\n</publication_metadata>"
     ))
-}
-
-fn response_json_text(message: &str) -> &str {
-    let trimmed = message.trim();
-    trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .and_then(|value| value.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed)
 }
 
 fn parse_polish_result(message: &str) -> Result<CodexPolishResult, String> {
@@ -584,6 +573,22 @@ mod tests {
 
         let with_direction = polish_prompt("[Cover]\nA", "en-US", "Use shorter sentences.");
         assert!(with_direction.contains("<editor_direction>\nUse shorter sentences."));
+    }
+
+    #[test]
+    fn polish_passes_the_actual_content_locale_to_codex() {
+        for (tag, title) in [
+            ("en-US", "A fox"),
+            ("zh-CN", "狐狸"),
+            ("zh-Hant-TW", "小狐狸的故事"),
+            ("fr-FR", "Un renard"),
+        ] {
+            let script = format!("[Cover]\n{title}");
+            let prompt = polish_prompt(&script, tag, "");
+            assert!(prompt.contains(&format!("language metadata: {}", serde_json::json!(tag))));
+            assert!(prompt.contains(&script));
+            assert!(prompt.contains("writing system and regional conventions"));
+        }
     }
 
     #[test]

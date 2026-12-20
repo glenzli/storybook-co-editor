@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ProjectState } from './model';
 import {
   addProjectLanguage,
+  createProjectLanguage,
   getProjectLanguage,
   getProjectLanguageTags,
   MAX_PROJECT_LANGUAGE_TAG_LENGTH,
@@ -10,6 +11,7 @@ import {
   resolveProjectLanguageState,
   routeProjectLanguageUpdates,
   updateProjectLanguageScript,
+  updateProjectLanguage,
 } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 
@@ -83,6 +85,65 @@ describe('project content languages', () => {
     expect(getProjectLanguage(updated, 'zh-CN').inner_text_settings?.font_size).toBe(20);
     expect(resolveProjectLanguageState(updated, 'en-US').global_script).toBe('[Cover]\nThe Moon');
     expect(resolveProjectLanguageState(updated, 'en-US').publication_metadata?.language).toBe('en-US');
+  });
+
+  it('initializes only newly appearing cover text layers at independent positions', () => {
+    const titleOnly = createProjectLanguage('en-US', '[Cover]\nThe Moon');
+    const withTitle: ProjectState = { ...projectState, languages: { ...projectState.languages, 'en-US': titleOnly } };
+    const firstAuthor = updateProjectLanguageScript(withTitle, 'en-US', '[Cover]\nThe Moon\n\n[Author]\nMica')!;
+    const added = firstAuthor.languages!['en-US'];
+    expect(added.cover_text_settings).toEqual(titleOnly.cover_text_settings);
+    expect(added.author_text_settings?.offset_y).toBeGreaterThan(0);
+    expect(added.author_text_settings?.offset_y).toBeLessThan(36);
+    expect(firstAuthor.languages!['zh-CN']).toEqual(projectState.languages!['zh-CN']);
+
+    const longAuthor = updateProjectLanguage(withTitle, 'en-US', { script: '[Cover]\nThe Moon\n\n[Author]\nMica\nIllustrated by Lin' });
+    expect(longAuthor.languages!['en-US'].cover_text_settings).toEqual(titleOnly.cover_text_settings);
+    expect(longAuthor.languages!['en-US'].author_text_settings?.offset_y).toBeLessThan(0);
+
+    const authorOnly = createProjectLanguage('en-US', '[Author]\nMica');
+    const withAuthor: ProjectState = { ...projectState, languages: { ...projectState.languages, 'en-US': authorOnly } };
+    const firstTitle = updateProjectLanguageScript(withAuthor, 'en-US', '[Cover]\nThe Moon\n\n[Author]\nMica')!;
+    expect(firstTitle.languages!['en-US'].author_text_settings).toEqual(authorOnly.author_text_settings);
+    expect(firstTitle.languages!['en-US'].cover_text_settings?.offset_y).toBeLessThan(0);
+
+    const bothNew = createProjectLanguage('en-US', '[Cover]\nThe Moon\n\n[Author]\nMica');
+    expect(bothNew.cover_text_settings?.offset_y).toBeLessThan(0);
+    expect(bothNew.author_text_settings?.offset_y ?? 0).toBe(0);
+  });
+
+  it('preserves existing layer offsets, including already populated legacy covers and author layout', () => {
+    const legacy = {
+      ...createProjectLanguage('en-US'),
+      script: '[Cover]\nOld title\n\n[Author]\nOld name',
+      cover_text_settings: { font_size: 40, offset_y: 0 },
+      author_text_settings: { font_size: 16, offset_y: 0 },
+    };
+    const oldProject: ProjectState = { ...projectState, languages: { 'en-US': legacy } };
+    const changed = updateProjectLanguage(oldProject, 'en-US', { script: '[Cover]\nNew title\n\n[Author]\nNew name' });
+    expect(changed.languages!['en-US'].cover_text_settings).toEqual(legacy.cover_text_settings);
+    expect(changed.languages!['en-US'].author_text_settings).toEqual(legacy.author_text_settings);
+
+    const custom = { ...legacy, script: '[Cover]\nOld title', cover_text_settings: { font_size: 40, offset_x: 15, offset_y: -80 } };
+    const customProject: ProjectState = { ...oldProject, languages: { 'en-US': custom } };
+    const added = updateProjectLanguageScript(customProject, 'en-US', '[Cover]\nOld title\n\n[Author]\nNew name')!;
+    expect(added.languages!['en-US'].cover_text_settings).toEqual(custom.cover_text_settings);
+    expect(added.languages!['en-US'].author_text_settings).toEqual(custom.author_text_settings);
+  });
+
+  it('uses the configured multiline author spacing when initializing a newly added title', () => {
+    const authorOnly = createProjectLanguage('en-US', '[Author]\nMica\nIllustrated by Lin');
+    const withSpacing = (lineHeight: number) => {
+      const state: ProjectState = { ...projectState, languages: {
+        'en-US': { ...authorOnly, author_text_settings: { ...authorOnly.author_text_settings, line_height: lineHeight } },
+      } };
+      return updateProjectLanguageScript(state, 'en-US', '[Cover]\nThe Moon\n\n[Author]\nMica\nIllustrated by Lin')!.languages!['en-US'];
+    };
+    const close = withSpacing(1);
+    const wide = withSpacing(2.2);
+    expect(wide.cover_text_settings!.offset_y!).toBeLessThan(close.cover_text_settings!.offset_y!);
+    expect(wide.author_text_settings?.line_height).toBe(2.2);
+    expect(wide.author_text_settings?.offset_y ?? 0).toBe(0);
   });
 
   it('renames the default edition and its publication language without changing shared project fields', () => {

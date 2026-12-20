@@ -56,6 +56,10 @@ export function getDefaultBackdropTint(textColor: string, kind: 'wash' | 'panel'
   return kind === 'wash' ? '#12202e' : '#000000';
 }
 
+export function getDefaultNaturalBackdropTint(textColor: string): string {
+  return getTextBrightness(textColor) < 128 ? '#f9f3e9' : '#302820';
+}
+
 function tintedRgba(tint: string, alpha: number): string {
   const rgb = tint.slice(1).match(/../g)!.map(value => parseInt(value, 16));
   return `rgba(${rgb.join(',')},${alpha.toFixed(3)})`;
@@ -137,14 +141,20 @@ export function normalizeEffects(effects: TextEffects): TextEffects {
     seed: Math.floor(finite(effects.seed, 1, 0, 4294967295)),
     roughness: finite(effects.roughness, 35), feather: finite(effects.feather, DEFAULT_WASH_FEATHER),
     color: /^#[\da-f]{6}$/i.test(effects.color || '') ? effects.color : undefined,
+    ...(effects.wash_style === 'soft' ? { wash_style: effects.wash_style } : {}),
   };
 }
 
-export function effectsFromMode(mode: TextReadabilityMode, strength: number): TextEffects {
+export function effectsFromLegacyMode(mode: TextReadabilityMode, strength: number): TextEffects {
   strength = Math.max(mode === 'wash' ? 0 : 20, normalizeTextReadabilityStrength(strength));
   return normalizeEffects({ outline: mode === 'outline' ? strength : 0,
     halo: mode === 'halo' ? strength : 0, backdrop: mode === 'wash' || mode === 'panel' ? mode : 'none',
     strength, seed: 1, roughness: 35, feather: DEFAULT_WASH_FEATHER });
+}
+
+export function effectsFromMode(mode: TextReadabilityMode, strength: number): TextEffects {
+  const effects = effectsFromLegacyMode(mode, strength);
+  return mode === 'wash' ? { ...effects, wash_style: 'soft', roughness: 0 } : effects;
 }
 
 function compositePaint(raw: TextEffects, color: string, fontSize: number): StoryTextReadabilityPaint {
@@ -152,7 +162,13 @@ function compositePaint(raw: TextEffects, color: string, fontSize: number): Stor
   const paint = getStoryTextReadabilityPaint(effects.backdrop === 'none' ? 'none' : effects.backdrop, color, fontSize, effects.strength);
   if (effects.outline > 0) paint.stroke = getStoryTextReadabilityPaint('outline', color, fontSize, effects.outline).stroke;
   if (effects.halo > 0) paint.shadow = getStoryTextReadabilityPaint('halo', color, fontSize, effects.halo).shadow;
-  if (paint.backdrop) {
+  if (paint.backdrop?.kind === 'wash' && effects.wash_style === 'soft') {
+    paint.backdrop.color = tintedRgba(effects.color ?? getDefaultNaturalBackdropTint(color), effects.strength / 100);
+    paint.backdrop.paddingX = fontSize * 1.04;
+    paint.backdrop.paddingY = fontSize * 0.68;
+    paint.backdrop.radius = fontSize * 1.15;
+    paint.backdrop.feather = fontSize * (0.35 + effects.feather * 0.00525);
+  } else if (paint.backdrop) {
     if (effects.backdrop === 'wash') paint.backdrop.feather = washFeather(fontSize, effects.feather);
     if (effects.color) {
       const alpha = effects.backdrop === 'wash'
@@ -162,6 +178,19 @@ function compositePaint(raw: TextEffects, color: string, fontSize: number): Stor
     }
   }
   return paint;
+}
+
+export function createSoftWashPath(x: number, y: number, width: number, height: number, radius: number): string {
+  const right = x + width;
+  const bottom = y + height;
+  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+  return [
+    `M ${x + r} ${y}`,
+    `H ${right - r} Q ${right} ${y} ${right} ${y + r}`,
+    `V ${bottom - r} Q ${right} ${bottom} ${right - r} ${bottom}`,
+    `H ${x + r} Q ${x} ${bottom} ${x} ${bottom - r}`,
+    `V ${y + r} Q ${x} ${y} ${x + r} ${y} Z`,
+  ].join(' ');
 }
 
 /** A paragraph-wide wet edge, with a slow taper instead of separate shapes around each line. */

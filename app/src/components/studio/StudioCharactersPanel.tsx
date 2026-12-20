@@ -1,4 +1,4 @@
-import { ImagePlus, Pencil, Plus, UserRound, X } from 'lucide-react';
+import { ImagePlus, Pencil, Plus, Sparkles, UserRound, X, ZoomIn } from 'lucide-react';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sameProjectValue } from '../../project/history';
@@ -6,7 +6,9 @@ import type { StoryCharacter } from '../../project/model';
 import {
   isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS,
 } from '../../project/storyboard';
+import { StudioImageZoomDialog } from './StudioPanels';
 import { studioImageUrl } from './studioRequests';
+import type { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import type { useStudioMaterials } from './useStudioMaterials';
 
 interface CharacterDraft {
@@ -14,13 +16,64 @@ interface CharacterDraft {
   value: StoryCharacter;
 }
 
-export function StudioCharactersPanel({ characters, active, canExtract, materials, save }: {
+type CharacterDesignReview = Pick<ReturnType<typeof useStudioCharacterDesign>, 'candidates' | 'adopt' | 'discard'>;
+
+function StudioCharacterCandidate({ candidate, adopt, discard }: {
+  candidate: CharacterDesignReview['candidates'][number];
+  adopt: CharacterDesignReview['adopt'];
+  discard: CharacterDesignReview['discard'];
+}) {
+  const { t } = useTranslation();
+  const heading = useId();
+  const [preview, setPreview] = useState<'loading' | 'loaded' | 'failed'>('loading');
+  const [attempt, setAttempt] = useState(0);
+  const [zoomed, setZoomed] = useState(false);
+  const { design } = candidate.target;
+  const label = t(design.layout === 'front-side-back' ? 'studio.characterDesignThreeViewPreview' : 'studio.characterDesignPreview',
+    { name: candidate.name });
+  const src = studioImageUrl(candidate.image, true);
+
+  return (
+    <li className="studio-character-candidate" data-studio-character-candidate={candidate.id}
+      data-studio-character-candidate-name={candidate.name}>
+      <h3 id={heading}>{candidate.name}<span>{t('studio.characterDesignCandidate')}</span></h3>
+      {design.description && <p className="studio-help studio-character-design-description">{design.description}</p>}
+      {preview === 'failed' ? <div className="studio-actions">
+        <p className="studio-error-text" role="alert">{t('studio.candidateLoadFailed')}</p>
+        <button type="button" className="studio-button" onClick={() => {
+          setPreview('loading');
+          setAttempt(current => current + 1);
+        }}>{t('studio.retry')}</button>
+      </div> : <figure className="studio-reference-preview">
+        <button type="button" className="studio-artwork-zoom" aria-label={t('studio.enlargeImage', { image: label })}
+          disabled={preview !== 'loaded'} onClick={() => setZoomed(true)}>
+          <img key={attempt} src={src} loading="lazy" alt="" onLoad={() => setPreview('loaded')} onError={() => setPreview('failed')} />
+          <span className="studio-zoom-icon"><ZoomIn size={15} aria-hidden="true" /></span>
+        </button>
+      </figure>}
+      {zoomed && <StudioImageZoomDialog src={src} label={label} onClose={() => setZoomed(false)} />}
+      {candidate.error && <p className="studio-error-text" role="alert">{candidate.error}</p>}
+      <div className="studio-actions" role="group" aria-labelledby={heading}>
+        <button type="button" className="studio-button" disabled={candidate.adopting}
+          data-studio-discard-character-design onClick={() => discard(candidate.id)}>{t('studio.discardCharacterDesign')}</button>
+        <button type="button" className="studio-button studio-button--primary" disabled={candidate.adopting || preview !== 'loaded'}
+          data-studio-adopt-character-design onClick={() => void adopt(candidate.id)}>
+          {t(candidate.adopting ? 'studio.adoptingCharacterDesign' : 'studio.adoptCharacterDesign')}
+        </button>
+      </div>
+    </li>
+  );
+}
+
+export function StudioCharactersPanel({ characters, active, canExtract, canDesign, requestDesign, materials, save, candidates, adopt, discard }: {
   characters: StoryCharacter[];
   active: boolean;
   canExtract: boolean;
+  canDesign: boolean;
+  requestDesign: (character?: StoryCharacter) => void;
   materials: Pick<ReturnType<typeof useStudioMaterials>, 'chooseCharacterReference' | 'loading'>;
   save: (characters: StoryCharacter[]) => boolean;
-}) {
+} & CharacterDesignReview) {
   const { t } = useTranslation();
   const id = useId();
   const [draft, setDraft] = useState<CharacterDraft | null>(null);
@@ -63,6 +116,9 @@ export function StudioCharactersPanel({ characters, active, canExtract, material
 
   return (
     <section className="studio-characters" aria-label={t('studio.characters')} data-studio-characters>
+      {candidates.length > 0 && <ul className="studio-character-list">
+        {candidates.map(candidate => <StudioCharacterCandidate key={candidate.id} candidate={candidate} adopt={adopt} discard={discard} />)}
+      </ul>}
       {draft ? (
         <form className="studio-field studio-character-editor" data-studio-character-form
           onSubmit={event => {
@@ -115,17 +171,19 @@ export function StudioCharactersPanel({ characters, active, canExtract, material
         </form>
       ) : (
         <>
-          {!characters.length && <p className="studio-help">
+          {!characters.length && !candidates.length && <p className="studio-help">
             {t(canExtract ? 'studio.charactersFromChat' : 'studio.charactersEmpty')}
           </p>}
           <div className="studio-actions">
+            {canDesign && <button type="button" className="studio-button studio-button--primary" data-studio-design-new-character
+              disabled={full} onClick={() => requestDesign()}><Sparkles size={15} aria-hidden="true" />{t('studio.designNewCharacter')}</button>}
             <button ref={addButton} type="button" className="studio-button" disabled={full} onClick={() => begin(null)}>
               <Plus size={15} aria-hidden="true" />{t('studio.addCharacter')}
             </button>
             {full && <p className="studio-help">{t('studio.charactersFull', { count: MAX_STORY_CHARACTERS })}</p>}
           </div>
           {characters.length > 0 && <ul className="studio-character-list" ref={list}>
-            {characters.map(character => <li key={character.id}>
+            {characters.map(character => <li key={character.id} className="studio-character-card-row">
               <button type="button" className="studio-character-card" data-character-id={character.id}
                 aria-label={t('studio.editCharacter', { name: character.name })} onClick={() => begin(character)}>
                 <span className="studio-character-thumb">{character.reference
@@ -137,6 +195,9 @@ export function StudioCharactersPanel({ characters, active, canExtract, material
                 </span>
                 <Pencil size={14} aria-hidden="true" />
               </button>
+              {canDesign && <button type="button" className="studio-button studio-character-design-button" data-studio-design-character={character.id}
+                aria-label={t('studio.designCharacter', { name: character.name })} title={t('studio.designCharacter', { name: character.name })}
+                onClick={() => requestDesign(character)}><Sparkles size={14} aria-hidden="true" />{t('studio.designCharacterShort')}</button>}
             </li>)}
           </ul>}
         </>

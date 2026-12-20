@@ -1,7 +1,20 @@
+use crate::codex_image_edit::prepare_chat_reference_images;
+use crate::editor_tools::{self, EditorToolCall};
 use crate::project_manager::ProjectManager;
+use crate::project_model::ProjectState;
 use crate::project_operations;
-use crate::storyboard_assets::preview_png;
-use crate::storybook_editor_bridge::{live_editor_request, EditorRequestKind};
+use crate::project_storage;
+use crate::storyboard_assets::{
+    chat_page_sources, preview_png, reference_path, style_page_sources, validate_attachment_names,
+    MAX_SOURCE_UNITS,
+};
+use crate::storyboard_chat::{
+    annotate_editor_page_facts, project_can_paginate, resolve_tool_plan_for_mcp,
+};
+use crate::storyboard_jobs::valid_id;
+use crate::storybook_editor_bridge::{
+    live_editor_request, live_studio_tool_request, EditorRequestKind, StudioToolPayload,
+};
 use axum::{
     body::Body,
     extract::State,
@@ -13,13 +26,13 @@ use axum::{
 use rand::RngCore;
 use rmcp::{
     handler::server::{
-        tool::ToolRouter,
+        tool::{ToolRoute, ToolRouter},
         wrapper::{Json, Parameters},
     },
     model::{
         CallToolResult, ContentBlock, Implementation, ListResourcesResult, PaginatedRequestParams,
         ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents,
-        ServerCapabilities, ServerInfo,
+        ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
     },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler,
 };
@@ -30,9 +43,10 @@ use rmcp::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     future::{ready, Future},
     io::Write,
@@ -104,6 +118,112 @@ impl McpTokenState {
 struct StorybookMcp {
     app: AppHandle,
     tool_router: ToolRouter<Self>,
+    read_evidence: Arc<Mutex<PageReadEvidence>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolScope {
+    workspace_id: String,
+    revision: String,
+    language: String,
+}
+
+impl ToolScope {
+    fn new(workspace_id: String, revision: String, language: String) -> Result<Self, String> {
+        if !valid_id(&workspace_id, 128) {
+            return Err("PROJECT_CHANGED".to_string());
+        }
+        if revision.is_empty() || revision.len() > 128 || revision.contains('\0') {
+            return Err("STORYBOOK_EDITOR_REVISION_REQUIRED".to_string());
+        }
+        if !valid_id(&language, 80) {
+            return Err("STORYBOOK_EDITOR_LANGUAGE_REQUIRED".to_string());
+        }
+        Ok(Self {
+            workspace_id,
+            revision,
+            language,
+        })
+    }
+
+    fn take(args: &mut Map<String, Value>) -> Result<Self, String> {
+        let mut take = |key: &str, error: &str| {
+            args.remove(key)
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .ok_or_else(|| error.to_owned())
+        };
+        Self::new(
+            take("workspace_id", "PROJECT_CHANGED")?,
+            take(
+                "expected_last_modified",
+                "STORYBOOK_EDITOR_REVISION_REQUIRED",
+            )?,
+            take("language", "STORYBOOK_EDITOR_LANGUAGE_REQUIRED")?,
+        )
+    }
+
+    fn verify(&self, context: &Value) -> Result<(), String> {
+        if context["workspaceId"].as_str() != Some(self.workspace_id.as_str()) {
+            return Err("PROJECT_CHANGED".to_string());
+        }
+        if context["lastModified"].as_str() != Some(self.revision.as_str()) {
+            return Err("STALE_PROJECT_STATE".to_string());
+        }
+        if context["language"].as_str() != Some(self.language.as_str()) {
+            return Err("STORYBOOK_EDITOR_LANGUAGE_CHANGED".to_string());
+        }
+        Ok(())
+    }
+
+    fn from_context(context: &Value) -> Result<Self, String> {
+        Self::new(
+            context["workspaceId"]
+                .as_str()
+                .ok_or("STORYBOOK_EDITOR_REPLY_INVALID")?
+                .to_owned(),
+            context["lastModified"]
+                .as_str()
+                .ok_or("STORYBOOK_EDITOR_REPLY_INVALID")?
+                .to_owned(),
+            context["language"]
+                .as_str()
+                .ok_or("STORYBOOK_EDITOR_REPLY_INVALID")?
+                .to_owned(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct PageReadEvidence {
+    scope: Option<ToolScope>,
+    originals: HashSet<String>,
+    previews: HashSet<String>,
+}
+
+impl PageReadEvidence {
+    fn record(&mut self, scope: &ToolScope, ids: &[String], rendered: bool) {
+        if self.scope.as_ref() != Some(scope) {
+            self.scope = Some(scope.clone());
+            self.originals.clear();
+            self.previews.clear();
+        }
+        let set = if rendered {
+            &mut self.previews
+        } else {
+            &mut self.originals
+        };
+        set.extend(ids.iter().cloned());
+    }
+
+    fn for_scope(&self, scope: &ToolScope) -> (Vec<String>, Vec<String>) {
+        if self.scope.as_ref() != Some(scope) {
+            return (vec![], vec![]);
+        }
+        (
+            self.originals.iter().cloned().collect(),
+            self.previews.iter().cloned().collect(),
+        )
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -169,7 +289,7 @@ struct EditorEditInput {
     expected_last_modified: String,
     /// The active language returned by get_editor_context.
     language: String,
-    /// Editor actions with type paginate, edit, style, illustrate, or select. Use pageId from the context.
+    /// Editor actions with type paginate, edit, style, illustrate, or select. Use pageId from the context and use edit for reversible page typography and image adjustments.
     actions: Vec<Value>,
 }
 
@@ -212,42 +332,388 @@ fn tool_error(error: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error)])
 }
 
+fn shared_mcp_tool(specification: Value) -> Tool {
+    let name = specification["name"].as_str().expect("catalog tool name");
+    let mut description = specification["description"]
+        .as_str()
+        .expect("catalog description")
+        .to_owned();
+    let mut schema = specification["inputSchema"].clone();
+    let read_only = editor_tools::is_read_tool(name);
+    if name != "get_editor_context" {
+        description.push_str(
+            " Pass workspace_id, expected_last_modified and language from get_editor_context.",
+        );
+        for (key, field) in [
+            ("workspace_id", "The workspaceId from get_editor_context."),
+            (
+                "expected_last_modified",
+                "The lastModified from get_editor_context.",
+            ),
+            (
+                "language",
+                "The active content language from get_editor_context.",
+            ),
+        ] {
+            schema["properties"][key] = json!({"type":"string","description":field});
+            schema["required"]
+                .as_array_mut()
+                .expect("catalog required fields")
+                .push(json!(key));
+        }
+        if !read_only {
+            let mut attachments = editor_tools::attachment_filenames_schema();
+            attachments["description"] = json!("Explicit one-time workspace reference asset filenames for this operation, when applicable.");
+            schema["properties"]["attachments"] = attachments;
+        }
+    }
+    let destructive = matches!(
+        name,
+        "edit_pages"
+            | "edit_cover"
+            | "generate_page"
+            | "edit_character"
+            | "extract_characters"
+            | "set_style"
+            | "save_style_references"
+    );
+    let annotations = ToolAnnotations::from_raw(
+        None,
+        Some(read_only),
+        Some(destructive),
+        Some(read_only),
+        Some(false),
+    );
+    let mut tool = Tool::new(
+        name.to_owned(),
+        description,
+        schema.as_object().expect("catalog input schema").clone(),
+    )
+    .with_annotations(annotations);
+    if name != "get_page_images" {
+        tool = tool.with_raw_output_schema(Arc::new(
+            json!({"type":"object"}).as_object().unwrap().clone(),
+        ));
+    }
+    tool
+}
+
+fn context_page<'a>(context: &'a Value, id: &str) -> Option<&'a Value> {
+    context["pages"]
+        .as_array()?
+        .iter()
+        .find(|page| page["id"].as_str() == Some(id))
+}
+
+fn can_read_context_page_image(context: &Value, id: &str, rendered: bool) -> bool {
+    valid_id(id, 96)
+        && context_page(context, id).is_some_and(|page| rendered || page["hasImage"] == true)
+}
+
+fn filtered_context(mut context: Value, page_ids: Option<Vec<String>>) -> Result<Value, String> {
+    if let Some(ids) = page_ids {
+        let pages = ids
+            .iter()
+            .map(|id| {
+                context_page(&context, id)
+                    .cloned()
+                    .ok_or("STORYBOARD_PAGE_INVALID".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        context["pages"] = json!(pages);
+        if let Some(fields) = context.as_object_mut() {
+            fields.remove("draftStoryboard");
+        }
+    }
+    Ok(context)
+}
+
+impl StorybookMcp {
+    fn catalog_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        for specification in editor_tools::tool_specs() {
+            let attr = shared_mcp_tool(specification);
+            router.add_route(ToolRoute::new_dyn(attr, |context| {
+                let service: &StorybookMcp = context.service;
+                let name = context.name.into_owned();
+                let arguments = context.arguments.unwrap_or_default();
+                Box::pin(async move {
+                    Ok(service
+                        .call_shared_tool(&name, arguments)
+                        .await
+                        .unwrap_or_else(tool_error))
+                })
+            }));
+        }
+        router
+    }
+
+    async fn current_context(
+        &self,
+        scope: Option<&ToolScope>,
+    ) -> Result<(Value, ProjectState), String> {
+        let mut context = Value::Object(
+            live_editor_request(
+                &self.app,
+                EditorRequestKind::Context,
+                scope.map(|scope| scope.workspace_id.as_str()),
+                scope.map(|scope| scope.revision.as_str()),
+                scope.map(|scope| scope.language.as_str()),
+                None,
+            )
+            .await?,
+        );
+        if let Some(scope) = scope {
+            scope.verify(&context)?;
+        }
+        let captured_scope = ToolScope::from_context(&context)?;
+        let state = self.checked_project_state(&captured_scope)?;
+        annotate_editor_page_facts(&state, &mut context)?;
+        Ok((context, state))
+    }
+
+    fn checked_project_state(&self, scope: &ToolScope) -> Result<ProjectState, String> {
+        let snapshot = project_operations::active_project_from_app(&self.app)?;
+        if snapshot.workspace_id != scope.workspace_id {
+            return Err("PROJECT_CHANGED".to_string());
+        }
+        if snapshot.state.last_modified != scope.revision {
+            return Err("STALE_PROJECT_STATE".to_string());
+        }
+        Ok(snapshot.state)
+    }
+
+    fn record_page_reads(
+        &self,
+        scope: &ToolScope,
+        ids: &[String],
+        rendered: bool,
+    ) -> Result<(), String> {
+        self.read_evidence
+            .lock()
+            .map_err(|_| "STORYBOOK_EDITOR_UNAVAILABLE")?
+            .record(scope, ids, rendered);
+        Ok(())
+    }
+
+    async fn rendered_page(&self, scope: &ToolScope, id: &str) -> Result<ContentBlock, String> {
+        let result = live_editor_request(
+            &self.app,
+            EditorRequestKind::Preview,
+            Some(&scope.workspace_id),
+            Some(&scope.revision),
+            Some(&scope.language),
+            Some(id),
+        )
+        .await?;
+        let url = result
+            .get("dataUrl")
+            .and_then(Value::as_str)
+            .ok_or("STORYBOARD_PREVIEW_INVALID")?;
+        Ok(ContentBlock::image(preview_png(url)?, "image/png"))
+    }
+
+    async fn read_page_images(
+        &self,
+        scope: &ToolScope,
+        context: &Value,
+        ids: &[String],
+        rendered: bool,
+    ) -> Result<Vec<ContentBlock>, String> {
+        if ids
+            .iter()
+            .any(|id| !can_read_context_page_image(context, id, rendered))
+        {
+            return Err("STORYBOARD_PAGE_INVALID".to_string());
+        }
+        let mut images = Vec::new();
+        if rendered {
+            for id in ids {
+                images.push(ContentBlock::text(format!(
+                    "Rendered page preview including editor layout. Page ID: {id}"
+                )));
+                images.push(self.rendered_page(scope, id).await?);
+            }
+        } else {
+            let workspace =
+                project_storage::get_workspace_dir_for_active(&self.app, &scope.workspace_id)?;
+            let revision = scope.revision.clone();
+            let language = scope.language.clone();
+            let page_ids = ids.to_vec();
+            let items: Vec<Value> = tauri::async_runtime::spawn_blocking(move || {
+                let filenames = chat_page_sources(&workspace, &revision, &language, &page_ids)?;
+                let mut originals = Vec::new();
+                for (id, filename) in page_ids.into_iter().zip(filenames) {
+                    // An individually labeled original preserves its own normalized crop coordinates.
+                    originals.extend(prepare_chat_reference_images(
+                        &workspace,
+                        &[],
+                        &[(id, filename)],
+                    )?);
+                }
+                Ok::<_, String>(originals)
+            })
+            .await
+            .map_err(|_| "STORYBOARD_REFERENCE_INVALID")??;
+            for item in items {
+                match item["type"].as_str() {
+                    Some("text") => images.push(ContentBlock::text(
+                        item["text"]
+                            .as_str()
+                            .ok_or("STORYBOARD_REFERENCE_INVALID")?,
+                    )),
+                    Some("image") => {
+                        let png = item["url"]
+                            .as_str()
+                            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                            .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+                        images.push(ContentBlock::image(png, "image/png"));
+                    }
+                    _ => return Err("STORYBOARD_REFERENCE_INVALID".to_string()),
+                }
+            }
+            self.checked_project_state(scope)?;
+        }
+        self.record_page_reads(scope, ids, rendered)?;
+        Ok(images)
+    }
+
+    fn read_manuscript(scope: &ToolScope, state: &ProjectState) -> Result<Value, String> {
+        let manuscript = state
+            .storyboard
+            .as_ref()
+            .map(|board| board.source.as_str())
+            .filter(|text| !text.is_empty());
+        if manuscript.is_some_and(|text| {
+            text.contains('\0') || text.encode_utf16().count() > MAX_SOURCE_UNITS
+        }) {
+            return Err("STORYBOARD_SOURCE_TOO_LARGE".to_string());
+        }
+        Ok(
+            json!({"workspaceId":scope.workspace_id,"lastModified":scope.revision,"language":scope.language,"manuscript":manuscript}),
+        )
+    }
+
+    async fn execute_plan(
+        &self,
+        scope: &ToolScope,
+        context: &Value,
+        state: &ProjectState,
+        plan: Value,
+        mut attachments: Vec<String>,
+    ) -> Result<Map<String, Value>, String> {
+        let workspace =
+            project_storage::get_workspace_dir_for_active(&self.app, &scope.workspace_id)?;
+        if let Some(references) = plan.get("styleReferences").or_else(|| {
+            plan.get("styleDesign")
+                .and_then(|design| design.get("references"))
+        }) {
+            let selected = references["attachmentFilenames"]
+                .as_array()
+                .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+            for filename in selected {
+                let filename = filename.as_str().ok_or("STORYBOARD_REFERENCE_INVALID")?;
+                if !attachments.iter().any(|existing| existing == filename) {
+                    attachments.push(filename.to_owned());
+                }
+            }
+            let page_ids: Vec<String> = serde_json::from_value(references["pageIds"].clone())
+                .map_err(|_| "STORYBOARD_REFERENCE_INVALID")?;
+            style_page_sources(&workspace, &scope.revision, &scope.language, &page_ids)?;
+        }
+        validate_attachment_names(&attachments)?;
+        for filename in &attachments {
+            reference_path(&workspace, filename)?;
+        }
+        let (originals, previews) = self
+            .read_evidence
+            .lock()
+            .map_err(|_| "STORYBOOK_EDITOR_UNAVAILABLE")?
+            .for_scope(scope);
+        let validated = resolve_tool_plan_for_mcp(
+            plan,
+            context,
+            &originals,
+            &previews,
+            &attachments,
+            project_can_paginate(state, context),
+        )?;
+        live_studio_tool_request(
+            &self.app,
+            &scope.workspace_id,
+            &scope.revision,
+            &scope.language,
+            StudioToolPayload {
+                plan: &validated,
+                attachments: (!attachments.is_empty()).then_some(attachments.as_slice()),
+                source: None,
+                message: None,
+                target: None,
+                page_feedback: None,
+            },
+        )
+        .await
+    }
+
+    async fn call_shared_tool(
+        &self,
+        name: &str,
+        mut arguments: Map<String, Value>,
+    ) -> Result<CallToolResult, String> {
+        if name == "get_editor_context" {
+            let EditorToolCall::Context { page_ids } =
+                editor_tools::parse_tool_call(name, &Value::Object(arguments))?
+            else {
+                return Err("STUDIO_TOOL_UNKNOWN".to_string());
+            };
+            let (mut context, state) = self.current_context(None).await?;
+            context["canPaginate"] = json!(project_can_paginate(&state, &context));
+            context["storedManuscriptAvailable"] = json!(state
+                .storyboard
+                .as_ref()
+                .is_some_and(|board| !board.source.is_empty()));
+            return Ok(CallToolResult::structured(filtered_context(
+                context, page_ids,
+            )?));
+        }
+        let scope = ToolScope::take(&mut arguments)?;
+        let attachments = if !editor_tools::is_read_tool(name) {
+            arguments
+                .remove("attachments")
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|_| "STORYBOARD_REFERENCE_INVALID")?
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let call = editor_tools::parse_tool_call(name, &Value::Object(arguments))?;
+        let (context, state) = self.current_context(Some(&scope)).await?;
+        match call {
+            EditorToolCall::PageImages { page_ids, rendered } => Ok(CallToolResult::success(
+                self.read_page_images(&scope, &context, &page_ids, rendered)
+                    .await?,
+            )),
+            EditorToolCall::Manuscript => Ok(CallToolResult::structured(Self::read_manuscript(
+                &scope, &state,
+            )?)),
+            EditorToolCall::Plan(plan) => Ok(CallToolResult::structured(Value::Object(
+                self.execute_plan(&scope, &context, &state, plan, attachments)
+                    .await?,
+            ))),
+            EditorToolCall::Context { .. } => Err("STUDIO_TOOL_UNKNOWN".to_string()),
+        }
+    }
+}
+
 #[tool_router]
 impl StorybookMcp {
     fn new(app: AppHandle) -> Self {
         Self {
             app,
-            tool_router: Self::tool_router(),
+            tool_router: Self::catalog_router(),
+            read_evidence: Arc::new(Mutex::new(PageReadEvidence::default())),
         }
-    }
-
-    #[tool(
-        name = "get_editor_context",
-        description = "Read the live Storybook editor canvas, including unsaved edits, active language, selected page, stable page ids, page content and styles. Use workspaceId and lastModified in subsequent calls.",
-        annotations(
-            title = "Get editor context",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn get_editor_context(
-        &self,
-        Parameters(_input): Parameters<EmptyInput>,
-    ) -> Result<Json<Map<String, Value>>, CallToolResult> {
-        live_editor_request(
-            &self.app,
-            EditorRequestKind::Context,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .map(Json)
-        .map_err(tool_error)
     }
 
     #[tool(
@@ -265,38 +731,33 @@ impl StorybookMcp {
         &self,
         Parameters(input): Parameters<EditorPreviewInput>,
     ) -> Result<CallToolResult, CallToolResult> {
-        if input
+        let scope = ToolScope::new(
+            input.workspace_id,
+            input.expected_last_modified,
+            input.language,
+        )
+        .map_err(tool_error)?;
+        let (context, _) = self
+            .current_context(Some(&scope))
+            .await
+            .map_err(tool_error)?;
+        let id = input
             .page_id
             .as_deref()
-            .is_some_and(|id| !crate::storyboard_jobs::valid_id(id, 96))
-        {
+            .or_else(|| context["selectedPageId"].as_str())
+            .ok_or_else(|| tool_error("STUDIO_NO_PAGE_SELECTED".to_string()))?;
+        if !valid_id(id, 96) || context_page(&context, id).is_none() {
             return Err(tool_error("STORYBOARD_PAGE_INVALID".to_string()));
         }
-        let result = live_editor_request(
-            &self.app,
-            EditorRequestKind::Preview,
-            Some(&input.workspace_id),
-            Some(&input.expected_last_modified),
-            Some(&input.language),
-            input.page_id.as_deref(),
-            None,
-        )
-        .await
-        .map_err(tool_error)?;
-        let url = result
-            .get("dataUrl")
-            .and_then(Value::as_str)
-            .ok_or_else(|| tool_error("STORYBOARD_PREVIEW_INVALID".to_string()))?;
-        let png = preview_png(url).map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![ContentBlock::image(
-            png,
-            "image/png",
-        )]))
+        let image = self.rendered_page(&scope, id).await.map_err(tool_error)?;
+        self.record_page_reads(&scope, &[id.to_owned()], true)
+            .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![image]))
     }
 
     #[tool(
         name = "edit_storybook",
-        description = "Apply a bounded batch to the live editor at the workspace and revision returned by get_editor_context. Actions: paginate (cover, author, title string or null, pages of text and scene); edit (pageId with optional text, scene, offsetX, offsetY, color, readability, strength, maxWidth, brightness, exposure, temperature, scale); style (style); illustrate (pageId, instructions); select (pageId). Use page IDs from the live context and request illustration only with user direction.",
+        description = "Compatibility alias for the canonical editor tools. Submit the old flat actions array: paginate, edit, style, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage), revision checks and review-first execution apply. Submit at most one illustration request; pagination and illustrations stage for review. New callers can use edit_pages, set_style, paginate, generate_page and show_target directly.",
         annotations(
             title = "Edit storybook",
             read_only_hint = false,
@@ -309,30 +770,21 @@ impl StorybookMcp {
         &self,
         Parameters(input): Parameters<EditorEditInput>,
     ) -> Result<Json<Map<String, Value>>, CallToolResult> {
-        if input.actions.is_empty()
-            || input.actions.len() > 120
-            || serde_json::to_vec(&input.actions).map_or(true, |value| value.len() > 1_536_000)
-            || input.actions.iter().any(|action| {
-                !matches!(
-                    action.get("type").and_then(Value::as_str),
-                    Some("paginate" | "edit" | "style" | "illustrate" | "select")
-                )
-            })
-        {
-            return Err(tool_error("STUDIO_INVALID_BATCH".to_string()));
-        }
-        live_editor_request(
-            &self.app,
-            EditorRequestKind::Edit,
-            Some(&input.workspace_id),
-            Some(&input.expected_last_modified),
-            Some(&input.language),
-            None,
-            Some(&input.actions),
+        let plan = editor_tools::parse_legacy_batch(&input.actions).map_err(tool_error)?;
+        let scope = ToolScope::new(
+            input.workspace_id,
+            input.expected_last_modified,
+            input.language,
         )
-        .await
-        .map(Json)
-        .map_err(tool_error)
+        .map_err(tool_error)?;
+        let (context, state) = self
+            .current_context(Some(&scope))
+            .await
+            .map_err(tool_error)?;
+        self.execute_plan(&scope, &context, &state, plan, vec![])
+            .await
+            .map(Json)
+            .map_err(tool_error)
     }
 
     #[tool(
@@ -461,13 +913,22 @@ impl StorybookMcp {
             .state
             .page_text_override(Some(&language), input.page_index)
             .map_err(tool_error)?;
+        let shared = snapshot
+            .state
+            .language(Some(&language))
+            .map(|language| &language.inner_text_settings)
+            .or(snapshot.state.inner_text_settings.as_ref());
 
         Ok(Json(PageLayoutOutput {
             language,
             page_index: input.page_index,
             image_filename,
-            offset_x: page_override.offset_x,
-            offset_y: page_override.offset_y,
+            offset_x: page_override
+                .offset_x
+                .unwrap_or_else(|| shared.map_or(0.0, |settings| settings.offset_x)),
+            offset_y: page_override
+                .offset_y
+                .unwrap_or_else(|| shared.map_or(0.0, |settings| settings.offset_y)),
             text_color: page_override.text_color,
             last_modified: snapshot.state.last_modified,
         }))
@@ -522,7 +983,7 @@ impl ServerHandler for StorybookMcp {
                 .with_description("Local tools for reading and editing the active storybook project."),
         )
         .with_instructions(
-            "Use get_editor_context for current editor content and stable page ids. Pass the returned workspaceId, lastModified, and language to preview_editor_page or edit_storybook. Read again after a conflict. Use the legacy tools when you need the saved project script or legacy page layout.",
+            "Use get_editor_context for current editor content, pending candidates and stable IDs. Pass its workspaceId, lastModified and language as workspace_id, expected_last_modified and language to the other canonical tools. Use get_page_images and get_manuscript for needed visual or source context. Editor tools return an application, review, queue, navigation or clarification receipt; a queued image has not been generated yet. Read again after a conflict. Legacy tools remain available as compatibility interfaces.",
         )
     }
 
@@ -735,18 +1196,191 @@ pub fn rotate_mcp_access_token(app: AppHandle) -> Result<McpConnectionInfo, Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        generate_access_token, is_valid_token, write_token_atomically, McpTokenState, MCP_ENDPOINT,
-        TOKEN_FILENAME,
+        can_read_context_page_image, editor_tools, filtered_context, generate_access_token,
+        is_valid_token, write_token_atomically, McpTokenState, PageReadEvidence, ToolScope,
+        MCP_ENDPOINT, TOKEN_FILENAME,
     };
+    use serde_json::{json, Value};
 
     #[test]
     fn live_editor_tools_register_object_output_schemas() {
-        let tools = super::StorybookMcp::tool_router().list_all();
+        let tools = super::StorybookMcp::catalog_router().list_all();
         for name in ["get_editor_context", "edit_storybook"] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object");
         }
         assert!(tools.iter().any(|tool| tool.name == "preview_editor_page"));
+        let edit = tools
+            .iter()
+            .find(|tool| tool.name == "edit_storybook")
+            .unwrap();
+        let description = edit.description.as_deref().unwrap();
+        for field in [
+            "textLayer",
+            "bodyDefault",
+            "fontFamily",
+            "backdropFeather",
+            "imageOffsetX/Y",
+            "resetImage",
+        ] {
+            assert!(description.contains(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn external_tools_have_exact_dynamic_catalog_arguments_plus_transport_scope() {
+        let tools = super::StorybookMcp::catalog_router().list_all();
+        for spec in editor_tools::tool_specs() {
+            let name = spec["name"].as_str().unwrap();
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            let mut schema = tool.schema_as_json_value();
+            if name == "get_editor_context" {
+                assert_eq!(schema["properties"]["pageIds"]["minItems"], 0);
+                assert!(!schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("pageIds")));
+            } else {
+                for key in ["workspace_id", "expected_last_modified", "language"] {
+                    assert!(schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .is_some());
+                    let required = schema["required"].as_array_mut().unwrap();
+                    assert!(required.contains(&json!(key)));
+                    required.retain(|value| value != key);
+                }
+                let attachments = schema["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("attachments");
+                assert_eq!(attachments.is_some(), !editor_tools::is_read_tool(name));
+            }
+            assert_eq!(schema, spec["inputSchema"], "{name}");
+        }
+        assert!(tools.iter().any(|tool| tool.name == "edit_storybook"));
+        assert!(tools.iter().any(|tool| tool.name == "preview_editor_page"));
+    }
+
+    #[test]
+    fn scope_and_image_provenance_are_revision_language_and_workspace_bound() {
+        let mut args = json!({"workspace_id":"book","expected_last_modified":"revision-1","language":"zh-CN","pageIds":["page-2"]}).as_object().unwrap().clone();
+        let scope = ToolScope::take(&mut args).unwrap();
+        assert_eq!(Value::Object(args), json!({"pageIds":["page-2"]}));
+        let context = json!({"workspaceId":"book","lastModified":"revision-1","language":"zh-CN","pages":[{"id":"cover"},{"id":"page-2"}]});
+        assert!(scope.verify(&context).is_ok());
+        let editor_tools::EditorToolCall::Context { page_ids } =
+            editor_tools::parse_tool_call("get_editor_context", &json!({"pageIds":[]})).unwrap()
+        else {
+            panic!("context read expected");
+        };
+        assert_eq!(
+            filtered_context(context.clone(), page_ids).unwrap(),
+            context
+        );
+        let subset = filtered_context(context.clone(), Some(vec!["page-2".to_string()])).unwrap();
+        assert_eq!(subset["pages"], json!([{"id":"page-2"}]));
+        assert!(filtered_context(context.clone(), Some(vec!["missing".to_string()])).is_err());
+        let mut evidence = PageReadEvidence::default();
+        evidence.record(&scope, &["page-2".to_owned()], false);
+        evidence.record(&scope, &["cover".to_owned()], true);
+        assert_eq!(
+            evidence.for_scope(&scope),
+            (vec!["page-2".to_owned()], vec!["cover".to_owned()])
+        );
+        for (field, value) in [
+            ("workspaceId", "other"),
+            ("lastModified", "revision-2"),
+            ("language", "en-US"),
+        ] {
+            let mut changed = context.clone();
+            changed[field] = json!(value);
+            assert!(scope.verify(&changed).is_err());
+            let changed_scope = ToolScope::new(
+                changed["workspaceId"].as_str().unwrap().to_owned(),
+                changed["lastModified"].as_str().unwrap().to_owned(),
+                changed["language"].as_str().unwrap().to_owned(),
+            )
+            .unwrap();
+            assert_eq!(evidence.for_scope(&changed_scope), (vec![], vec![]));
+        }
+        let new_revision = ToolScope::new(
+            "book".to_owned(),
+            "revision-2".to_owned(),
+            "zh-CN".to_owned(),
+        )
+        .unwrap();
+        evidence.record(&new_revision, &["cover".to_owned()], true);
+        assert_eq!(evidence.for_scope(&scope), (vec![], vec![]));
+        assert_eq!(
+            evidence.for_scope(&new_revision),
+            (vec![], vec!["cover".to_owned()])
+        );
+    }
+
+    #[test]
+    fn page_image_tools_read_every_actual_page_and_require_artwork_only_for_originals() {
+        use crate::project_model::{PageSettings, ProjectState, Storyboard};
+
+        let ids = ["cover", "actual-title", "print-body", "body", "last-page"];
+        let mut state = ProjectState {
+            visible_images: [
+                "cover.png",
+                "title.png",
+                "print.png",
+                "body.png",
+                "blank://page",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            storyboard: Some(Storyboard {
+                page_ids: ids.map(str::to_owned).to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.print_settings.has_back_cover = true;
+        for index in [0, 1, 2, 4] {
+            state
+                .page_settings
+                .insert(index.to_string(), PageSettings { print_only: true });
+        }
+        let mut context = json!({"pages":[
+            {"id":"cover","index":0,"role":"cover","hasImage":true,"printOnly":true},
+            {"id":"actual-title","index":1,"role":"title","hasImage":true,"printOnly":true},
+            {"id":"print-body","index":2,"role":"body","number":1,"hasImage":true,"printOnly":true},
+            {"id":"body","index":3,"role":"body","number":2,"hasImage":true,"printOnly":false},
+            {"id":"last-page","index":4,"role":"body","number":3,"hasImage":false,"printOnly":true}
+        ]});
+        super::annotate_editor_page_facts(&state, &mut context).unwrap();
+        let pages = context["pages"].as_array().unwrap();
+        for (index, page) in pages.iter().enumerate() {
+            assert_eq!(page["editable"], true);
+            assert_eq!(page["isBackCover"], index == 4);
+            assert_eq!(page["printOnly"], index != 3);
+        }
+        assert_eq!(pages[4]["role"], "body");
+        assert_eq!(pages[4]["number"], 3);
+        for rendered in [false, true] {
+            for id in &ids[..4] {
+                assert!(can_read_context_page_image(&context, id, rendered));
+            }
+            for id in ["missing", "../last-page", ""] {
+                assert!(!can_read_context_page_image(&context, id, rendered));
+            }
+        }
+        assert!(can_read_context_page_image(&context, "last-page", true));
+        assert!(!can_read_context_page_image(&context, "last-page", false));
+        let subset = filtered_context(context.clone(), Some(vec!["last-page".to_owned()])).unwrap();
+        assert_eq!(subset["pages"], json!([pages[4]]));
+
+        state.visible_images[4] = "back.png".to_owned();
+        context["pages"][4]["hasImage"] = json!(true);
+        super::annotate_editor_page_facts(&state, &mut context).unwrap();
+        assert!(can_read_context_page_image(&context, "last-page", false));
+        assert_eq!(context["pages"][4]["printOnly"], true);
+        assert_eq!(context["pages"][4]["isBackCover"], true);
     }
 
     #[test]

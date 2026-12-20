@@ -1,49 +1,69 @@
-# Text design suggestions / 文字排版建议
+# Text readability and backdrop effects / 文字可读性与底纹
 
-The style sidebar offers **Text design suggestions**. Generate local alternatives
-with position and width locked, or allow a search across the page. Each alternative
-uses the current text, font and font size. The original is retained for comparison.
-Local scoring measures background texture and brightness distribution; it does not
-claim to recognize faces or story objects. Candidates that clip the page or collide
-with another text layer are excluded.
+Open **Text** above the canvas to adjust typography and readability. On body pages,
+font family, weight, size, and line spacing inherit from **Body default** and can be
+overridden for this page. **Use body default** clears these typography overrides.
+Alignment, color, position, width, and readability can be set per page or synced
+selectively to the other body pages. Text can be left-aligned, centered, or
+right-aligned. On the cover, select the book title or author to edit each layer
+independently. Text settings apply to the current content language.
 
-样式侧栏的「文字排版建议」可保留位置和宽度，也可搜索整页。候选保留原文、字体和字号，
-同时展示原稿。局部评分参考背景纹理与明暗分布，不声称具备人物或故事物件识别能力；
-越界和碰到其他文字层的候选会被排除。
+点击画布上方的「文字」可调整排版和可读性。正文的字体、字重、字号和行距继承「正文默认」，
+也可按「本页」单独设置，通过「恢复正文默认」清除本页排版覆盖。对齐方式、配色、位置、文字宽度和可读性
+可按页设置，也可选择对应项目同步至其他正文页。文字可左对齐、居中或右对齐。编辑封面时，可分别选择书名或
+作者文字层。文字设置适用于当前内容语言。
 
-With AI enabled and a local Codex connection available, select a model and compare
-the rendered candidates. Luna is preferred when returned by the model list. Full
-pages and text crops are sent through the existing authenticated Codex connection.
-At most two review calls run per click, each with up to six candidates. One bounded
-effect refinement may be rendered between calls; retained candidates are compared
-again. Review failure or cancellation leaves candidates available. Token usage is
-shown only when the app server reports it. Repeated reviews are explicit actions.
+Choose **AI layout** to request these changes in the shared conversation. For example,
+ask for larger, left-aligned captions with more line spacing, or set the body-default
+font size and retain existing per-page overrides. The **Image** tool provides reversible
+composition and color adjustments for the page artwork. You can also ask for common
+image adjustments in the conversation. Requests to redraw the artwork produce an
+illustration candidate for review.
 
-启用 AI 且本地 Codex 可连接时，可选择模型比较整页和文字局部图。模型列表中有 Luna
-时优先选择。每次点击最多两轮、每轮最多六个候选；两轮之间最多进行一次效果微调。
-取消或失败后仍可使用已有候选。仅在服务端返回用量时显示 tokens。
+点击「AI 排版」可在会话中提出修改要求，例如放大配文、左对齐并增加行距，或修改正文默认字号、保留已有本页覆盖。
+「图片」工具提供可还原的构图与色彩调整，也可在会话中要求 AI 代为调整常用图像参数。请求重绘插画时，
+生成的候选图由用户审核采用。
 
-Suggestions remain outside project state until **Apply this design**. Applying is
-one undoable update to the current page and active content language. Changed page,
-language or project identity invalidates adoption. Close/reopen to regenerate.
+Composite treatments independently control outline, halo and backdrop. Choose
+**Soft backdrop** under **Readability** for a translucent, softly fading color
+behind the whole paragraph. Two blurred fills share a rounded contour, with a
+broader, lighter outer fill and a stronger inner fill. Strength, tint and transition
+softness are editable. A strength of zero hides the backdrop.
 
-建议只在「采用此方案」时写入当前内容语言的当前页，并可撤销。页面、语言或项目变化后
-旧建议不可采用，需要重新生成。
+组合效果可分别控制描边、光晕和底纹。在「可读性增强」中选择「渐隐底色」，以两层渐隐色覆盖完整段落，
+外层更轻、更宽，内层较浓。可调整强度、底纹色调与过渡柔和度，强度为零时隐藏底纹。
 
-Composite treatments independently control outline, halo and backdrop. Adaptive
-wash contours follow line widths; a stored seed fixes edge variation. Tint, edge
-variation and feathering are editable. **Vary wash shape** changes the seed. The
-pigment wash uses three translucent glazes, broad edge pools, soft pigment accumulation
-and subtle procedural granulation. The saved seed reproduces all paint passes. Legacy project effects retain their previous rendering until
-edited. New project schema: `20260907.01`; legacy dated schemas are migrated.
+On pages with artwork, choosing the soft backdrop samples the adjusted illustration
+around the selected layer's laid-out text and saves a contrasting tint derived from
+its local colors. With **Soft backdrop** active, choose **Sample color** next to the
+tint control under **Readability** to sample again after changing the composition or
+layout. The button is disabled when the artwork or selected text layer is unavailable.
+You can also choose a tint manually. If there is no artwork or local sampling is
+unavailable, the backdrop uses a light or dark default color suited to the text.
+When an AI edit requests a soft backdrop without
+specifying a tint, the editor samples the final text layout and adjusted artwork
+from that edit and saves the resulting tint in the same undoable change.
 
-组合效果可分别控制描边、光晕和底纹。底纹跟随行宽，保存种子以保持形状稳定；色调、
-边缘变化和柔和度可调。「换一种底纹」更新种子。底纹由三层透明罩染、边缘浓淡色池、柔和积色与轻微颗粒组成；保存种子可复现浸染效果。旧项目在主动修改效果前保持原有底纹。项目版本更新为 `20260907.01`。
+已有插画的页面在选择渐隐底色时，会从当前文字层实际排版位置附近的已调整插画取色，保存与文字形成对比的底纹色调。
+启用「渐隐底色」后，改变构图或排版时可在「可读性增强」区域的色调旁点击「取景色」重新取色。
+当前页没有插画或缺少选中的文字层时，该按钮不可用。也可手工设置色调。待配图页或无法完成局部取色时，
+底纹使用适合当前文字明暗的默认色。AI 请求添加渐隐底色但未指定色调时，编辑器会根据该次编辑后的排版和画面取色，
+并将结果与其他修改一并保存，可整体撤销。
 
-Canvas rendering and SVG editor overlays use the shared frozen text layout. Web
-publication `20260908.01` stores the same ordered pigment passes, including clipping,
-opacity, blur and stroke widths. A reader renders these resolved passes without
-re-running the editable seed or text layout. Older `20260906.02` packages retain
-their simplified single-color washes.
+The project marks the new treatment with `text_effects.wash_style: "soft"`.
+Legacy painted washes without this field retain their original rendering from the
+saved seed and edge settings, and remain editable in the combined controls.
+Choosing **Soft backdrop** switches the selected text layer to the new treatment.
 
-编辑器、候选预览、PDF 与新版网页出版包共用冻结后的浸染绘制数据；阅读器直接还原多层底纹，不重跑种子或文字排版。旧版 `20260906.02` 包继续按原有单色底纹显示。
+项目以 `text_effects.wash_style: "soft"` 记录渐隐底色。没有此字段的旧版绘画底纹仍按照已保存的种子和边缘设置渲染，
+并可在组合设置中调整。选择「渐隐底色」会将当前文字层切换至新效果。
+
+The editor and PDF rendering use the same measured text layout and paint passes.
+Web publication `20260908.02` freezes the physical line positions, resolved backdrop
+color and ordered paint passes, including clipping, opacity, blur and stroke widths.
+Readers reproduce them without resampling the illustration or rerunning text layout.
+Older `20260906.02` packages retain their simplified single-color washes.
+
+编辑器和 PDF 使用相同的文字排版几何与底纹绘制数据。网页出版包 `20260908.02` 冻结各行实际位置、
+底纹颜色和有序绘制数据，包括裁剪、透明度、模糊半径及描边宽度。阅读器直接还原这些数据，
+无需重新取色或排版。旧版 `20260906.02` 包继续按原有单色底纹显示。

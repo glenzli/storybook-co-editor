@@ -1,21 +1,21 @@
 import { createPigmentWash, drawPigmentWash, type PigmentPass } from '../text-design/pigment';
-import { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, createAdaptiveWashPath, effectsFromMode } from '../text-design/effects';
+import { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, createAdaptiveWashPath, createSoftWashPath, effectsFromLegacyMode } from '../text-design/effects';
 export { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, getStrokeColor, getBackdropColor } from '../text-design/effects';
 import type {
   ImageAdjustments,
   TextEffects,
   PageTextOverride,
   ProjectState,
+  TextAlignment,
   TextReadabilityMode,
   TextSettings,
 } from '../project/model';
 import i18n from '../i18n';
 import { applyProAdjustments, type ProAdjustments } from './imageProcessor';
 import { getFontFamilyStack, normalizeFontWeight } from './fonts';
-import { parseStoryScript } from '../story/script';
-
-export const STORY_TEXT_BOTTOM = 40;
-export const STORY_TEXT_LINE_HEIGHT = 1.5;
+import { getStoryPageRole, getStoryTags, parseStoryScript, type StoryPageRole } from '../story/script';
+import { normalizeStoryTextLineHeight, normalizeTextAlignment, STORY_TEXT_BOTTOM } from '../story/textLayout';
+export { STORY_TEXT_BOTTOM, STORY_TEXT_LINE_HEIGHT } from '../story/textLayout';
 export const STORY_TEXT_DEFAULT_WIDTH_PERCENT = 90;
 export const STORY_TEXT_MIN_WIDTH_PERCENT = 30;
 export const STORY_TEXT_MAX_WIDTH_PERCENT = 96;
@@ -28,7 +28,9 @@ export interface StoryTextLayer {
   fontFamily: string;
   fontWeight: number;
   fontSize: number;
+  lineHeightFactor?: number;
   color: string;
+  alignment?: TextAlignment;
   readabilityMode: TextReadabilityMode;
   readabilityStrength: number;
   maxWidthPercent: number;
@@ -47,7 +49,7 @@ export interface StoryImageLayer {
 
 export interface StoryPage {
   index: number;
-  role: 'cover' | 'title' | 'body';
+  role: StoryPageRole;
   width: number;
   height: number;
   image: StoryImageLayer;
@@ -65,6 +67,7 @@ export interface StoryTextLineLayout {
   text: string;
   x: number;
   y: number;
+  width: number;
 }
 
 export interface StoryTextLayout {
@@ -76,10 +79,11 @@ export interface StoryTextLayout {
   fontSize: number;
   lineHeight: number;
   color: string;
-  alignment: 'center';
+  alignment: TextAlignment;
   baseline: 'bottom';
   maxWidth: number;
   lines: StoryTextLineLayout[];
+  bounds: StoryPageViewport;
   stroke: { color: string; width: number; lineJoin: 'round' } | null;
   shadow: { color: string; blur: number; spread: number } | null;
   backdrop: {
@@ -127,6 +131,27 @@ export function getProAdjustments(adjustments?: ImageAdjustments): ProAdjustment
   };
 }
 
+export interface StoryTextTypography {
+  fontFamily: string;
+  fontWeight: number;
+  fontSize: number;
+  lineHeightFactor: number;
+}
+
+export function resolveStoryTextTypography(
+  settings: TextSettings | undefined,
+  defaultFontSize: number,
+  overrides?: PageTextOverride,
+): StoryTextTypography {
+  const fontFamily = overrides?.font_family || settings?.font_family || 'serif';
+  return {
+    fontFamily,
+    fontWeight: normalizeFontWeight(fontFamily, overrides?.font_weight ?? settings?.font_weight),
+    fontSize: overrides?.font_size || settings?.font_size || defaultFontSize,
+    lineHeightFactor: normalizeStoryTextLineHeight(overrides?.line_height ?? settings?.line_height),
+  };
+}
+
 function buildTextLayer(
   id: StoryTextLayer['id'],
   text: string,
@@ -138,10 +163,9 @@ function buildTextLayer(
   return {
     id,
     text,
-    fontFamily: settings?.font_family || 'serif',
-    fontWeight: normalizeFontWeight(settings?.font_family, settings?.font_weight),
-    fontSize: settings?.font_size || defaultFontSize,
+    ...resolveStoryTextTypography(settings, defaultFontSize, overrides),
     color: (overrides?.text_color ?? settings?.text_color) || '#ffffff',
+    alignment: normalizeTextAlignment(overrides?.text_align ?? settings?.text_align),
     readabilityMode,
     effects: overrides?.text_effects ?? settings?.text_effects,
     readabilityStrength: normalizeTextReadabilityStrength(
@@ -156,17 +180,17 @@ function buildTextLayer(
 }
 
 export function buildStoryPages(projectState: ProjectState, imageSources?: string[]): StoryPage[] {
-  const parsed = parseStoryScript(projectState.global_script || '');
+  const script = projectState.global_script || '';
+  const parsed = parseStoryScript(script);
+  // An explicit empty author block hides the byline, including legacy fallback values.
+  const author = parsed.author || (projectState.author_name && !getStoryTags(script)
+    .some(tag => ['author', '作者'].includes(tag.key.toLowerCase())) ? projectState.author_name : '');
   const sources = imageSources || projectState.visible_images;
   const width = projectState.canvas_width || 1024;
   const height = projectState.canvas_height || 1024;
 
   return sources.map((source, index) => {
-    const role: StoryPage['role'] = index === 0
-      ? 'cover'
-      : parsed.hasTitle && index === 1
-        ? 'title'
-        : 'body';
+    const role = getStoryPageRole(index, parsed.hasTitle);
     const settings = role === 'cover'
       ? projectState.cover_text_settings
       : role === 'title'
@@ -184,7 +208,6 @@ export function buildStoryPages(projectState: ProjectState, imageSources?: strin
       textLayers.push(buildTextLayer('main', mainText, settings, defaultFontSize, pageOverride));
     }
 
-    const author = parsed.author || projectState.author_name || '';
     if (role === 'cover' && author) {
       textLayers.push(buildTextLayer('author', author, projectState.author_text_settings, 16));
     }
@@ -207,29 +230,70 @@ export function buildStoryPages(projectState: ProjectState, imageSources?: strin
   });
 }
 
+const graphemeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const wrapSpace = /^[ \t\u1680\u2000-\u2006\u2008-\u200b\u205f\u3000]$/u;
+const noBreak = /^[\u00a0\u2007\u2011\u202f\u2060\ufeff]/u;
+const eastAsian = /^[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}！，．？：；％…‥]/u;
+const keepWithNext = /^[\p{Ps}\p{Pi}]/u;
+const keepWithPrevious = /^[\p{Pe}\p{Pf}\p{Terminal_Punctuation}%％…‥・･々〻ゝゞヽヾーｰぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰ-ㇿ]/u;
+
 function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
-  const lines: string[] = [];
+  const fits = (line: string) => ctx.measureText(line).width <= maxWidth;
 
-  text.split('\n').forEach(paragraph => {
-    if (paragraph.length === 0) {
-      lines.push('');
-      return;
-    }
+  return text.split(/\r\n?|[\n\u2028\u2029]/u).flatMap(paragraph => {
+    if (fits(paragraph)) return [paragraph];
 
-    let currentLine = '';
-    for (const char of paragraph) {
-      const testLine = currentLine + char;
-      if (ctx.measureText(testLine).width > maxWidth && currentLine.length > 0) {
-        lines.push(currentLine);
-        currentLine = char;
-      } else {
-        currentLine = testLine;
+    const graphemes = graphemeSegmenter
+      ? Array.from(graphemeSegmenter.segment(paragraph), part => part.segment)
+      : Array.from(paragraph);
+    const breaks: Array<{ end: number; nextStart: number; preferred: boolean }> = [];
+    let previous = '';
+    let firstText = 0;
+    let textEnd = 0;
+    let offset = 0;
+    for (const grapheme of graphemes) {
+      const start = offset;
+      offset += grapheme.length;
+      if (wrapSpace.test(grapheme)) continue;
+      if (!previous) {
+        firstText = start;
+      } else if (!keepWithNext.test(previous) && !keepWithPrevious.test(grapheme)
+        && !noBreak.test(previous) && !noBreak.test(grapheme)) {
+        // Spaces between parts stay inside a line and drop out at a soft break.
+        breaks.push({ end: textEnd, nextStart: start,
+          preferred: textEnd < start || eastAsian.test(previous) || eastAsian.test(grapheme) });
       }
+      previous = grapheme;
+      textEnd = offset;
     }
-    lines.push(currentLine);
-  });
+    if (!textEnd) return [''];
+    breaks.push({ end: textEnd, nextStart: paragraph.length, preferred: true });
 
-  return lines;
+    const lines: string[] = [];
+    let start = 0;
+    let firstBreak = 0;
+    while (firstBreak < breaks.length) {
+      let next = firstBreak;
+      let preferred = -1;
+      while (next < breaks.length && fits(paragraph.slice(start, breaks[next].end))) {
+        if (breaks[next].preferred) preferred = next;
+        next += 1;
+      }
+      if (preferred === -1 && start < firstText) {
+        start = firstText;
+        continue;
+      }
+      // Fall back to a grapheme boundary when this line has no fitting word break.
+      const chosen = preferred === -1 ? Math.max(firstBreak, next - 1) : preferred;
+      const { end, nextStart } = breaks[chosen];
+      const keepTrailingSpace = chosen === breaks.length - 1 && end < paragraph.length && fits(paragraph.slice(start));
+      lines.push(paragraph.slice(start, keepTrailingSpace ? paragraph.length : end));
+      start = nextStart;
+      firstBreak = chosen + 1;
+    }
+
+    return lines;
+  });
 }
 
 function drawRoundedRect(
@@ -272,15 +336,18 @@ export function layoutStoryPageText(
     const bottomY = viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale;
     const maxWidth = Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
     const frozenLines = wrapText(ctx, layer.text, maxWidth);
-    const lineHeight = fontSize * STORY_TEXT_LINE_HEIGHT;
+    const widths = frozenLines.map(line => ctx.measureText(line).width);
+    const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
+    const alignment = normalizeTextAlignment(layer.alignment);
+    const anchorX = alignment === 'left' ? centerX - maxLineWidth / 2
+      : alignment === 'right' ? centerX + maxLineWidth / 2 : centerX;
+    const lineHeight = fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
     const lines = frozenLines.map((text, lineIndex) => ({
       text,
-      x: centerX,
+      x: anchorX,
       y: bottomY - (frozenLines.length - 1 - lineIndex) * lineHeight,
+      width: widths[lineIndex],
     }));
-    const maxLineWidth = frozenLines.length > 0
-      ? Math.max(...frozenLines.map(line => ctx.measureText(line).width))
-      : 0;
     const readability = getStoryTextReadabilityPaint(
       layer.readabilityMode,
       layer.color,
@@ -291,6 +358,8 @@ export function layoutStoryPageText(
     const paddingX = readability.backdrop?.paddingX ?? 0;
     const paddingY = readability.backdrop?.paddingY ?? 0;
     const textHeight = frozenLines.length * lineHeight;
+    const boundWidth = Math.max(1, maxLineWidth);
+    const bounds = { x: centerX - boundWidth / 2, y: bottomY - textHeight, width: boundWidth, height: textHeight };
     const backdrop = readability.backdrop && frozenLines.length > 0
       ? {
           kind: readability.backdrop.kind,
@@ -308,9 +377,14 @@ export function layoutStoryPageText(
         }
       : null;
     if (backdrop?.kind === 'wash') {
-      const effects = layer.effects ?? effectsFromMode('wash', layer.readabilityStrength);
-      backdrop.path = createAdaptiveWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height,
-        frozenLines.map(line => ctx.measureText(line).width), paddingX, effects);
+      const effects = layer.effects ?? effectsFromLegacyMode('wash', layer.readabilityStrength);
+      if (effects.wash_style === 'soft') {
+        backdrop.radius = Math.min(backdrop.radius, backdrop.width / 2, backdrop.height / 2);
+        backdrop.path = createSoftWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height, backdrop.radius);
+      } else {
+        backdrop.path = createAdaptiveWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height,
+          alignment === 'center' ? widths : widths.map(() => maxLineWidth), paddingX, effects);
+      }
       backdrop.pigment = createPigmentWash(backdrop, effects);
     }
     ctx.restore();
@@ -324,10 +398,11 @@ export function layoutStoryPageText(
       fontSize,
       lineHeight,
       color: layer.color,
-      alignment: 'center',
+      alignment,
       baseline: 'bottom',
       maxWidth,
       lines,
+      bounds,
       stroke: readability.stroke,
       shadow: readability.shadow,
       backdrop,
@@ -346,14 +421,11 @@ export function drawStoryPageText(
     ctx.textAlign = layout.alignment;
     ctx.textBaseline = layout.baseline;
 
-    if (layout.backdrop?.pigment && layout.backdrop.path) {
-      drawPigmentWash(ctx, layout.backdrop.path, layout.backdrop.color, layout.backdrop.pigment);
-    } else if (layout.backdrop?.kind === 'wash' && layout.backdrop.path) {
-      ctx.save();
-      ctx.fillStyle = layout.backdrop.color;
-      ctx.filter = `blur(${layout.backdrop.feather}px)`;
-      ctx.fill(new Path2D(layout.backdrop.path));
-      ctx.restore();
+    if (layout.backdrop?.kind === 'wash' && layout.backdrop.path) {
+      const wash = layout.backdrop;
+      drawPigmentWash(ctx, wash, wash.color, wash.pigment ?? [
+        { path: layout.backdrop.path, opacity: 1, blur: wash.feather, clip: false },
+      ]);
     } else if (layout.backdrop) {
       ctx.fillStyle = layout.backdrop.color;
       drawRoundedRect(
@@ -398,7 +470,7 @@ export function drawStoryPageText(
   });
 }
 
-function loadImage(source: string, signal?: AbortSignal): Promise<HTMLImageElement> {
+export function loadImage(source: string, signal?: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const image = new Image();

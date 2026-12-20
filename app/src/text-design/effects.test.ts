@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAdaptiveWashPath, effectsFromMode, getDefaultBackdropTint, getStoryTextReadabilityPaint, normalizeEffects, normalizeTextReadabilityStrength } from './effects';
+import { createAdaptiveWashPath, createSoftWashPath, effectsFromLegacyMode, effectsFromMode, getDefaultBackdropTint, getDefaultNaturalBackdropTint, getStoryTextReadabilityPaint, normalizeEffects, normalizeTextReadabilityStrength } from './effects';
 import { buildStoryPages, layoutStoryPageText } from '../utils/storyPageRenderer';
 import type { ProjectState, TextEffects } from '../project/model';
 
@@ -37,7 +37,7 @@ describe('adaptive text effects', () => {
     expect(combined.backdrop?.kind).toBe('wash');
   });
   it('reproduces a saved shape and responds to seed and line geometry', () => {
-    const effects = effectsFromMode('wash', 55);
+    const effects = effectsFromLegacyMode('wash', 55);
     const render = (lines: number[], seed = 1) => createAdaptiveWashPath(10, 20, 300, 100, lines, 20, { ...effects, seed });
     expect(render([260, 100])).toBe(render([260, 100]));
     expect(render([260, 100])).not.toBe(render([260, 100], 2));
@@ -49,7 +49,7 @@ describe('adaptive text effects', () => {
       const height = widths.length * 45;
       for (const seed of [0, 1, 33, 4294967295]) {
         const path = createAdaptiveWashPath(10, 20, 300, height, widths, 20,
-          { ...effectsFromMode('wash', 55), seed, roughness: 100 });
+          { ...effectsFromLegacyMode('wash', 55), seed, roughness: 100 });
         widths.forEach((width, row) => {
           for (const dy of [-10, 0, 10]) {
             const y = 20 + (row + 0.5) * 45 + dy;
@@ -73,21 +73,44 @@ describe('adaptive text effects', () => {
     const page = buildStoryPages(state)[0];
     const [legacy] = layoutStoryPageText(ctx, page);
     const [explicit] = layoutStoryPageText(ctx, { ...page, textLayers: page.textLayers.map(layer =>
-      ({ ...layer, effects: effectsFromMode('wash', 55) })) });
+      ({ ...layer, effects: effectsFromLegacyMode('wash', 55) })) });
     expect(legacy).toEqual(explicit);
-    expect(legacy.backdrop!.pigment!.length).toBeGreaterThan(0);
+    expect(legacy.backdrop!.pigment).toHaveLength(16);
     expect(JSON.stringify(state)).toBe(original);
   });
-  it('preserves custom wash tint and makes strength control the readable body', () => {
+  it('preserves saved legacy wash tint and strength', () => {
     const paint = (strength: number, extra: Partial<TextEffects> = {}) =>
       getStoryTextReadabilityPaint('wash', '#000', 30, strength,
-        { ...effectsFromMode('wash', strength), ...extra }).backdrop!;
+        { ...effectsFromLegacyMode('wash', strength), ...extra }).backdrop!;
     const alpha = (color: string) => Number(color.split(',').slice(-1)[0].replace(')', ''));
     expect(alpha(paint(5).color)).toBeLessThan(0.05);
     expect(alpha(paint(55).color)).toBeGreaterThan(0.5);
     expect(alpha(paint(100).color)).toBeGreaterThan(alpha(paint(20).color));
     expect(paint(55, { color: '#aabbcc' }).color).toBe('rgba(170,187,204,0.522)');
     expect(paint(55, { feather: 100 }).feather).toBeGreaterThan(paint(55, { feather: 0 }).feather);
+  });
+  it('uses warm natural tints and broader feathering for a newly selected soft wash', () => {
+    const effects = effectsFromMode('wash', 55);
+    expect(effects).toMatchObject({ wash_style: 'soft', roughness: 0, feather: 80 });
+    expect(normalizeEffects(effects)).toEqual(effects);
+    expect(getDefaultNaturalBackdropTint('#000')).toBe('#f9f3e9');
+    expect(getDefaultNaturalBackdropTint('#fff')).toBe('#302820');
+    const paint = (textColor: string, extra: Partial<TextEffects> = {}) =>
+      getStoryTextReadabilityPaint('wash', textColor, 40, 55, { ...effects, ...extra }).backdrop!;
+    expect(paint('#000').color).toBe('rgba(249,243,233,0.550)');
+    expect(paint('#000').paddingX).toBeCloseTo(41.6);
+    expect(paint('#000').paddingY).toBeCloseTo(27.2);
+    expect(paint('#000').radius).toBeCloseTo(46);
+    expect(paint('#000').feather).toBeCloseTo(30.8);
+    expect(paint('#fff').color).toBe('rgba(48,40,32,0.550)');
+    expect(paint('#fff', { color: '#aabbcc', strength: 5 }).color).toBe('rgba(170,187,204,0.050)');
+    expect(paint('#fff', { color: '#aabbcc', strength: 100 }).color).toBe('rgba(170,187,204,1.000)');
+    expect(paint('#fff', { feather: 0 }).feather).toBeCloseTo(14);
+    expect(paint('#fff', { feather: 100 }).feather).toBeCloseTo(35);
+  });
+  it('clamps the continuous soft contour to its shortest dimension', () => {
+    expect(createSoftWashPath(10, 20, 40, 70, 90)).toBe(createSoftWashPath(10, 20, 40, 70, 20));
+    expect(createSoftWashPath(10, 20, 300, 20, 75)).toBe(createSoftWashPath(10, 20, 300, 20, 10));
   });
   it('supports zero wash strength without hiding independently configured outline or halo', () => {
     expect(normalizeTextReadabilityStrength(0)).toBe(0);
@@ -103,11 +126,12 @@ describe('adaptive text effects', () => {
     expect(effectsFromMode('panel', 0).strength).toBe(20);
     expect(effectsFromMode('outline', 0).outline).toBe(20);
   });
-  it('defaults to pure white behind dark text and softer edges while retaining saved choices', () => {
+  it('keeps the legacy default tint and preserves saved custom soft wash choices', () => {
     expect(getDefaultBackdropTint('#000')).toBe('#ffffff');
     expect(getDefaultBackdropTint('#ffffff')).toBe('#12202e');
     expect(getDefaultBackdropTint('#ffffff', 'panel')).toBe('#000000');
     expect(getStoryTextReadabilityPaint('wash', '#000000', 30, 55).backdrop!.color).toBe('rgba(255,255,255,0.522)');
+    expect(effectsFromLegacyMode('wash', 55)).not.toHaveProperty('wash_style');
     const defaults = effectsFromMode('wash', 55);
     expect(defaults.feather).toBe(80);
     const saved = { ...defaults, feather: 55, color: '#ffeedd', strength: 8 };
@@ -132,6 +156,7 @@ describe('adaptive text effects', () => {
     expect(layout).toEqual(again);
     expect(layout.stroke).not.toBeNull(); expect(layout.shadow).not.toBeNull();
     expect(layout.backdrop?.path).toContain('Q');
+    expect(layout.backdrop?.pigment).toHaveLength(2);
     expect(layout.lines.map(line => line.text)).toEqual(['A longer first line', 'Short']);
   });
 });

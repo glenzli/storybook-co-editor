@@ -18,15 +18,20 @@ describe('frozen publication pigment', () => {
     const [page] = buildStoryPages(state);
     const [layout] = layoutStoryPageText(context, page);
     const [published] = JSON.parse(JSON.stringify(buildPublishedTextLayers(page)));
+    expect(layout.backdrop!.pigment).toHaveLength(2);
     expect(published.style.backdropPigment).toEqual(layout.backdrop!.pigment!.map(pass => ({ ...pass, strokeWidth: pass.strokeWidth ?? null })));
     expect(published.style.backdropPath).toBe(layout.backdrop!.path);
-    expect(published.lines).toEqual(layout.lines);
+    expect(published.style.backdropColor).toBe(layout.backdrop!.color);
+    expect(published.style.backdropFeather).toBe(layout.backdrop!.feather);
+    expect(published.lines).toEqual(layout.lines.map(({ text, x, y }) => ({ text, x, y })));
     expect(published.style.shadow).toEqual(layout.shadow);
     expect(published.style.strokeWidth).toBe(layout.stroke!.width);
     expect(JSON.stringify(published)).not.toContain('seed');
+    expect(JSON.stringify(published)).not.toContain('wash_style');
     page.textLayers.forEach(layer => { layer.effects = undefined; layer.readabilityMode = 'wash'; });
     const [legacyLayout] = layoutStoryPageText(context, page);
     const [legacyPublished] = JSON.parse(JSON.stringify(buildPublishedTextLayers(page)));
+    expect(legacyLayout.backdrop!.pigment).toHaveLength(16);
     expect(legacyPublished.style.backdropPigment).toEqual(legacyLayout.backdrop!.pigment!.map(pass =>
       ({ ...pass, strokeWidth: pass.strokeWidth ?? null })));
     page.textLayers.forEach(layer => { layer.effects = { ...effectsFromMode('wash', 0), outline: 25, halo: 35 }; });
@@ -34,7 +39,7 @@ describe('frozen publication pigment', () => {
     expect(transparent.style.backdropPigment).toBeNull();
     expect(transparent.style.backdropPath).toBeNull();
     expect(transparent.style.strokeWidth).toBe(layout.stroke!.width);
-    expect(transparent.lines).toEqual(layout.lines);
+    expect(transparent.lines).toEqual(layout.lines.map(({ text, x, y }) => ({ text, x, y })));
     page.textLayers.forEach(layer => { layer.effects = effectsFromMode('panel', 55); });
     expect(buildPublishedTextLayers(page)[0].style.backdropPigment).toBeNull();
   });

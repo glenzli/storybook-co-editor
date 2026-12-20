@@ -17,6 +17,13 @@ interface WashGeometry {
 export function createPigmentWash(wash: WashGeometry, raw: TextEffects): PigmentPass[] {
   if (!wash.path || wash.width <= 0 || wash.height <= 0) return [];
   const effects = normalizeEffects(raw);
+  if (effects.wash_style === 'soft') {
+    if (effects.strength === 0) return [];
+    return [
+      { path: wash.path, opacity: 0.27, blur: wash.feather * 1.75, clip: false },
+      { path: wash.path, opacity: 0.92, blur: wash.feather, clip: false },
+    ];
+  }
   let seed = effects.seed >>> 0;
   const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
   const { x, y, width: w, height: h } = wash;
@@ -51,14 +58,42 @@ export function createPigmentWash(wash: WashGeometry, raw: TextEffects): Pigment
   return passes;
 }
 
-export function drawPigmentWash(ctx: CanvasRenderingContext2D, path: string, color: string, passes: PigmentPass[]): void {
+function configureShadowOnlyBlur(ctx: CanvasRenderingContext2D, wash: WashGeometry, color: string, pass: PigmentPass) {
+  const transform = ctx.getTransform();
+  const centerX = transform.a * (wash.x + wash.width / 2)
+    + transform.c * (wash.y + wash.height / 2) + transform.e;
+  const strokeMargin = (pass.strokeWidth ?? 0) * Math.max(1, ctx.miterLimit);
+  // All wash passes are within the parent contour or its nearby pigment edge.
+  // Conservatively bound their transformed extent, including any stroke.
+  const extent = Math.abs(transform.a) * (wash.width + strokeMargin)
+    + Math.abs(transform.c) * (wash.height + strokeMargin);
+  const shift = Math.max(1, Math.ceil(ctx.canvas.width - centerX + extent + 2));
+  // WebKit Canvas shadows use device pixels and a blur radius of approximately
+  // twice the Gaussian sigma. Move the opaque shape off-canvas and bring only
+  // its colored shadow back to the original coordinates.
+  ctx.setTransform(transform.a, transform.b, transform.c, transform.d, transform.e + shift, transform.f);
+  ctx.shadowOffsetX = -shift;
+  ctx.shadowOffsetY = 0;
+  ctx.shadowBlur = pass.blur * 2;
+  ctx.shadowColor = color;
+  ctx.fillStyle = '#000000';
+  ctx.strokeStyle = '#000000';
+}
+
+export function drawPigmentWash(ctx: CanvasRenderingContext2D, wash: WashGeometry, color: string, passes: PigmentPass[]): void {
+  if (!wash.path) return;
+  const supportsFilter = 'filter' in ctx;
   for (const pass of passes) {
     ctx.save();
-    if (pass.clip) ctx.clip(new Path2D(path));
+    if (pass.clip) ctx.clip(new Path2D(wash.path));
     ctx.globalAlpha *= pass.opacity;
-    ctx.filter = `blur(${pass.blur}px)`;
-    ctx.fillStyle = color;
-    ctx.strokeStyle = color;
+    if (pass.blur > 0 && !supportsFilter) {
+      configureShadowOnlyBlur(ctx, wash, color, pass);
+    } else {
+      if (supportsFilter) ctx.filter = `blur(${pass.blur}px)`;
+      ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+    }
     if (pass.strokeWidth) {
       ctx.lineWidth = pass.strokeWidth;
       ctx.stroke(new Path2D(pass.path));

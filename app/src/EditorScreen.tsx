@@ -1,5 +1,3 @@
-import { TextDesignDialog } from './components/ai/TextDesignDialog';
-import { candidatePatch } from './text-design/candidates';
 import { version as appVersion } from '../package.json';
 import { useEffect, useState, useMemo, useRef, useCallback, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -8,7 +6,7 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { writeImage } from '@tauri-apps/plugin-clipboard-manager';
 import { Image as TauriImage } from '@tauri-apps/api/image';
-import { Image as ImageIcon, BookOpen, Info, XOctagon, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, Info, Type, XOctagon, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
@@ -32,10 +30,13 @@ import { createLogger } from './utils/logger';
 import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
 import { LeftSidebar } from './components/LeftSidebar';
-import { RightSidebar, type RightSidebarTab } from './components/RightSidebar';
+import { RightSidebar } from './components/RightSidebar';
+import { CanvasTools, type CanvasTool } from './components/CanvasTools';
+import { ProjectConfigurationDialog } from './components/ProjectConfigurationDialog';
+import { ScriptPanel } from './components/right-sidebar/ScriptPanel';
+import './components/canvasWorkspace.css';
 import { PageImageContextMenu, type PageImageMenuTarget } from './components/PageImageContextMenu';
 import { AiIntegrationDialog } from './components/ai/AiIntegrationDialog';
-import { CodexImageDialog, type CodexImageRequest } from './components/ai/CodexImageDialog';
 import { useAiSettings } from './components/ai/aiSettings';
 import { waitForProjectFonts } from './utils/fonts';
 import { StoryTextOverlay } from './components/StoryTextOverlay';
@@ -68,7 +69,7 @@ import {
 } from './editor/pageCollection';
 import { planImageImport, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport } from './editor/useLocalImageImport';
-import { getStoryboard, isStoryPlaceholder, newStoryPageId } from './project/storyboard';
+import { getStoryboard, newStoryPageId } from './project/storyboard';
 import { reconcileExternalProject } from './project/reconcile';
 import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
@@ -78,7 +79,7 @@ import { loadPreviewImage } from './editor/imagePreview';
 import { StudioDock } from './components/studio/StudioDock';
 import { StudioBlankPage, type StudioBlankPageProps } from './components/studio/StudioBlankPage';
 import { useStudioModels } from './components/studio/studioModels';
-import { getElectronicStoryPageCount, setPagePrintOnly } from './project/pageSettings';
+import { getElectronicStoryPageCount, isBackCoverPage, isPagePrintOnly, isStoryDraftPlaceholder, setPagePrintOnly } from './project/pageSettings';
 import {
   exportWebPublication,
   getWebPublicationPageCount,
@@ -86,6 +87,13 @@ import {
 } from './publication/export';
 
 const logger = createLogger('App');
+
+interface ConversationRequests {
+  workspaceId: string | null;
+  composer: number;
+  manuscript: number;
+  redraw?: { id: number; pageId: string };
+}
 
 export default function EditorScreen() {
   const { t, i18n } = useTranslation();
@@ -158,38 +166,50 @@ export default function EditorScreen() {
 
   // Tabs
   const [activeTab, setActiveTab] = useState<'edit' | 'print'>('edit');
-  const [rightPane, setRightPane] = useState({ workspaceId: activeWorkspaceId, tab: 'script' as RightSidebarTab, composer: 0, manuscript: 0 });
-  const { tab: rightTab } = rightPane;
-  if (rightPane.workspaceId !== activeWorkspaceId) {
-    setRightPane({ workspaceId: activeWorkspaceId, tab: 'script', composer: 0, manuscript: 0 });
+  const [rightWorkspace, setRightWorkspace] = useState<{ tool: CanvasTool | null; active: 'conversation' | 'tool' }>({
+    tool: null, active: 'conversation',
+  });
+  const [conversationRequests, setConversationRequests] = useState<ConversationRequests>({
+    workspaceId: activeWorkspaceId, composer: 0, manuscript: 0,
+  });
+  if (conversationRequests.workspaceId !== activeWorkspaceId) {
+    setConversationRequests({ workspaceId: activeWorkspaceId, composer: 0, manuscript: 0 });
+    setRightWorkspace({ tool: null, active: 'conversation' });
   }
   const [studioActivity, setStudioActivity] = useState<StudioActivity>('idle');
-  const selectRightTab = useCallback((tab: RightSidebarTab) => {
-    setRightPane(previous => previous.tab === tab ? previous : { ...previous, tab });
-  }, []);
-  const openConversation = useCallback((target: 'composer' | 'manuscript') => {
+  const showConversation = useCallback(() => {
     setActiveTab('edit');
     setIsRightOpen(true);
-    setRightPane(previous => ({ ...previous, tab: 'conversation', [target]: previous[target] + 1 }));
+    setRightWorkspace(previous => previous.active === 'conversation' ? previous : { ...previous, active: 'conversation' });
   }, []);
+  const openConversation = useCallback((target: 'composer' | 'manuscript') => {
+    showConversation();
+    setConversationRequests(previous => ({ ...previous, [target]: previous[target] + 1 }));
+  }, [showConversation]);
+  const openIllustrationConversation = useCallback((pageId: string) => {
+    showConversation();
+    setConversationRequests(previous => ({
+      ...previous, redraw: { id: (previous.redraw?.id ?? 0) + 1, pageId },
+    }));
+  }, [showConversation]);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
   const [webPublicationProgress, setWebPublicationProgress] = useState<PublicationExportProgress | null>(null);
   const [isElectronicPdfExportOpen, setIsElectronicPdfExportOpen] = useState(false);
   const [isPublicationMetadataOpen, setIsPublicationMetadataOpen] = useState(false);
   const [isMissingMetadataPromptOpen, setIsMissingMetadataPromptOpen] = useState(false);
+  const [isProjectConfigurationOpen, setIsProjectConfigurationOpen] = useState(false);
   const [isAiIntegrationOpen, setIsAiIntegrationOpen] = useState(false);
-  const [codexImageRequest, setCodexImageRequest] = useState<(CodexImageRequest & { workspaceId: string }) | null>(null);
   const [canvasContextMenu, setCanvasContextMenu] = useState<PageImageMenuTarget | null>(null);
   const pendingPublicationExportRef = useRef<(() => void) | null>(null);
 
 
 
   // Selected Image Metadata
-  const [imgMeta, setImgMeta] = useState<{ width: number, height: number, sizeMB: string } | null>(null);
+  const [loadedImgMeta, setImgMeta] = useState<{ width: number; height: number; sizeMB: string; source: string } | null>(null);
 
   // Canvas & Viewport
   const containerRef = useRef<HTMLDivElement>(null);
-  const viewportRef = useRef<HTMLElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const authorTextRef = useRef<HTMLDivElement>(null);
   const [canvasScale, setCanvasScale] = useState(1);
@@ -262,11 +282,12 @@ export default function EditorScreen() {
   const studio = useStudioBridge({
     workspaceId: activeWorkspaceId,
     language: resolvedContentLanguage,
-    aiAvailable: isAiAvailable,
+    systemFonts,
     getProjectSnapshot,
     getSelectedPageId,
     selectPageId,
     updateProjectState,
+    prepareGeneration,
   });
 
   useEffect(() => {
@@ -318,21 +339,23 @@ export default function EditorScreen() {
   }, [activeWorkspaceId, getProjectSnapshot, updateProjectState]);
 
   const selectedImageUrl = selectedIdx === null ? null : images[selectedIdx] || null;
+  const imgMeta = loadedImgMeta?.source === selectedImageUrl ? loadedImgMeta : null;
   useEffect(() => {
     setImgMeta(null);
     if (!selectedImageUrl || selectedImageUrl.startsWith('blank://')) return;
     const controller = new AbortController();
-    let cancelImage: (() => void) | undefined;
+    let sizeMB = '';
+    const cancelImage = loadPreviewImage(selectedImageUrl, image => {
+      setImgMeta({ width: image.naturalWidth, height: image.naturalHeight, sizeMB, source: selectedImageUrl });
+    });
     void fetch(selectedImageUrl, { method: 'HEAD', signal: controller.signal })
       .then(response => {
         if (controller.signal.aborted) return;
         const bytes = Number(response.headers.get('content-length'));
-        cancelImage = loadPreviewImage(selectedImageUrl, image => {
-          const sizeMB = bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : '';
-          setImgMeta({ width: image.naturalWidth, height: image.naturalHeight, sizeMB });
-        });
+        sizeMB = bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : '';
+        setImgMeta(current => current?.source === selectedImageUrl ? { ...current, sizeMB } : current);
       }).catch(() => {});
-    return () => { controller.abort(); cancelImage?.(); };
+    return () => { controller.abort(); cancelImage(); };
   }, [selectedImageUrl]);
 
   useEffect(() => {
@@ -367,22 +390,25 @@ export default function EditorScreen() {
     return result;
   }, [storyPages]);
 
-  const [textDesign, setTextDesign] = useState<{ page: import('./utils/storyPageRenderer').StoryPage; key: string } | null>(null);
   const selectedPage = selectedIdx !== null ? storyPages[selectedIdx] : undefined;
   const storyPlaceholders = useMemo(() => {
     const result: Record<number, StudioBlankPageProps> = {};
     if (!projectState) return result;
     const scenes = projectState.storyboard?.scenes;
     for (const page of storyPages) {
-      if (!isStoryPlaceholder(page.image.source)) continue;
-      const label = page.role === 'cover' ? t('studio.cover') : page.role === 'title' ? t('studio.titlePage')
+      if (!isStoryDraftPlaceholder(page.image.source, page.role)) continue;
+      const label = isBackCoverPage(projectState, page.index) ? t('studio.backCover') : page.role === 'cover' ? t('studio.cover') : page.role === 'title' ? t('studio.titlePage')
         : t('studio.page', { number: page.index - Number(parsedStory.hasTitle) });
       result[page.index] = { label, text: parsedStory.pageText.get(page.index) || '', scene: scenes?.[pageIds[page.index]] || '' };
     }
     return result;
   }, [pageIds, parsedStory, projectState, storyPages, t]);
   const selectedPlaceholder = selectedIdx === null ? undefined : storyPlaceholders[selectedIdx];
-  const textDesignKey = JSON.stringify([activeWorkspaceId, resolvedContentLanguage, selectedPage]);
+  if (!images.length && rightWorkspace.tool) setRightWorkspace({ tool: null, active: 'conversation' });
+  const canvasTool = images.length ? rightWorkspace.tool : null;
+  const canvasToolActive = canvasTool !== null && rightWorkspace.active === 'tool';
+  const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
+  const previewTextLayout = Boolean(selectedPlaceholder && activeCanvasTool === 'text');
   const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main')?.text || '';
 
   // Measure viewport and compute canvas scale
@@ -407,52 +433,29 @@ export default function EditorScreen() {
     return () => ro.disconnect();
   }, [canvasW, canvasH]);
 
-  // Dynamic bounds logic — now in canvas coordinates
+  // Measure each rendered text layer independently in unscaled canvas coordinates.
   useEffect(() => {
-    if (!textRef.current || selectedIdx === null) return;
-    
+    if (selectedIdx === null || (!textRef.current && !authorTextRef.current)) return;
+    const boundsFor = (element: HTMLDivElement) => {
+      const horizontalOffset = Math.max(0, (canvasW - element.scrollWidth) / 2);
+      return {
+        minX: -Math.floor(horizontalOffset),
+        maxX: Math.floor(horizontalOffset),
+        minY: Math.min(40, Math.floor(-(canvasH - 40 - element.scrollHeight))),
+        maxY: 40,
+      };
+    };
     const measureBounds = () => {
-        if (!textRef.current) return;
-        // Text dimensions are in canvas coords (CSS transform doesn't affect scrollWidth/Height
-        // of the element itself, since transform is on the parent)
-        const Tw = textRef.current.scrollWidth;
-        const Th = textRef.current.scrollHeight;
-        
-        // Max offset based on canvas and text dimensions
-        const maxOffset = Math.max(0, (canvasW - Tw) / 2);
-        const minY = -(canvasH - 40 - Th);
-        const maxY = 40;
-        
-        setXyBounds({
-            minX: -Math.floor(maxOffset),
-            maxX: Math.floor(maxOffset),
-            minY: Math.floor(minY),
-            maxY: Math.floor(maxY)
-        });
-
-        if (authorTextRef.current) {
-            const aTw = authorTextRef.current.scrollWidth;
-            const aTh = authorTextRef.current.scrollHeight;
-            const maxAuthorOffset = Math.max(0, (canvasW - aTw) / 2);
-            const minAuthorY = -(canvasH - 40 - aTh);
-            setAuthorBounds({
-                minX: -Math.floor(maxAuthorOffset),
-                maxX: Math.floor(maxAuthorOffset),
-                minY: Math.floor(minAuthorY),
-                maxY: 40
-            });
-        }
+      if (textRef.current) setXyBounds(boundsFor(textRef.current));
+      if (authorTextRef.current) setAuthorBounds(boundsFor(authorTextRef.current));
     };
 
     measureBounds();
     const ro = new ResizeObserver(measureBounds);
-    ro.observe(textRef.current);
-    if (authorTextRef.current) {
-        ro.observe(authorTextRef.current);
-    }
-    
+    if (textRef.current) ro.observe(textRef.current);
+    if (authorTextRef.current) ro.observe(authorTextRef.current);
     return () => ro.disconnect();
-  }, [selectedIdx, currentText, parsedAuthor, canvasW, canvasH, activeProjectState?.cover_text_settings?.font_size, activeProjectState?.inner_text_settings?.font_size, activeProjectState?.author_text_settings?.font_size]);
+  }, [selectedIdx, currentText, parsedAuthor, canvasW, canvasH, previewTextLayout, activeProjectState?.cover_text_settings?.font_size, activeProjectState?.inner_text_settings?.font_size, activeProjectState?.author_text_settings?.font_size]);
 
 
   const warnAboutFrontMatter = useCallback(() => alert(t('studio.frontMatterFixed', {
@@ -688,8 +691,9 @@ export default function EditorScreen() {
   const localImport = useLocalImageImport({
     workspaceId: activeWorkspaceId,
     enabled: isLoaded && activeTab === 'edit' && !isSaving && !showTrashModal
-      && !isAiIntegrationOpen && !codexImageRequest && !textDesign
-      && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen,
+      && !isAiIntegrationOpen
+      && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
+      && !isProjectConfigurationOpen,
     dialogTitle: t('imageImport.chooseFiles'),
     onImported: handleImportedImages,
   });
@@ -701,25 +705,26 @@ export default function EditorScreen() {
       const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey;
       const key = e.key.toLowerCase();
       const activeElement = document.activeElement as HTMLElement | null;
-      const editingText = activeElement?.matches('input, textarea, select') || activeElement?.isContentEditable;
-      const dialogOpen = () => Array.from(document.querySelectorAll('[aria-modal="true"], [role="dialog"]'))
-        .some(dialog => dialog.getClientRects().length > 0);
+      const eventTarget = e.target instanceof Element ? e.target : null;
+      const targets = [eventTarget, activeElement];
+      const inside = (selector: string) => targets.some(target => target?.closest(selector));
+      const editingText = inside('input, textarea, select') || targets.some(target => target instanceof HTMLElement && target.isContentEditable);
+      if (Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"]'))
+        .some(dialog => dialog.getClientRects().length > 0)) return;
 
       if (shortcut && key === 'k') {
-        if (dialogOpen()) return;
         e.preventDefault();
         if (!e.repeat) openConversation('composer');
         return;
       }
       // The composer drafts a message. Saving still applies to the current book.
-      if (shortcut && key === 's' && (!editingText || activeElement?.closest('.studio-composer'))) {
-        if (dialogOpen()) return;
+      if (shortcut && key === 's' && (!editingText || inside('.studio-composer'))) {
         e.preventDefault();
         if (!e.repeat && isDirty && !isSaving) void saveProject();
-          return;
+        return;
       }
-      if (editingText || activeElement?.closest('[data-storybook-studio]')) return;
-      if (e.key.startsWith('Arrow') && activeElement?.closest('[role="tablist"]')) return;
+      if (editingText || inside('[data-storybook-studio]')) return;
+      if (e.key.startsWith('Arrow') && inside('[role="tablist"], [role="separator"], [role="menu"], [role="listbox"], header, [data-canvas-tools], [data-canvas-tool-panel]')) return;
 
       if (shortcut && e.shiftKey && key === 'z') {
         e.preventDefault();
@@ -773,47 +778,37 @@ export default function EditorScreen() {
     const created = insertStoryPage(state, index, resolvedContentLanguage);
     updateProjectState(created.updates, { workspaceId: snapshot.workspace_id });
     selectPageId(created.id);
+    return created.id;
   };
 
-  const openCodexCreate = useCallback(() => {
-    if (!isAiAvailable || !projectState || !activeWorkspaceId) return;
-    const referencePages = projectState.visible_images
-      .map((image, pageIndex) => ({
-        pageIndex,
-        image,
-        sourceImageUrl: images[pageIndex],
-        script: parsedStory.pageText.get(pageIndex) || '',
-      }))
-      .filter(reference => !reference.image.startsWith('blank://') && Boolean(reference.sourceImageUrl));
-    const selectedReference = referencePages.find(reference => reference.pageIndex === selectedIdx)
-      || referencePages[referencePages.length - 1];
-    setCodexImageRequest({
-      kind: 'create',
-      workspaceId: activeWorkspaceId,
-      language: resolvedContentLanguage,
-      width: canvasW,
-      height: canvasH,
-      expectedLastModified: projectState.last_modified,
-      referencePages,
-      initialReferencePageIndexes: selectedReference ? [selectedReference.pageIndex] : [],
-    });
-  }, [activeWorkspaceId, canvasH, canvasW, images, isAiAvailable, parsedStory.pageText, projectState, resolvedContentLanguage, selectedIdx]);
+  const openCodexCreate = () => {
+    if (!isAiAvailable) return;
+    const pageId = handleInsertStoryPage();
+    if (pageId) openIllustrationConversation(pageId);
+  };
 
-  const openCodexRedraw = useCallback((id: string, index: number) => {
-    if (!isAiAvailable || !projectState || !activeWorkspaceId || id.startsWith('blank://') || images[index] !== id) return;
-    const sourceImage = projectState.visible_images[index];
-    if (!sourceImage) return;
-    setSelectedIdx(index);
-    setCodexImageRequest({
-      kind: 'redraw',
-      workspaceId: activeWorkspaceId,
-      language: resolvedContentLanguage,
-      pageIndex: index,
-      sourceImage,
-      sourceImageUrl: id,
-      expectedLastModified: projectState.last_modified,
+  const openCodexRedraw = useCallback((imageUrl: string, index: number, expectedPageId?: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!isAiAvailable || !snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
+    const ids = getStoryboard(snapshot.state).page_ids;
+    const currentIndex = expectedPageId ? ids.indexOf(expectedPageId) : index;
+    const sourceImage = snapshot.state.visible_images[currentIndex];
+    const pageId = ids[currentIndex];
+    if (!sourceImage || !pageId || workspaceImageUrl(sourceImage) !== imageUrl) return;
+    selectPageId(pageId);
+    openIllustrationConversation(pageId);
+  }, [activeWorkspaceId, getProjectSnapshot, isAiAvailable, openIllustrationConversation, selectPageId]);
+
+  const togglePagePrintOnly = useCallback((target: PageImageMenuTarget) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
+    const index = target.pageId ? getStoryboard(snapshot.state).page_ids.indexOf(target.pageId) : target.index;
+    const source = snapshot.state.visible_images[index];
+    if (!source || workspaceImageUrl(source) !== target.id) return;
+    updateProjectState({ page_settings: setPagePrintOnly(snapshot.state.page_settings, index, !isPagePrintOnly(snapshot.state, index)) }, {
+      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
     });
-  }, [activeWorkspaceId, images, isAiAvailable, projectState, resolvedContentLanguage, setSelectedIdx]);
+  }, [activeWorkspaceId, getProjectSnapshot, updateProjectState]);
 
   useEffect(() => {
     if (!canvasContextMenu) return;
@@ -849,6 +844,7 @@ export default function EditorScreen() {
         isPublicationExportBusy={Boolean(isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress)}
         openPublicationMetadata={() => setIsPublicationMetadataOpen(true)}
         hasPublicationMetadata={hasPublicationMetadata(activeProjectState?.publication_metadata)}
+        openProjectConfiguration={() => setIsProjectConfigurationOpen(true)}
         openAiIntegration={() => setIsAiIntegrationOpen(true)}
         isDark={isDark}
         setIsDark={setIsDark}
@@ -879,7 +875,10 @@ export default function EditorScreen() {
             handlePasteImage={() => { void localImport.pasteImage(); }}
             isImporting={localImport.busy || isSaving || !isLoaded}
             handleRedraw={openCodexRedraw}
+            pageSettings={projectState?.page_settings}
+            handleTogglePrintOnly={togglePagePrintOnly}
             hasTitle={hasStoryTitle(globalScript)}
+            backCoverIndex={projectState && isBackCoverPage(projectState, images.length - 1) ? images.length - 1 : undefined}
             imageAdjustments={projectState?.image_adjustments}
             textOverlays={textOverlays}
             storyPlaceholders={storyPlaceholders}
@@ -887,102 +886,129 @@ export default function EditorScreen() {
             canvasHeight={canvasH}
           />
           {/* Center: Main Canvas */}
-          <main ref={viewportRef} className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-muted p-8">
-            {selectedIdx !== null && images[selectedIdx] ? (
-              <div style={{
-                width: `${canvasW * canvasScale}px`,
-                height: `${canvasH * canvasScale}px`,
-              }}>
-                <div 
-                  ref={containerRef}
-                  data-storybook-page-canvas
-                  className="relative shadow-2xl ring-1 ring-border/50 bg-background/50 backdrop-blur-3xl rounded-sm"
-                  style={{
-                    width: `${canvasW}px`,
-                    height: `${canvasH}px`,
-                    transform: `scale(${canvasScale})`,
-                    transformOrigin: 'top left',
+          <main className="canvas-workspace flex min-h-0 flex-1 flex-col overflow-hidden bg-muted">
+            <div className="flex h-11 shrink-0 items-center justify-center gap-1 border-b border-border bg-card px-2"
+              role="group" aria-label={t('rightSidebar.canvasTools')} data-canvas-tools>
+              {([
+                { tool: 'text', label: 'rightSidebar.canvasTextTool', Icon: Type },
+                { tool: 'image', label: 'rightSidebar.canvasImageTool', Icon: ImageIcon },
+              ] as const).map(({ tool, label, Icon }) => (
+                <button key={tool} type="button" data-canvas-tool={tool}
+                  aria-pressed={activeCanvasTool === tool}
+                  aria-controls="canvas-tool-panel"
+                  disabled={!selectedPage}
+                  onClick={() => {
+                    setIsRightOpen(true);
+                    setRightWorkspace({ tool, active: 'tool' });
                   }}
-                >
-                  {selectedPlaceholder ? (
-                    <div className="absolute inset-0" onContextMenu={event => {
-                      event.preventDefault();
-                      if (selectedIdx !== null && selectedImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedImageUrl, index: selectedIdx });
-                    }}>
-                      <StudioBlankPage {...selectedPlaceholder} />
-                    </div>
-                  ) : <>
-                  <div className="absolute inset-0 overflow-hidden rounded-sm flex items-center justify-center">
-                    {selectedPage && (() => {
-                      const imageLayer = selectedPage.image;
-                      const isTransparent = imageLayer.backgroundColor === 'transparent';
-                      const transparentBgStyle = {
-                        backgroundImage: 'linear-gradient(45deg, #e5e5e5 25%, transparent 25%), linear-gradient(-45deg, #e5e5e5 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e5e5e5 75%), linear-gradient(-45deg, transparent 75%, #e5e5e5 75%)',
-                        backgroundSize: '20px 20px',
-                        backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
-                        backgroundColor: '#ffffff'
-                      };
-                      return (
-                        <div
-                          className="absolute inset-0 flex items-center justify-center transition-colors"
-                          style={isTransparent ? transparentBgStyle : { backgroundColor: imageLayer.backgroundColor }}
-                          onContextMenu={event => {
-                            event.preventDefault();
-                            const source = selectedIdx === null ? null : images[selectedIdx];
-                            if (!source || selectedIdx === null) return;
-                            setCanvasContextMenu({
-                              x: event.clientX,
-                              y: event.clientY,
-                              id: source,
-                              index: selectedIdx,
-                            });
-                          }}
-                        >
-                          <div className="relative w-full h-full" style={{ transform: `translate(${imageLayer.offsetX}%, ${imageLayer.offsetY}%) scale(${imageLayer.scale})` }}>
-                            <ProImage 
-                              src={imageLayer.source}
-                              className={`w-full h-full object-contain ${imageLayer.source.startsWith('blank://') ? 'bg-white' : ''}`}
-                              adjustments={imageLayer.adjustments}
-                            />
-                          </div>
+                  className={`flex min-w-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 ${activeCanvasTool === tool ? 'border-border bg-muted !text-foreground' : ''}`}>
+                  <Icon size={15} className="shrink-0" aria-hidden="true" />
+                  <span className="truncate">{t(label)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="canvas-workspace-body min-h-0 min-w-0 flex-1 overflow-hidden">
+              <div ref={viewportRef} className="canvas-viewport relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden p-4 lg:p-8">
+                {selectedIdx !== null && images[selectedIdx] ? (
+                  <div style={{
+                    width: `${canvasW * canvasScale}px`,
+                    height: `${canvasH * canvasScale}px`,
+                  }}>
+                    <div
+                      ref={containerRef}
+                      data-storybook-page-canvas
+                      className="relative shadow-2xl ring-1 ring-border/50 bg-background/50 backdrop-blur-3xl rounded-sm"
+                      style={{
+                        width: `${canvasW}px`,
+                        height: `${canvasH}px`,
+                        transform: `scale(${canvasScale})`,
+                        transformOrigin: 'top left',
+                      }}
+                    >
+                      {selectedPlaceholder && !previewTextLayout ? (
+                        <div className="absolute inset-0" onContextMenu={event => {
+                          event.preventDefault();
+                          if (selectedIdx !== null && selectedImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedImageUrl, index: selectedIdx, pageId: pageIds[selectedIdx] });
+                        }}>
+                          <StudioBlankPage {...selectedPlaceholder} />
                         </div>
-                      );
-                    })()}
+                      ) : <>
+                      <div className="absolute inset-0 overflow-hidden rounded-sm flex items-center justify-center">
+                        {selectedPage && (() => {
+                          const imageLayer = selectedPage.image;
+                          const isTransparent = imageLayer.backgroundColor === 'transparent';
+                          const transparentBgStyle = {
+                            backgroundImage: 'linear-gradient(45deg, #e5e5e5 25%, transparent 25%), linear-gradient(-45deg, #e5e5e5 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e5e5e5 75%), linear-gradient(-45deg, transparent 75%, #e5e5e5 75%)',
+                            backgroundSize: '20px 20px',
+                            backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+                            backgroundColor: '#ffffff'
+                          };
+                          return (
+                            <div
+                              className="absolute inset-0 flex items-center justify-center transition-colors"
+                              data-text-layout-placeholder-preview={previewTextLayout || undefined}
+                              style={previewTextLayout ? { backgroundColor: '#7b7b7b' }
+                                : isTransparent ? transparentBgStyle : { backgroundColor: imageLayer.backgroundColor }}
+                              onContextMenu={event => {
+                                event.preventDefault();
+                                const source = selectedIdx === null ? null : images[selectedIdx];
+                                if (!source || selectedIdx === null) return;
+                                setCanvasContextMenu({
+                                  x: event.clientX,
+                                  y: event.clientY,
+                                  id: source,
+                                  index: selectedIdx,
+                                  pageId: pageIds[selectedIdx],
+                                });
+                              }}
+                            >
+                              {!previewTextLayout && <div className="relative w-full h-full" style={{ transform: `translate(${imageLayer.offsetX}%, ${imageLayer.offsetY}%) scale(${imageLayer.scale})` }}>
+                                <ProImage
+                                  src={imageLayer.source}
+                                  className={`w-full h-full object-contain ${imageLayer.source.startsWith('blank://') ? 'bg-white' : ''}`}
+                                  adjustments={imageLayer.adjustments}
+                                />
+                              </div>}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                      {selectedPage?.textLayers.map(layer => (
+                        <StoryTextOverlay
+                          key={layer.id}
+                          layer={layer}
+                          pageWidth={selectedPage.width}
+                          pageHeight={selectedPage.height}
+                          textRef={layer.id === 'main' ? textRef : authorTextRef}
+                          interactive
+                        />
+                      ))}
+                      </>}
+                    </div>
                   </div>
-                  {selectedPage?.textLayers.map(layer => (
-                    <StoryTextOverlay
-                      key={layer.id}
-                      layer={layer}
-                      pageWidth={selectedPage.width}
-                      pageHeight={selectedPage.height}
-                      textRef={layer.id === 'main' ? textRef : authorTextRef}
-                      interactive
-                    />
-                  ))}
-                  </>}
-                </div>
+                ) : images.length === 0 && isLoaded ? (
+                  <div className="flex flex-col items-center gap-4 text-center">
+                    <BookOpen size={30} className="text-muted-foreground" aria-hidden="true" />
+                    <h1 className="text-base font-medium">{t('studio.emptyTitle')}</h1>
+                    <div className="flex flex-wrap justify-center gap-2 text-sm">
+                      <button type="button" onClick={() => openConversation('manuscript')}
+                        className="rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground hover:bg-primary/90">
+                        {t('studio.pasteManuscript')}
+                      </button>
+                      <button type="button" disabled={localImport.busy || isSaving} onClick={() => { void localImport.chooseFiles(); }}
+                        className="rounded-md border border-border bg-background px-3 py-2 hover:bg-card disabled:opacity-50">
+                        {t('studio.importImages')}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-muted-foreground flex flex-col items-center gap-4">
+                    <ImageIcon size={64} className="opacity-30" />
+                    <p className="text-lg">{t('editor.waitingForArtwork')}</p>
+                  </div>
+                )}
               </div>
-            ) : images.length === 0 && isLoaded ? (
-              <div className="flex flex-col items-center gap-4 text-center">
-                <BookOpen size={30} className="text-muted-foreground" aria-hidden="true" />
-                <h1 className="text-base font-medium">{t('studio.emptyTitle')}</h1>
-                <div className="flex flex-wrap justify-center gap-2 text-sm">
-                  <button type="button" onClick={() => openConversation('manuscript')}
-                    className="rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground hover:bg-primary/90">
-                    {t('studio.pasteManuscript')}
-                  </button>
-                  <button type="button" disabled={localImport.busy || isSaving} onClick={() => { void localImport.chooseFiles(); }}
-                    className="rounded-md border border-border bg-background px-3 py-2 hover:bg-card disabled:opacity-50">
-                    {t('studio.importImages')}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="text-muted-foreground flex flex-col items-center gap-4">
-                <ImageIcon size={64} className="opacity-30" />
-                <p className="text-lg">{t('editor.waitingForArtwork')}</p>
-              </div>
-            )}
+            </div>
           </main>
 
           {canvasContextMenu && (
@@ -990,6 +1016,8 @@ export default function EditorScreen() {
               target={canvasContextMenu}
               pageCount={images.length}
               isAiAvailable={isAiAvailable}
+              printOnly={Boolean(projectState && isPagePrintOnly(projectState, canvasContextMenu.pageId ? pageIds.indexOf(canvasContextMenu.pageId) : canvasContextMenu.index))}
+              onTogglePrintOnly={togglePagePrintOnly}
               onDismiss={() => setCanvasContextMenu(null)}
               onRedraw={openCodexRedraw}
               onCopy={handleCopyToClipboard}
@@ -1001,23 +1029,49 @@ export default function EditorScreen() {
           <RightSidebar
             isRightOpen={isRightOpen}
             setIsRightOpen={setIsRightOpen}
-            rightTab={rightTab}
-            onTabChange={(tab, focusPanel) => {
-              if (tab === 'conversation' && focusPanel) openConversation('composer');
-              else selectRightTab(tab);
-            }}
             studioActivity={studioActivity}
+            tool={canvasTool}
+            toolActive={canvasToolActive}
+            onTabChange={tab => setRightWorkspace(previous => ({
+              ...previous, active: tab === 'tool' && previous.tool ? 'tool' : 'conversation',
+            }))}
+            onCloseTool={() => setRightWorkspace({ tool: null, active: 'conversation' })}
+            toolPanel={<CanvasTools key={activeWorkspaceId}
+              tool={canvasTool}
+              projectState={activeProjectState}
+              updateProjectState={updateActiveProjectState}
+              setGlobalScript={setGlobalScript}
+              contentLanguage={resolvedContentLanguage}
+              selectedIdx={selectedIdx}
+              selectedImage={selectedImageUrl}
+              getSelectedPageId={getSelectedPageId}
+              imageMeta={imgMeta}
+              isAiAvailable={isAiAvailable}
+              onAskAiText={() => openConversation('composer')}
+              onRedrawImage={() => {
+                if (selectedIdx !== null && selectedImageUrl) openCodexRedraw(selectedImageUrl, selectedIdx, selectedPageId ?? undefined);
+              }}
+              systemFonts={systemFonts}
+              extractedColors={extractedColors}
+              xyBounds={xyBounds}
+              authorBounds={authorBounds}
+            />}
             conversation={projectState && activeWorkspaceId && (
               <StudioDock
                 workspaceId={activeWorkspaceId}
                 project={projectState}
                 language={resolvedContentLanguage}
                 selectedIndex={selectedIdx}
+                systemFonts={systemFonts}
                 enabled={studioEnabled}
                 available={isAiAvailable}
-                panelActive={activeTab === 'edit' && isRightOpen && rightTab === 'conversation'}
-                focusRequest={rightPane.composer}
-                openManuscriptRequest={rightPane.manuscript}
+                panelActive={activeTab === 'edit' && isRightOpen && !canvasToolActive}
+                focusRequest={conversationRequests.composer}
+                openManuscriptRequest={conversationRequests.manuscript}
+                openRedrawRequest={conversationRequests.redraw}
+                onRevealConversation={showConversation}
+                scriptPanel={<ScriptPanel value={globalScript} onChange={setGlobalScript}
+                  onCursorChange={setSelectedIdx} contentLanguage={resolvedContentLanguage} />}
                 onActivityChange={setStudioActivity}
                 models={models}
                 onSettings={() => setIsAiIntegrationOpen(true)}
@@ -1025,36 +1079,11 @@ export default function EditorScreen() {
                 selectPage={setSelectedIdx}
                 undo={undo}
                 canUndo={canUndo}
+                getProjectSnapshot={getProjectSnapshot}
+                prepareGeneration={prepareGeneration}
                 {...studio}
               />
             )}
-            projectState={activeProjectState}
-            updateProjectState={updateActiveProjectState}
-            globalScript={globalScript}
-            setGlobalScript={setGlobalScript}
-            contentLanguages={contentLanguages}
-            activeContentLanguage={resolvedContentLanguage}
-            defaultContentLanguage={defaultContentLanguage}
-            setActiveContentLanguage={setActiveContentLanguage}
-            addContentLanguage={handleAddContentLanguage}
-            removeContentLanguage={handleRemoveContentLanguage}
-            renameContentLanguage={handleRenameContentLanguage}
-            imgMeta={imgMeta}
-            canvasW={canvasW}
-            canvasH={canvasH}
-            selectedIdx={selectedIdx}
-            setSelectedIdx={setSelectedIdx}
-            selectedImage={selectedIdx === null ? null : images[selectedIdx] || null}
-            isAiAvailable={isAiAvailable}
-            onTextDesign={() => { if (selectedPage?.textLayers.some(l => l.id === 'main')) setTextDesign({ page: structuredClone(selectedPage), key: textDesignKey }); }}
-            onRedrawImage={() => {
-              if (selectedIdx === null || !images[selectedIdx]) return;
-              openCodexRedraw(images[selectedIdx], selectedIdx);
-            }}
-            systemFonts={systemFonts}
-            extractedColors={extractedColors}
-            xyBounds={xyBounds}
-            authorBounds={authorBounds}
           />
       </div>
       {activeTab === 'print' && (
@@ -1085,13 +1114,29 @@ export default function EditorScreen() {
         </div>
       )}
 
-      {textDesign && <TextDesignDialog page={textDesign.page} stale={textDesign.key !== textDesignKey}
-        aiAvailable={isAiAvailable} onClose={() => setTextDesign(null)} onApply={layer => {
-          if (activeProjectState && textDesign.key === textDesignKey) {
-            updateActiveProjectState(candidatePatch(activeProjectState, textDesign.page, layer));
-            setTextDesign(null);
-          }
-        }} />}
+      {isProjectConfigurationOpen && projectState && (
+        <ProjectConfigurationDialog
+          onClose={() => setIsProjectConfigurationOpen(false)}
+          languageSettings={{
+            languages: contentLanguages,
+            activeLanguage: resolvedContentLanguage,
+            defaultLanguage: defaultContentLanguage,
+            projectState,
+            isAiAvailable,
+            onChange: setActiveContentLanguage,
+            onAdd: handleAddContentLanguage,
+            onRemove: handleRemoveContentLanguage,
+            onRename: handleRenameContentLanguage,
+          }}
+          canvasSettings={{
+            width: canvasW,
+            height: canvasH,
+            fixed: Boolean(projectState.canvas_size_fixed),
+            imageSize: imgMeta,
+            onApply: (width, height) => updateActiveProjectState({ canvas_width: width, canvas_height: height, canvas_size_fixed: true }),
+          }}
+        />
+      )}
       <AiIntegrationDialog
         open={isAiIntegrationOpen}
         onClose={() => setIsAiIntegrationOpen(false)}
@@ -1100,16 +1145,6 @@ export default function EditorScreen() {
         isAiProviderAvailable={isAiAvailable}
         onAiEnabledChange={setAiEnabled}
         onAiProviderChange={setAiProvider}
-      />
-
-      <CodexImageDialog
-        request={codexImageRequest}
-        prepareGeneration={async expectedLastModified => {
-          if (!codexImageRequest) throw new Error('PROJECT_CHANGED');
-          return prepareGeneration(codexImageRequest.workspaceId, expectedLastModified);
-        }}
-        onClose={() => setCodexImageRequest(null)}
-        onCreated={pageIndex => setSelectedIdx(pageIndex)}
       />
 
       {/* Bottom Status Bar */}
@@ -1123,6 +1158,7 @@ export default function EditorScreen() {
              ) : (
                  <span>{t('editor.ready')}</span>
              )}
+             {isLoaded && <span className="hidden max-w-20 truncate sm:inline" title={t('contentLanguage.label')}>{resolvedContentLanguage}</span>}
              {activeTab === 'edit' && (
                <div className="flex items-center gap-2 ml-4 border-l border-border pl-4">
                  <ZoomIn size={14} className="text-muted-foreground" />

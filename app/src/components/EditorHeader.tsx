@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, FileBox, Undo2, Redo2, Save, FolderOpen, XCircle, Loader2, Download, BookMarked, Package, Moon, Sun, Settings, ChevronDown } from 'lucide-react';
+import { Bot, FileBox, Undo2, Redo2, Save, FolderOpen, XCircle, Loader2, Download, BookMarked, Package, Moon, Sun, Settings, Settings2, ChevronDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ProjectState } from '../project/model';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -29,6 +29,7 @@ interface EditorHeaderProps {
   isPublicationExportBusy: boolean;
   openPublicationMetadata: () => void;
   hasPublicationMetadata: boolean;
+  openProjectConfiguration: () => void;
   openAiIntegration: () => void;
   isDark: boolean;
   setIsDark: (dark: boolean) => void;
@@ -56,6 +57,7 @@ export function EditorHeader({
   isPublicationExportBusy,
   openPublicationMetadata,
   hasPublicationMetadata,
+  openProjectConfiguration,
   openAiIntegration,
   isDark,
   setIsDark,
@@ -63,6 +65,7 @@ export function EditorHeader({
   const { t } = useTranslation();
   const [activeMenu, setActiveMenu] = useState<'publication' | 'settings' | null>(null);
   const menuRootRef = useRef<HTMLDivElement>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const exportProgress = webPublicationProgress || electronicPdfProgress;
 
   useEffect(() => {
@@ -202,6 +205,7 @@ export function EditorHeader({
             <div className="relative">
               <button
                 type="button"
+                ref={settingsButtonRef}
                 onClick={() => setActiveMenu(menu => menu === 'settings' ? null : 'settings')}
                 className={`flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${activeMenu === 'settings' ? 'bg-muted text-primary' : 'text-foreground hover:bg-muted'}`}
                 title={t('header.settings')}
@@ -214,6 +218,20 @@ export function EditorHeader({
               </button>
               {activeMenu === 'settings' && (
                 <div className="absolute right-0 top-full z-50 mt-2 w-64 rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-lg">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    data-project-configuration-trigger
+                    disabled={!projectState}
+                    onClick={() => {
+                      settingsButtonRef.current?.focus();
+                      runMenuAction(openProjectConfiguration);
+                    }}
+                    className={MENU_ITEM_CLASS}
+                  >
+                    <Settings2 size={14} className="text-muted-foreground" aria-hidden="true" />
+                    <span>{t('header.projectConfiguration')}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => runMenuAction(openAiIntegration)}

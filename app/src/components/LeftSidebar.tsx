@@ -5,7 +5,7 @@ import { LayoutTemplate, Archive, ChevronLeft, ChevronRight, FilePlus, ImagePlus
 import { useTranslation } from 'react-i18next';
 import { SortableImageItem } from './SortableImageItem';
 import { PageImageContextMenu, type PageImageMenuTarget } from './PageImageContextMenu';
-import type { ImageAdjustments } from '../project/model';
+import type { ImageAdjustments, ProjectState } from '../project/model';
 import type { StoryTextLayer } from '../utils/storyPageRenderer';
 import type { StudioBlankPageProps } from './studio/StudioBlankPage';
 
@@ -30,8 +30,11 @@ interface LeftSidebarProps {
   handleImportImages: () => void;
   handlePasteImage: () => void;
   isImporting: boolean;
-  handleRedraw: (id: string, idx: number) => void;
+  handleRedraw: (id: string, idx: number, pageId?: string) => void;
+  pageSettings?: ProjectState['page_settings'];
+  handleTogglePrintOnly?: (target: PageImageMenuTarget) => void;
   hasTitle?: boolean;
+  backCoverIndex?: number;
   imageAdjustments?: Record<string, ImageAdjustments>;
   textOverlays?: Record<number, StoryTextLayer[]>;
   storyPlaceholders?: Record<number, StudioBlankPageProps>;
@@ -61,7 +64,10 @@ export function LeftSidebar({
   handlePasteImage,
   isImporting,
   handleRedraw,
+  pageSettings,
+  handleTogglePrintOnly,
   hasTitle,
+  backCoverIndex,
   imageAdjustments,
   textOverlays,
   storyPlaceholders,
@@ -125,7 +131,9 @@ export function LeftSidebar({
 
   const onContextMenu = (e: React.MouseEvent, id: string, idx: number) => {
     e.preventDefault();
-    setContextMenu({ x: e.clientX, y: e.clientY, id, index: idx });
+    e.stopPropagation();
+    const anchor = e.type === 'click' ? e.currentTarget.getBoundingClientRect() : undefined;
+    setContextMenu({ x: anchor?.left ?? e.clientX, y: anchor?.bottom ?? e.clientY, id, index: idx, pageId: pageIds?.[idx] });
     setIsNewPageMenuOpen(false);
   };
 
@@ -237,9 +245,11 @@ export function LeftSidebar({
                     onDelete={handleDelete}
                     onContextMenu={onContextMenu}
                     hasTitle={hasTitle}
+                    isBackCover={idx === backCoverIndex}
                     imageAdjustment={imageAdjustments?.[String(idx)]}
                     textOverlays={textOverlays?.[idx]}
                     storyPlaceholder={storyPlaceholders?.[idx]}
+                    printOnly={pageSettings?.[String(idx)]?.print_only === true}
                     canvasSize={canvasSize}
                     canvasHeight={canvasHeight}
                   />
@@ -262,6 +272,8 @@ export function LeftSidebar({
           target={contextMenu}
           pageCount={images.length}
           isAiAvailable={isAiAvailable}
+          printOnly={pageSettings?.[String(contextMenu.pageId && pageIds ? pageIds.indexOf(contextMenu.pageId) : contextMenu.index)]?.print_only === true}
+          onTogglePrintOnly={handleTogglePrintOnly}
           onDismiss={() => setContextMenu(null)}
           onMoveToTop={handleMoveToTop}
           onMoveToBottom={handleMoveToBottom}

@@ -34,10 +34,7 @@ pub fn create_project(
     manager: State<ProjectManager>,
     options: Option<NewStorybookOptions>,
 ) -> Result<ProjectInfo, String> {
-    let state = match options {
-        Some(options) => ProjectState::new_storybook(options)?,
-        None => ProjectState::default(),
-    };
+    let state = ProjectState::new_storybook(options)?;
     let _guard = manager
         .operation_lock
         .lock()

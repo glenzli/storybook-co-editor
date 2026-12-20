@@ -1,6 +1,9 @@
 use crate::codex_binary::codex_candidates;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -35,11 +38,23 @@ const DISABLED_FEATURES: &[&str] = &[
     "view_image",
 ];
 
+pub(crate) fn response_json_text(message: &str) -> &str {
+    let trimmed = message.trim();
+    trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|value| value.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 pub(crate) struct CodexSession {
     child: Child,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<ChildStdout>,
     message_limit: u64,
+    next_dynamic_request_id: i64,
+    last_dynamic_turn_id: Option<String>,
 }
 
 impl CodexSession {
@@ -185,6 +200,305 @@ impl CodexSession {
     }
 }
 
+const MAX_DYNAMIC_TOOL_CALLS: usize = 32;
+
+pub(crate) struct RegisteredToolCall {
+    pub(crate) name: String,
+    pub(crate) arguments: Value,
+}
+
+pub(crate) trait RegisteredToolHandler: Send {
+    fn call(
+        &mut self,
+        call: RegisteredToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>>;
+}
+
+pub(crate) fn tool_text(value: &Value) -> Value {
+    json!({"type":"inputText","text":value.to_string()})
+}
+
+fn protocol_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+fn rpc_request_key(id: &Value) -> Option<String> {
+    if let Some(number) = id.as_i64() {
+        Some(format!("number:{number}"))
+    } else {
+        id.as_str()
+            .filter(|id| protocol_token(id))
+            .map(|id| format!("string:{id}"))
+    }
+}
+
+fn tool_error_reason(error: &str) -> &str {
+    let reason = error.rsplit('|').next().unwrap_or(error);
+    if !reason.is_empty()
+        && reason.len() <= 128
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        reason
+    } else {
+        "EDITOR_TOOL_FAILED"
+    }
+}
+
+fn tool_error_field(error: &str) -> Option<&str> {
+    let mut parts = error.split('|');
+    if parts.next()? != "STUDIO_TOOL_ARGUMENTS_INVALID" {
+        return None;
+    }
+    let field = parts.next()?;
+    if parts.next().is_none() || parts.next().is_some() {
+        return None;
+    }
+    (field.starts_with('$')
+        && field.len() <= 256
+        && field.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'.' | b'[' | b']' | b'$' | b'<' | b'>')
+        }))
+    .then_some(field)
+}
+
+fn fatal_editor_error(error: &str) -> bool {
+    matches!(
+        error.split('|').next(),
+        Some(
+            "PROJECT_CHANGED"
+                | "PROJECT_WORKSPACE_CHANGED"
+                | "STALE_PROJECT_STATE"
+                | "CODEX_REQUEST_CANCELLED"
+        )
+    )
+}
+
+fn dynamic_tool_name_allowed(tool_names: &HashSet<String>, item: &Value, name_field: &str) -> bool {
+    item[name_field]
+        .as_str()
+        .is_some_and(|name| tool_names.contains(name))
+        && item.get("namespace").is_none_or(Value::is_null)
+}
+
+fn match_dynamic_turn(active: &mut Option<String>, id: &str) -> Result<(), String> {
+    if !protocol_token(id) || active.as_deref().is_some_and(|active| active != id) {
+        return Err("CODEX_PROTOCOL_ERROR".to_string());
+    }
+    if active.is_none() {
+        *active = Some(id.to_owned());
+    }
+    Ok(())
+}
+
+impl CodexSession {
+    /// Start a tool-enabled conversation turn. The JSON-RPC request ID is
+    /// monotonically allocated within this process; no outputSchema is sent.
+    pub(crate) async fn run_dynamic_turn(
+        &mut self,
+        thread_id: &str,
+        model: &str,
+        effort: Option<&str>,
+        input: Vec<Value>,
+        tool_names: &HashSet<String>,
+        handler: &mut impl RegisteredToolHandler,
+    ) -> Result<Option<String>, String> {
+        let request_id = self.next_dynamic_request_id;
+        self.next_dynamic_request_id = self
+            .next_dynamic_request_id
+            .checked_add(1)
+            .ok_or("CODEX_PROTOCOL_ERROR")?;
+        let mut params = json!({"threadId":thread_id,"model":model,"input":input});
+        if let Some(effort) = effort {
+            params["effort"] = json!(effort);
+        }
+        self.send(json!({"jsonrpc":"2.0","id":request_id,"method":"turn/start","params":params}))
+            .await?;
+
+        let mut active_turn = None;
+        let mut acknowledged = false;
+        let mut completed = false;
+        let mut call_ids = HashMap::<String, String>::new();
+        let mut request_ids = HashSet::new();
+        let mut tool_items = HashMap::<String, String>::new();
+        let mut final_text = None;
+        let mut partial_text = None;
+        while !acknowledged || !completed {
+            let message = self.next_message().await?;
+            let method = message["method"].as_str();
+            if let (Some(method), Some(id)) = (method, message.get("id")) {
+                if method != "item/tool/call" {
+                    self.reject_server_request(&message).await?;
+                    return Err("CODEX_TOOL_BLOCKED".to_string());
+                }
+                let params = &message["params"];
+                let call_id = params["callId"].as_str().filter(|id| protocol_token(id));
+                let tool_name = params["tool"].as_str();
+                let request_key = rpc_request_key(id);
+                let valid = !completed
+                    && params["threadId"].as_str() == Some(thread_id)
+                    && active_turn.as_deref().is_some()
+                    && params["turnId"].as_str() == active_turn.as_deref()
+                    && dynamic_tool_name_allowed(tool_names, params, "tool")
+                    && params.get("arguments").is_some()
+                    && call_id.is_some_and(|id| !call_ids.contains_key(id))
+                    && request_key
+                        .as_ref()
+                        .is_some_and(|key| !request_ids.contains(key))
+                    && call_ids.len() < MAX_DYNAMIC_TOOL_CALLS;
+                if !valid {
+                    self.reject_server_request(&message).await?;
+                    return Err("CODEX_TOOL_BLOCKED".to_string());
+                }
+                let call_id = call_id.unwrap_or_default().to_owned();
+                let name = tool_name.unwrap_or_default().to_owned();
+                if tool_items
+                    .get(&call_id)
+                    .is_some_and(|registered| registered != &name)
+                {
+                    self.reject_server_request(&message).await?;
+                }
+                call_ids.insert(call_id, name.clone());
+                request_ids.insert(request_key.unwrap_or_default());
+                let response = handler
+                    .call(RegisteredToolCall {
+                        name,
+                        arguments: params["arguments"].clone(),
+                    })
+                    .await;
+                let fatal = response
+                    .as_ref()
+                    .err()
+                    .filter(|error| fatal_editor_error(error))
+                    .cloned();
+                let result = match response {
+                    Ok(content_items) => json!({"success":true,"contentItems":content_items}),
+                    Err(error) => {
+                        let mut receipt =
+                            json!({"status":"rejected","reason":tool_error_reason(&error)});
+                        if let Some(field) = tool_error_field(&error) {
+                            receipt["field"] = json!(field);
+                        }
+                        json!({"success":false,"contentItems":[tool_text(&receipt)]})
+                    }
+                };
+                self.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                    .await?;
+                if let Some(error) = fatal {
+                    return Err(error);
+                }
+                continue;
+            }
+
+            if message["id"].as_i64() == Some(request_id) {
+                if acknowledged || message.get("error").is_some() {
+                    return Err("CODEX_REQUEST_FAILED".to_string());
+                }
+                let id = message
+                    .pointer("/result/turn/id")
+                    .and_then(Value::as_str)
+                    .ok_or("CODEX_PROTOCOL_ERROR")?;
+                match_dynamic_turn(&mut active_turn, id)?;
+                acknowledged = true;
+                continue;
+            }
+            if message.pointer("/params/threadId").and_then(Value::as_str) != Some(thread_id) {
+                continue;
+            }
+            match method {
+                Some("turn/started" | "turn/completed") => {
+                    let id = message
+                        .pointer("/params/turn/id")
+                        .and_then(Value::as_str)
+                        .ok_or("CODEX_PROTOCOL_ERROR")?;
+                    if self.last_dynamic_turn_id.as_deref() == Some(id) {
+                        continue;
+                    }
+                    match_dynamic_turn(&mut active_turn, id)?;
+                    if method == Some("turn/completed") {
+                        if message
+                            .pointer("/params/turn/status")
+                            .and_then(Value::as_str)
+                            != Some("completed")
+                        {
+                            return Err("CODEX_REQUEST_FAILED".to_string());
+                        }
+                        completed = true;
+                    }
+                }
+                Some("item/started" | "item/completed") => {
+                    let id = message
+                        .pointer("/params/turnId")
+                        .and_then(Value::as_str)
+                        .ok_or("CODEX_PROTOCOL_ERROR")?;
+                    if self.last_dynamic_turn_id.as_deref() == Some(id) {
+                        continue;
+                    }
+                    match_dynamic_turn(&mut active_turn, id)?;
+                    let item = message
+                        .pointer("/params/item")
+                        .ok_or("CODEX_PROTOCOL_ERROR")?;
+                    match item["type"].as_str() {
+                        Some("userMessage" | "reasoning" | "contextCompaction" | "plan") => (),
+                        Some("agentMessage") => {
+                            if method == Some("item/completed") {
+                                let text = item["text"].as_str().ok_or("CODEX_PROTOCOL_ERROR")?;
+                                match item["phase"].as_str() {
+                                    Some("commentary") => (),
+                                    Some("partial_answer") => partial_text = Some(text.to_owned()),
+                                    Some("final_answer") | None => {
+                                        final_text = Some(text.to_owned())
+                                    }
+                                    _ => return Err("CODEX_PROTOCOL_ERROR".to_string()),
+                                }
+                            }
+                        }
+                        Some("dynamicToolCall") => {
+                            let item_id = item["id"]
+                                .as_str()
+                                .filter(|id| protocol_token(id))
+                                .ok_or("CODEX_PROTOCOL_ERROR")?;
+                            if !dynamic_tool_name_allowed(tool_names, item, "tool") {
+                                return Err("CODEX_TOOL_BLOCKED".to_string());
+                            }
+                            let name = item["tool"].as_str().ok_or("CODEX_PROTOCOL_ERROR")?;
+                            if tool_items.get(item_id).is_some_and(|tool| tool != name)
+                                || call_ids.get(item_id).is_some_and(|tool| tool != name)
+                            {
+                                return Err("CODEX_TOOL_BLOCKED".to_string());
+                            }
+                            tool_items.insert(item_id.to_owned(), name.to_owned());
+                        }
+                        Some("functionCallOutput") => {
+                            if !dynamic_tool_name_allowed(tool_names, item, "name")
+                                || !item["name"]
+                                    .as_str()
+                                    .is_some_and(|name| call_ids.values().any(|tool| tool == name))
+                            {
+                                return Err("CODEX_TOOL_BLOCKED".to_string());
+                            }
+                        }
+                        _ => return Err("CODEX_TOOL_BLOCKED".to_string()),
+                    }
+                }
+                Some("error")
+                    if message
+                        .pointer("/params/willRetry")
+                        .and_then(Value::as_bool)
+                        != Some(true) =>
+                {
+                    return Err("CODEX_REQUEST_FAILED".to_string());
+                }
+                _ => (),
+            }
+        }
+        self.last_dynamic_turn_id = active_turn;
+        Ok(final_text.or(partial_text))
+    }
+}
+
 async fn available_codex_binaries() -> Result<Vec<PathBuf>, String> {
     tokio::task::spawn_blocking(codex_candidates)
         .await
@@ -294,6 +608,8 @@ pub(crate) fn spawn_session(
         stdin,
         stdout: BufReader::new(stdout),
         message_limit,
+        next_dynamic_request_id: 100,
+        last_dynamic_turn_id: None,
     })
 }
 
@@ -528,6 +844,21 @@ impl StoryboardCodex {
         model: &str,
         instructions: &str,
     ) -> Result<String, String> {
+        self.start_thread_with_tools(work_dir, model, instructions, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn start_thread_with_tools(
+        &mut self,
+        work_dir: &Path,
+        model: &str,
+        instructions: &str,
+        dynamic_tools: Vec<Value>,
+    ) -> Result<String, String> {
+        if !dynamic_tools.is_empty() {
+            // Dynamic image read results also appear in item notifications.
+            self.session.message_limit = MAX_MESSAGE_BYTES;
+        }
         let response = self
             .session
             .call(
@@ -539,7 +870,7 @@ impl StoryboardCodex {
                     "permissions": self.profile,
                     "approvalPolicy": "never",
                     "model": model,
-                    "dynamicTools": [],
+                    "dynamicTools": dynamic_tools,
                     "environments": [],
                     "runtimeWorkspaceRoots": [],
                     "personality": "none",
@@ -797,12 +1128,13 @@ send(method="turn/completed", params={"threadId":"fixture-thread","turn":{"id":"
                     .unwrap();
                     assert_eq!(result.encoded.as_deref(), Some("cG5nLWJ5dGVz"));
                 } else {
-                    let reply = crate::storyboard_chat::run_turn(
+                    let reply = crate::storyboard_chat::run_structured_turn(
                         &mut session,
                         "fixture-thread",
                         "fixture-model",
                         effort,
                         input,
+                        json!({"type":"object","properties":{"reply":{"type":"string"},"actions":{"type":"array"}}}),
                     )
                     .await;
                     if mode == "blocked" {
@@ -821,6 +1153,123 @@ send(method="turn/completed", params={"threadId":"fixture-thread","turn":{"id":"
                     .unwrap()
                     .unwrap();
             assert!(status.success(), "fixture mode {mode}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Python 3 for the real stdio dynamic-tool protocol fixture"]
+    async fn registered_editor_tools_reuse_native_thread_with_direct_image_continuation() {
+        const FIXTURE: &str = r#"
+import json,sys
+def receive(): return json.loads(sys.stdin.readline())
+def send(**message): print(json.dumps(message),flush=True)
+mode=sys.argv[1]
+start=receive()
+assert start["method"]=="thread/start"
+assert [tool["name"] for tool in start["params"]["dynamicTools"]]==["get_page_images","edit_pages"]
+assert start["params"]["ephemeral"] is True and start["params"]["approvalPolicy"]=="never"
+send(id=start["id"],result={"thread":{"id":"native-thread","ephemeral":True},
+    "cwd":start["params"]["cwd"],"activePermissionProfile":{"id":"fixture-profile"},
+    "approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":False},"instructionSources":[]})
+for index in range(1 if mode=="blocked" else 2):
+    turn=receive(); params=turn["params"]
+    assert turn["method"]=="turn/start" and params["threadId"]=="native-thread"
+    assert turn["id"]==100+index and "outputSchema" not in params
+    assert params["effort"] == ("low" if index==0 else "high")
+    if index==1: assert any(item["type"]=="image" for item in params["input"])
+    turn_id="native-turn-"+str(index)
+    send(method="turn/started",params={"threadId":"native-thread","turn":{"id":turn_id,"status":"inProgress"}})
+    send(id=turn["id"],result={"turn":{"id":turn_id,"status":"inProgress"}})
+    name="get_page_images" if index==0 else "edit_pages"
+    if mode=="blocked": name="shell"
+    call_id="call-"+str(index)
+    arguments={"pageIds":["page-2"]} if index==0 else {"edits":[{"pageId":"page-2","changes":{"alignment":"center"}}]}
+    send(id="tool-"+str(index),method="item/tool/call",params={"threadId":"native-thread","turnId":turn_id,
+        "callId":call_id,"tool":name,"namespace":None,"arguments":arguments})
+    result=receive()
+    assert result["id"]=="tool-"+str(index)
+    if mode=="blocked":
+        assert "error" in result
+        sys.exit(0)
+    assert result["result"]["success"] is True
+    assert result["result"]["contentItems"][0]["type"]=="inputText"
+    send(method="item/completed",params={"threadId":"native-thread","turnId":turn_id,
+        "item":{"id":call_id,"type":"dynamicToolCall","tool":name,"namespace":None,
+            "arguments":arguments,"status":"completed","success":True}})
+    send(method="item/completed",params={"threadId":"native-thread","turnId":turn_id,
+        "item":{"id":"answer-"+str(index),"type":"agentMessage","phase":"final_answer","text":"plain answer "+str(index)}})
+    send(method="turn/completed",params={"threadId":"native-thread","turn":{"id":turn_id,"status":"completed"}})
+"#;
+        #[derive(Default)]
+        struct Handler(Vec<RegisteredToolCall>);
+        impl RegisteredToolHandler for Handler {
+            fn call(
+                &mut self,
+                call: RegisteredToolCall,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+                Box::pin(async move {
+                    self.0.push(call);
+                    Ok(vec![tool_text(&json!({"status":"staged"}))])
+                })
+            }
+        }
+        let root = TaskDirectory::create().unwrap();
+        let specs = vec![
+            json!({"type":"function","name":"get_page_images","description":"Read","inputSchema":{"type":"object"}}),
+            json!({"type":"function","name":"edit_pages","description":"Edit","inputSchema":{"type":"object"}}),
+        ];
+        let names = ["get_page_images", "edit_pages"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for mode in ["reuse", "blocked"] {
+            let mut command = Command::new("python3");
+            command.args(["-u", "-c", FIXTURE, mode]);
+            let mut codex = StoryboardCodex {
+                session: spawn_session(command, root.path(), MAX_TEXT_MESSAGE_BYTES).unwrap(),
+                profile: "fixture-profile".to_owned(),
+                codex_home: None,
+            };
+            let thread = codex
+                .start_thread_with_tools(root.path(), "fixture-model", "Fixture", specs.clone())
+                .await
+                .unwrap();
+            let mut handler = Handler::default();
+            let first = codex
+                .session
+                .run_dynamic_turn(
+                    &thread,
+                    "fixture-model",
+                    Some("low"),
+                    vec![json!({"type":"text","text":"First request","text_elements":[]})],
+                    &names,
+                    &mut handler,
+                )
+                .await;
+            if mode == "blocked" {
+                assert_eq!(first.unwrap_err(), "CODEX_TOOL_BLOCKED");
+                assert!(handler.0.is_empty());
+            } else {
+                assert_eq!(first.unwrap().as_deref(), Some("plain answer 0"));
+                let second = codex.session.run_dynamic_turn(&thread,"fixture-model",Some("high"),
+                    vec![
+                        json!({"type":"text","text":"Continue with requested page image","text_elements":[]}),
+                        json!({"type":"image","url":"data:image/png;base64,Zml4dHVyZQ=="})
+                    ],&names,&mut handler).await.unwrap();
+                assert_eq!(second.as_deref(), Some("plain answer 1"));
+                assert_eq!(handler.0.len(), 2);
+                assert_eq!(handler.0[0].name, "get_page_images");
+                assert_eq!(handler.0[1].arguments["edits"][0]["pageId"], "page-2");
+            }
+            assert!(tokio::time::timeout(
+                tokio::time::Duration::from_secs(5),
+                codex.session.child.wait()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
         }
     }
 

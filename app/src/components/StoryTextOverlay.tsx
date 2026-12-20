@@ -27,13 +27,8 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
   if (!context || !layer.text) return null;
   const page = { width: pageWidth, height: pageHeight, textLayers: [layer] } as StoryPage;
   const [layout] = layoutStoryPageText(context, page);
-  const widths = layout.lines.map(line => {
-    context.font = `${layout.fontWeight} ${layout.fontSize}px ${layout.fontFamilyStack}`;
-    return context.measureText(line.text).width;
-  });
-  const width = Math.max(1, ...widths), height = layout.lines.length * layout.lineHeight;
-  const x = layout.lines[0].x - width / 2;
-  const y = layout.lines[0].y - layout.lineHeight;
+  const { x, y, width, height } = layout.bounds;
+  const textAnchor = layout.alignment === 'left' ? 'start' : layout.alignment === 'right' ? 'end' : 'middle';
   return <div ref={textRef} className={hideOnPdfExport ? 'hide-on-export' : undefined}
     style={{ position: 'absolute', left: x * scale, top: y * scale,
       width: width * scale, height: height * scale, pointerEvents: interactive ? 'auto' : 'none' }}>
@@ -64,10 +59,10 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
         : <rect x={layout.backdrop.x} y={layout.backdrop.y} width={layout.backdrop.width} height={layout.backdrop.height}
           rx={layout.backdrop.radius} fill={layout.backdrop.color} />)}
       <g fontFamily={layout.fontFamilyStack} fontWeight={layout.fontWeight} fontSize={layout.fontSize}
-        textAnchor="middle" dominantBaseline="text-after-edge" strokeLinejoin="round">
+        textAnchor={textAnchor} dominantBaseline="text-after-edge" strokeLinejoin="round">
         {layout.shadow && layout.lines.map((line, index) => <text key={`h${index}`} x={line.x} y={line.y}
           fill="none" stroke={layout.shadow!.color} strokeWidth={layout.shadow!.spread * 2}
-          style={{ filter: `drop-shadow(0px 0px ${layout.shadow!.blur / 2}px ${layout.shadow!.color})` }}>{line.text}</text>)}
+          style={{ whiteSpace: 'pre', filter: `drop-shadow(0px 0px ${layout.shadow!.blur / 2}px ${layout.shadow!.color})` }}>{line.text}</text>)}
         {layout.lines.map((line, index) => <text key={index} x={line.x} y={line.y}
           fill={layout.color} stroke={layout.stroke?.color || 'none'} strokeWidth={layout.stroke?.width || 0}
           paintOrder="stroke fill" style={{ whiteSpace: 'pre' }}>{line.text}</text>)}

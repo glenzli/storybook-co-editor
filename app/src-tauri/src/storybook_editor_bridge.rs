@@ -20,14 +20,15 @@ const MAX_REPLY_BYTES: usize = 12_000_000;
 pub(crate) enum EditorRequestKind {
     Context,
     Preview,
-    Edit,
+    StudioTool,
 }
 
 impl EditorRequestKind {
     fn timeout(self) -> Duration {
         match self {
-            Self::Context => Duration::from_secs(4),
-            Self::Preview | Self::Edit => Duration::from_secs(20),
+            Self::Context => Duration::from_secs(10),
+            Self::Preview => Duration::from_secs(20),
+            Self::StudioTool => Duration::from_secs(600),
         }
     }
 }
@@ -45,8 +46,26 @@ struct EditorRequest<'a> {
     language: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page_id: Option<&'a str>,
+    #[serde(flatten)]
+    studio: Option<StudioToolPayload<'a>>,
+}
+
+/// A validated editor plan from an external tool call. Studio owns execution
+/// and reports the actual application, proposal, queue or clarification result.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StudioToolPayload<'a> {
+    pub plan: &'a Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    actions: Option<&'a [Value]>,
+    pub attachments: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_feedback: Option<&'a Value>,
 }
 
 struct PendingReply {
@@ -127,8 +146,50 @@ pub(crate) async fn live_editor_request(
     expected_last_modified: Option<&str>,
     language: Option<&str>,
     page_id: Option<&str>,
-    actions: Option<&[Value]>,
 ) -> Result<Map<String, Value>, String> {
+    request_editor(
+        app,
+        kind,
+        workspace_id,
+        expected_last_modified,
+        language,
+        page_id,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn live_studio_tool_request(
+    app: &AppHandle,
+    workspace_id: &str,
+    expected_last_modified: &str,
+    language: &str,
+    payload: StudioToolPayload<'_>,
+) -> Result<Map<String, Value>, String> {
+    request_editor(
+        app,
+        EditorRequestKind::StudioTool,
+        Some(workspace_id),
+        Some(expected_last_modified),
+        Some(language),
+        None,
+        Some(payload),
+    )
+    .await
+}
+
+async fn request_editor(
+    app: &AppHandle,
+    kind: EditorRequestKind,
+    workspace_id: Option<&str>,
+    expected_last_modified: Option<&str>,
+    language: Option<&str>,
+    page_id: Option<&str>,
+    studio: Option<StudioToolPayload<'_>>,
+) -> Result<Map<String, Value>, String> {
+    if matches!(kind, EditorRequestKind::StudioTool) != studio.is_some() {
+        return Err("STORYBOOK_EDITOR_REQUEST_INVALID".to_string());
+    }
     let manager = app.state::<ProjectManager>();
     let mut workspace = manager.active_workspace.subscribe();
     let active_id = active_workspace_id(&manager)?;
@@ -166,7 +227,7 @@ pub(crate) async fn live_editor_request(
             expected_last_modified,
             language,
             page_id,
-            actions,
+            studio,
         },
     )
     .map_err(|_| "STORYBOOK_EDITOR_UNAVAILABLE")?;
@@ -191,10 +252,29 @@ pub(crate) async fn live_editor_request(
     {
         return Err("STORYBOOK_EDITOR_REPLY_INVALID".to_string());
     }
+    if matches!(kind, EditorRequestKind::StudioTool)
+        && !valid_studio_tool_receipt(&result, &active_id, language)
+    {
+        return Err("STORYBOOK_EDITOR_REPLY_INVALID".to_string());
+    }
     match result {
         Value::Object(object) => Ok(object),
         _ => Err("STORYBOOK_EDITOR_REPLY_INVALID".to_string()),
     }
+}
+
+fn valid_studio_tool_receipt(result: &Value, workspace_id: &str, language: Option<&str>) -> bool {
+    result["workspaceId"].as_str() == Some(workspace_id)
+        && result["language"].as_str() == language
+        && result["lastModified"]
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty() && revision.len() <= 128)
+        && matches!(
+            result["status"].as_str(),
+            Some("applied" | "review" | "queued" | "clarify" | "replied")
+        )
+        && result["changed"].as_bool().is_some()
+        && result["queued"].as_u64().is_some_and(|count| count <= 120)
 }
 
 #[tauri::command]
@@ -228,6 +308,47 @@ pub fn storybook_editor_reply(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn studio_tool_wire_carries_only_the_validated_plan_and_returns_bound_receipts() {
+        let plan = json!({"threadId":"external-mcp","reply":"","actions":[{"type":"edit","pageId":"p1","text":"New"}]});
+        let request = EditorRequest {
+            request_id: "request",
+            kind: EditorRequestKind::StudioTool,
+            workspace_id: "book",
+            expires_at: 100,
+            expected_last_modified: Some("r1"),
+            language: Some("zh-CN"),
+            page_id: None,
+            studio: Some(StudioToolPayload {
+                plan: &plan,
+                attachments: None,
+                source: None,
+                message: None,
+                target: None,
+                page_feedback: None,
+            }),
+        };
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(
+            wire,
+            json!({"requestId":"request","kind":"studio_tool","workspaceId":"book","expiresAt":100,"expectedLastModified":"r1","language":"zh-CN","plan":plan})
+        );
+        let receipt = json!({"workspaceId":"book","lastModified":"r2","language":"zh-CN","status":"applied","changed":true,"queued":0});
+        assert!(valid_studio_tool_receipt(&receipt, "book", Some("zh-CN")));
+        assert!(!valid_studio_tool_receipt(&receipt, "other", Some("zh-CN")));
+        assert!(!valid_studio_tool_receipt(&receipt, "book", Some("en-US")));
+        for (field, value) in [
+            ("status", json!("unknown")),
+            ("changed", json!(null)),
+            ("queued", json!(121)),
+            ("lastModified", json!("")),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = value;
+            assert!(!valid_studio_tool_receipt(&invalid, "book", Some("zh-CN")));
+        }
+    }
 
     #[tokio::test]
     async fn replies_are_single_use_and_reject_wrong_workspace_or_expiration() {

@@ -106,9 +106,15 @@ export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages
   return layoutStoryPageText(measurementContext, page).map(layout => ({
     id: layout.id,
     text: layout.sourceText,
-    lines: layout.lines,
+    // Encode the frozen physical line positions using the existing reader's center anchor.
+    lines: layout.lines.map(line => ({
+      text: line.text,
+      x: layout.alignment === 'left' ? line.x + line.width / 2
+        : layout.alignment === 'right' ? line.x - line.width / 2 : line.x,
+      y: line.y,
+    })),
     position: {
-      x: layout.lines[0]?.x ?? page.width / 2,
+      x: layout.bounds.x + layout.bounds.width / 2,
       y: layout.lines[layout.lines.length - 1]?.y ?? page.height,
       maxWidth: layout.maxWidth,
       anchor: 'center-bottom' as const,
@@ -120,7 +126,7 @@ export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages
       fontSize: layout.fontSize,
       lineHeight: layout.lineHeight,
       color: layout.color,
-      align: layout.alignment,
+      align: 'center',
       baseline: 'bottom',
       strokeColor: layout.stroke?.color ?? null,
       strokeWidth: layout.stroke?.width ?? 0,

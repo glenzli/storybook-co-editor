@@ -130,6 +130,7 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
     projectState?.title_text_settings,
     projectState?.inner_text_settings,
     projectState?.author_text_settings,
+    ...Object.values(projectState?.page_text_overrides || {}),
   ];
   Object.values(projectState?.languages || {}).forEach(language => {
     settings.push(
@@ -137,6 +138,7 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
       language.title_text_settings,
       language.inner_text_settings,
       language.author_text_settings,
+      ...Object.values(language.page_text_overrides || {}),
     );
   });
   const families = settings.map(setting => setting?.font_family || 'serif');
@@ -148,6 +150,29 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
   }
 
   return [...new Set(families)];
+}
+
+export const MAX_STUDIO_FONT_OPTIONS = 256;
+export const MAX_STUDIO_FONT_FAMILY_LENGTH = 128;
+export interface StudioFontOption {
+  family: string;
+  weights: readonly number[];
+}
+
+export function isStudioFontFamilyName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_STUDIO_FONT_FAMILY_LENGTH
+    && value.trim() === value && Array.from(value).every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127);
+}
+
+export function getStudioFontOptions(project?: ProjectState, systemFonts: readonly string[] = []): StudioFontOption[] {
+  const families = [
+    ...BUILT_IN_FONT_OPTIONS.map(option => option.value),
+    ...collectSettingFamilies(project),
+    ...systemFonts,
+  ];
+  return [...new Set(families.filter(isStudioFontFamilyName))]
+    .slice(0, MAX_STUDIO_FONT_OPTIONS)
+    .map(family => ({ family, weights: getAvailableFontWeights(family) }));
 }
 
 export async function waitForProjectFonts(projectState: ProjectState | null | undefined): Promise<void> {

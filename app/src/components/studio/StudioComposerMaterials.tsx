@@ -1,20 +1,22 @@
-import { FileText, Trash2, X } from 'lucide-react';
+import { FileText, X } from 'lucide-react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { StudioImageZoomDialog } from './StudioPanels';
 import { studioImageUrl } from './studioRequests';
 import type { useStudioMaterials } from './useStudioMaterials';
 
 interface StudioComposerMaterialsProps {
   source?: { filename?: string; length: number };
-  references: string[];
-  materials: Pick<ReturnType<typeof useStudioMaterials>, 'referenceNames' | 'loading' | 'removeReference'>;
+  attachments: string[];
+  materials: Pick<ReturnType<typeof useStudioMaterials>, 'referenceNames' | 'removeAttachment'>;
   viewManuscript: () => void;
   detachManuscript: () => void;
-  viewReference: (filename: string) => void;
 }
 
-export function StudioComposerMaterials({ source, references, materials, viewManuscript, detachManuscript, viewReference }: StudioComposerMaterialsProps) {
+export function StudioComposerMaterials({ source, attachments, materials, viewManuscript, detachManuscript }: StudioComposerMaterialsProps) {
   const { t } = useTranslation();
-  if (!source && !references.length) return null;
+  const [preview, setPreview] = useState<{ filename: string; label: string } | null>(null);
+  if (!source && !attachments.length) return null;
 
   return (
     <div className="studio-composer-materials">
@@ -29,22 +31,23 @@ export function StudioComposerMaterials({ source, references, materials, viewMan
         <button type="button" className="studio-icon-button studio-source-detach" title={t('studio.detachManuscript')}
           aria-label={t('studio.detachManuscript')} onClick={detachManuscript}><X size={13} /></button>
       </div>}
-      {references.length > 0 && <div className="studio-composer-references" role="group" aria-label={t('studio.referenceRole')}>
-        <span>{t('studio.referenceRole')}</span>
+      {attachments.length > 0 && <div className="studio-composer-references" role="group" aria-label={t('studio.draftAttachments')}>
+        <span>{t('studio.draftAttachments')}</span>
         <ul className="studio-composer-reference-list">
-          {references.map((filename, index) => {
-            const name = materials.referenceNames[filename] || t('studio.reference', { number: index + 1 });
-            const remove = t('studio.removeReference', { name });
+          {attachments.map((filename, index) => {
+            const name = materials.referenceNames[filename] || t('studio.attachment', { number: index + 1 });
+            const remove = t('studio.detachAttachment', { name });
             return (
-              <li key={filename}>
-                <button type="button" className="studio-composer-reference" aria-label={t('studio.viewReference', { name })}
-                  title={name} onClick={() => viewReference(filename)}><img src={studioImageUrl(filename)} alt="" /></button>
-                <button type="button" className="studio-icon-button studio-composer-reference-remove" disabled={materials.loading}
-                  aria-label={remove} title={remove} onClick={() => materials.removeReference(filename)}><Trash2 size={11} /></button>
+              <li key={filename} data-studio-draft-attachment={filename}>
+                <button type="button" className="studio-composer-reference" aria-label={t('studio.enlargeImage', { image: name })}
+                  title={name} onClick={() => setPreview({ filename, label: name })}><img src={studioImageUrl(filename)} alt="" /></button>
+                <button type="button" className="studio-icon-button studio-composer-reference-remove" data-studio-detach-attachment
+                  aria-label={remove} title={remove} onClick={() => materials.removeAttachment(filename)}><X size={12} /></button>
               </li>
             );
           })}
         </ul>
+        {preview && <StudioImageZoomDialog src={studioImageUrl(preview.filename)} label={preview.label} onClose={() => setPreview(null)} />}
       </div>}
     </div>
   );
