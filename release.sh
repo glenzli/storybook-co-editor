@@ -95,9 +95,13 @@ DMG_STAGE="$(mktemp -d)"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/"
 cp -R "$LICENSE_DIR" "$DMG_STAGE/licenses"
 ln -s /Applications "$DMG_STAGE/Applications"
+# Reserve space for filesystem metadata and allocation overhead.
+DMG_SOURCE_KIB="$(du -Ask "$DMG_STAGE" | awk '{print $1}')"
+DMG_SIZE_MIB=$(( (DMG_SOURCE_KIB + 1023) / 1024 + 64 ))
 hdiutil create \
   -volname "Storybook Co-Editor" \
   -srcfolder "$DMG_STAGE" \
+  -size "${DMG_SIZE_MIB}m" \
   -ov \
   -format UDZO \
   "$RELEASE_DIR/$DMG_NAME"
