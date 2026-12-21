@@ -74,6 +74,72 @@ export interface ImageAdjustments {
   selective_colors?: SelectiveColor[];
 }
 
+/** A rectangle in normalized page coordinates, relative to the entire canvas. */
+export interface RegionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const PAGE_LAYOUT_PRESETS = ['single', 'columns', 'rows', 'grid', 'diagonal-down', 'diagonal-up', 'free'] as const;
+export type PageLayoutPreset = typeof PAGE_LAYOUT_PRESETS[number];
+export type PageRegionKind = 'image' | 'text';
+export type PageImageFit = 'cover' | 'contain';
+
+export interface PageImageRegion {
+  id: string;
+  name: string;
+  rect: RegionRect;
+  source?: string;
+  scene: string;
+  fit: PageImageFit;
+  adjustments?: ImageAdjustments;
+}
+
+export interface PageTextRegion {
+  id: string;
+  name: string;
+  rect: RegionRect;
+  /** Positive script slot; the independent cover byline uses slot zero. */
+  slot: number;
+  role?: 'author';
+  /** Legacy baseline placement is retained until this region's geometry is explicitly edited. */
+  legacy_layout?: true;
+}
+
+export interface PageComposition {
+  image_regions: PageImageRegion[];
+  text_regions: PageTextRegion[];
+  background_color?: string;
+  preset?: PageLayoutPreset;
+  /** Prevent a deleted region identity from being reassigned to future artwork. */
+  retired_region_ids?: string[];
+}
+
+/** Edition-specific typography and optional geometry, keyed by page ID / region ID. */
+export interface RegionTextOverride {
+  style?: PageTextOverride;
+  rect?: RegionRect;
+}
+
+export interface PageRegionEdit {
+  id: string;
+  kind: PageRegionKind;
+  action: 'create' | 'update' | 'remove';
+  name?: string;
+  rect?: Partial<RegionRect>;
+  language_rect?: Partial<RegionRect>;
+  clear_language_rect?: boolean;
+  scene?: string;
+  fit?: PageImageFit;
+  adjustments?: Partial<ImageAdjustments>;
+  text?: string;
+  style?: PageTextOverride;
+  role?: 'author';
+  slot?: number;
+}
+
 export interface PrintSettings {
   paper_size: 'A5' | 'A4' | 'A3';
   paper_orientation: 'portrait' | 'landscape';
@@ -141,6 +207,7 @@ export interface ProjectLanguage {
   inner_text_settings?: TextSettings;
   author_text_settings?: TextSettings;
   page_text_overrides?: Record<string, PageTextOverride>;
+  region_text_overrides?: Record<string, RegionTextOverride>;
   publication_metadata?: PublicationMetadata;
 }
 
@@ -167,6 +234,7 @@ export interface ProjectState {
   visible_images: string[];
   trashed_images: string[];
   storyboard?: Storyboard;
+  page_compositions?: Record<string, PageComposition>;
   source_url_map?: Record<string, string>;
   default_language?: string;
   languages?: Record<string, ProjectLanguage>;
@@ -183,6 +251,7 @@ export interface ProjectState {
   canvas_size_fixed?: boolean;
   author_text_settings?: TextSettings;
   page_text_overrides?: Record<string, PageTextOverride>;
+  region_text_overrides?: Record<string, RegionTextOverride>;
   page_settings?: Record<string, PageSettings>;
   publication_metadata?: PublicationMetadata;
   electronic_pdf_settings?: ElectronicPdfSettings;

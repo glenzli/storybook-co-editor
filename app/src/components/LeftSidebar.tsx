@@ -5,8 +5,9 @@ import { LayoutTemplate, Archive, ChevronLeft, ChevronRight, FilePlus, ImagePlus
 import { useTranslation } from 'react-i18next';
 import { SortableImageItem } from './SortableImageItem';
 import { PageImageContextMenu, type PageImageMenuTarget } from './PageImageContextMenu';
+import type { PageInsertionDirection, PageInsertionKind, PageInsertionRange } from '../editor/pageCollection';
 import type { ImageAdjustments, ProjectState } from '../project/model';
-import type { StoryTextLayer } from '../utils/storyPageRenderer';
+import type { StoryPage, StoryTextLayer } from '../utils/storyPageRenderer';
 import type { StudioBlankPageProps } from './studio/StudioBlankPage';
 
 interface LeftSidebarProps {
@@ -20,14 +21,18 @@ interface LeftSidebarProps {
   handleDelete: (id: string, index: number) => void;
   handleMoveToTop?: (idx: number) => void;
   handleMoveToBottom?: (idx: number) => void;
-  handleExportImage?: (id: string, idx: number) => void;
-  handleCopyToClipboard?: (id: string, idx: number) => void;
+  handleExportImage?: (id: string, idx: number, pageId?: string) => void;
+  handleCopyToClipboard?: (id: string, idx: number, pageId?: string) => void;
   handleOpenTrash: () => void;
   handleDragEnd: (event: DragEndEvent) => void;
   handleInsertBlank: () => void;
   handleInsertStoryPage?: () => void;
   handleInsertCodex: () => void;
+  insertionRange?: PageInsertionRange;
+  handleInsertRelative?: (target: PageImageMenuTarget, direction: PageInsertionDirection, kind: PageInsertionKind) => void;
+  handleSetBlank?: (target: PageImageMenuTarget) => void;
   handleImportImages: () => void;
+  handleCreateImagePages: () => void;
   handlePasteImage: () => void;
   isImporting: boolean;
   handleRedraw: (id: string, idx: number, pageId?: string) => void;
@@ -37,6 +42,7 @@ interface LeftSidebarProps {
   backCoverIndex?: number;
   imageAdjustments?: Record<string, ImageAdjustments>;
   textOverlays?: Record<number, StoryTextLayer[]>;
+  storyPages?: StoryPage[];
   storyPlaceholders?: Record<number, StudioBlankPageProps>;
   canvasHeight?: number;
   canvasSize?: number;
@@ -60,7 +66,11 @@ export function LeftSidebar({
   handleInsertBlank,
   handleInsertStoryPage,
   handleInsertCodex,
+  insertionRange,
+  handleInsertRelative,
+  handleSetBlank,
   handleImportImages,
+  handleCreateImagePages,
   handlePasteImage,
   isImporting,
   handleRedraw,
@@ -70,6 +80,7 @@ export function LeftSidebar({
   backCoverIndex,
   imageAdjustments,
   textOverlays,
+  storyPages,
   storyPlaceholders,
   canvasSize, canvasHeight
 }: LeftSidebarProps) {
@@ -84,6 +95,8 @@ export function LeftSidebar({
   const [isDraggingState, setIsDraggingState] = useState(false);
   const isDragging = useRef(false);
   const [contextMenu, setContextMenu] = useState<PageImageMenuTarget | null>(null);
+  const contextIndex = contextMenu?.pageId && pageIds ? pageIds.indexOf(contextMenu.pageId) : contextMenu?.index ?? -1;
+  const menuTarget = contextMenu && images[contextIndex] === contextMenu.id ? { ...contextMenu, index: contextIndex } : null;
   const [isNewPageMenuOpen, setIsNewPageMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -170,16 +183,16 @@ export function LeftSidebar({
                 <FilePlus size={16} />
               </button>
               {isNewPageMenuOpen && (
-                <div className="absolute right-0 top-full z-50 mt-1 min-w-[164px] rounded-md border border-border bg-popover py-1 text-sm text-popover-foreground shadow-lg">
+                <div className="absolute right-0 top-full z-50 mt-1 min-w-[148px] rounded-md border border-border bg-popover py-1 text-sm text-popover-foreground shadow-lg">
                   <button type="button" disabled={isImporting} onClick={() => {
-                    handleImportImages(); setIsNewPageMenuOpen(false);
+                    handleCreateImagePages(); setIsNewPageMenuOpen(false);
                   }} className="w-full px-3 py-1.5 text-left hover:bg-muted transition-colors disabled:opacity-50">
-                    {t('imageImport.chooseFiles')}
+                    {t('sidebar.createFromImages')}
                   </button>
                   <button type="button" disabled={isImporting} onClick={() => {
                     handlePasteImage(); setIsNewPageMenuOpen(false);
                   }} className="w-full px-3 py-1.5 text-left hover:bg-muted transition-colors disabled:opacity-50">
-                    {t('imageImport.paste')}
+                    {t('sidebar.pasteAsNewPage')}
                   </button>
                   {handleInsertStoryPage && (
                     <button type="button" onClick={() => {
@@ -248,6 +261,7 @@ export function LeftSidebar({
                     isBackCover={idx === backCoverIndex}
                     imageAdjustment={imageAdjustments?.[String(idx)]}
                     textOverlays={textOverlays?.[idx]}
+                    compositionPage={storyPages?.[idx]?.imageLayers ? storyPages[idx] : undefined}
                     storyPlaceholder={storyPlaceholders?.[idx]}
                     printOnly={pageSettings?.[String(idx)]?.print_only === true}
                     canvasSize={canvasSize}
@@ -267,20 +281,24 @@ export function LeftSidebar({
       </aside>
 
       {/* Context Menu */}
-      {contextMenu && (
+      {menuTarget && (
         <PageImageContextMenu
-          target={contextMenu}
+          target={menuTarget}
           pageCount={images.length}
           isAiAvailable={isAiAvailable}
-          printOnly={pageSettings?.[String(contextMenu.pageId && pageIds ? pageIds.indexOf(contextMenu.pageId) : contextMenu.index)]?.print_only === true}
+          composed={Boolean(storyPages?.[menuTarget.index]?.imageLayers)}
+          printOnly={pageSettings?.[String(menuTarget.index)]?.print_only === true}
+          insertionRange={insertionRange}
+          onInsert={handleInsertRelative}
+          onSetBlank={storyPlaceholders?.[menuTarget.index] ? handleSetBlank : undefined}
           onTogglePrintOnly={handleTogglePrintOnly}
           onDismiss={() => setContextMenu(null)}
           onMoveToTop={handleMoveToTop}
           onMoveToBottom={handleMoveToBottom}
           onRedraw={handleRedraw}
-          onCopy={(id, index) => handleCopyToClipboard?.(id, index)}
-          onExport={(id, index) => handleExportImage?.(id, index)}
-          onDelete={id => handleDelete(id, contextMenu.index)}
+          onCopy={(id, index, pageId) => handleCopyToClipboard?.(id, index, pageId)}
+          onExport={(id, index, pageId) => handleExportImage?.(id, index, pageId)}
+          onDelete={id => handleDelete(id, menuTarget.index)}
         />
       )}
 

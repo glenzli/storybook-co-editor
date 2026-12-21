@@ -14,13 +14,14 @@ interface ClarificationOption {
   disabled?: boolean;
 }
 
-export function StudioClarification({ id, turn, targetLabel, visible, focusRequest, canRespond, choose, dismiss }: {
+export function StudioClarification({ id, turn, targetLabel, visible, focusRequest, canRespond, recovering, choose, dismiss }: {
   id: string;
   turn: StudioTurn;
   targetLabel: (target: StudioTarget) => string | undefined;
   visible: boolean;
   focusRequest: number;
   canRespond: boolean;
+  recovering?: boolean;
   choose: (choice: StudioClarificationChoice) => void;
   dismiss: () => void;
 }) {
@@ -134,6 +135,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
       <button type="button" className="studio-icon-button" aria-label={t('common.close')} title={t('common.close')}
         data-studio-clarification-close onClick={() => close(true)}><X size={15} aria-hidden="true" /></button>
     </header>
+    {recovering && <p className="studio-help" role="status">{t('studio.chatRetryUsingLatestPage')}</p>}
     {options.length > 0 && <div className="studio-clarification-options">
       {options.map(option => <button type="button" className="studio-button" key={option.key}
         data-studio-clarification-option={option.key} disabled={!canRespond || option.disabled}

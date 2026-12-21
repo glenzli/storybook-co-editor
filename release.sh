@@ -134,19 +134,19 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新 / What's New
 
-- 右侧会话的「本页」「剧本」「画风」「角色」和「记录」共用一个输入框。通过 @ 指定页面、角色、剧本或画风，附加本轮素材，在同一 Codex 线程连续交流、回答澄清问题或开启新会话。
-- 支持自然语言逐页精修、单独修改分镜文字及从已有候选继续重绘。候选插画与对应配图方向同步审阅、同步采用。可在会话中按需检查原画或合成页面预览。
-- 支持独立设计单视图或正侧背三视图的角色参考图，以及全书画风参考候选。审核后保存到项目，可复用于后续页面。
-- 画布上方的文字和图片工具在右侧临时打开，后台绘制与会话继续保留。封面书名与作者独立排版，正文支持默认设置、按页覆盖、对齐和行距。改进按词换行，描边、柔光晕和局部取色的渐隐底色可组合调整。
-- 新建绘本默认预留可编辑的封面和扉页。封底和仅用于印刷的实际页面也能交由 AI 编辑和配图。可从页面菜单设置仅用于印刷，在项目配置中管理内容语言和画布比例。
-- 内置 Codex App Server 与本机 Storybook MCP 共用编辑器工具，支持按页读取、精确编辑、分页、角色及画风设计和插画候选。修订版本、页 ID 和审核状态在工作台中统一校验，独立 Codex 插件升级为 0.2.0，与应用 1.8.0 的编辑工具配套。
+- 每一页支持多幅插画与多段文字。新增满版、左右、上下、网格、两个方向的对角布局与自由布局，图文区域可直接在画布上移动、缩放并分别编辑。对角布局按行交替安排插画与对侧配文。
+- 在「本页」分别编辑每个文字区域的内容、每幅插画的配图方向和候选版本。各幅插画可独立绘制、精修、审核与采用，生成时使用该区域的宽高比例、全书画风、角色参考及已有邻近插画。
+- 可在现有绘本页之前或之后插入待配图故事页或普通空白页，也可以将未采用插画的草稿页转为普通空白页。剧本支持按指定范围和步长批量调整正文页号，同时处理同页的多个文字槽与页号冲突。
+- 改进草稿、插画候选和队列的状态恢复。页面或区域变化后可基于当前目标重试，失效的单个任务不会阻塞队列中的其他区域。旧绘本继续保留原有单图页面、剧本、已采用插画和排版设置。
+- 内置 Codex App Server 与本机 Storybook MCP 共用图文布局和区域编辑工具，可用自然语言直接设置布局、创建或修改区域、检查独立原画与整页预览，并在同一轮请求同页多幅插画。页面与区域均以稳定 ID 定位，审核及修订状态同步校验。Codex 插件升级为 0.3.0，与应用 1.9.0 配套。
+- 同一套多区域排版可用于编辑画布、印刷 PDF、电子 PDF 和多语言网页出版包。各内容语言共享插画并独立保存文字、样式及文字区域布局。网页出版包支持新增 20261222.01 格式，符合旧格式的绘本仍可输出 20260908.02 版本。
 
-- This page, Script, Style, Characters, and History share one Conversation input. Use @ to target a page, character, script, or book style, attach material for a request, answer clarification questions, and carry follow-up requests through the same Codex thread.
-- Refine one page in natural language, edit its storyboard direction independently, or build on an existing illustration candidate. The editor stages and adopts artwork together with its matching direction. Codex can inspect original art or composed page previews when needed.
-- Request standalone single-view or front/side/back character sheets and book-wide style reference candidates. Review and save them for reuse across the book.
-- The Text and Image canvas tools open temporary inspectors while the conversation and background illustration work continue. Edit the cover title and author separately, configure body typography defaults and page overrides, and adjust alignment and line spacing. Word wrapping and readability have been improved, with composable outline, halo, and a soft backdrop sampled from nearby artwork.
-- New books include editable cover and title-page placeholders. AI editing and illustration also work on configured back covers and print-only pages. Set a page’s Print only flag in its menu and manage content languages and canvas ratio in Project settings.
-- The built-in Codex App Server and local Storybook MCP share the editor tool catalog for page inspection, precise edits, pagination, reference design, and illustration candidates. The editor checks revisions, stable page IDs, and review state. The separate Codex plugin advances to 0.2.0 for the editor tools in app version 1.8.0.
+- Each page can contain multiple illustrations and text areas. Choose full-page, side-by-side, top-and-bottom, grid, either diagonal direction, or a free layout. Move, resize, and edit each region on the canvas. The diagonal presets alternate rectangular illustrations and opposite captions down the page.
+- Edit every caption, illustration direction, and candidate in This Page. Illustrations can be generated, refined, reviewed, and adopted independently, using the region's aspect ratio, the book's art direction and character references, and neighboring artwork.
+- Insert planned story pages or ordinary blank pages before or after existing pages, and convert unillustrated draft pages to ordinary blanks. Shift a chosen range of script page numbers by a specified amount, including secondary text slots, with collision checks.
+- Draft, illustration candidate, and queue recovery have been improved. Retry against the current page or region after changes, while an invalid individual request no longer blocks the remaining queue. Existing books retain their original single-picture pages, scripts, approved artwork, and layout settings.
+- The built-in Codex App Server and local Storybook MCP share layout and region tools. Use natural language to set layouts, create or modify regions, inspect individual artwork or whole-page previews, and request several independent illustrations on the same page in one turn. Stable page and region IDs, revisions, and review status are checked. The Codex plugin advances to 0.3.0 for app version 1.9.0.
+- Multi-region page layouts work across the editing canvas, print PDF, electronic PDF, and multilingual web publication packages. Editions share illustrations and retain their own text, styles, and text-region layouts. Web publication supports the new 20261222.01 format, while compatible legacy layouts continue to export as 20260908.02.
 
 ### 下载内容 / Downloads
 

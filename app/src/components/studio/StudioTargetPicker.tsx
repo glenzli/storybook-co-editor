@@ -1,9 +1,9 @@
-import { BookOpen, FileText, Palette, UserRound } from 'lucide-react';
+import { BookOpen, FileText, LayoutGrid, Palette, UserRound } from 'lucide-react';
 import { useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { studioTargetKey, type StudioTargetOption } from './studioTargetOptions';
 
-const targetIcons = { page: BookOpen, script: FileText, character: UserRound, style: Palette };
+const targetIcons = { page: BookOpen, region: LayoutGrid, script: FileText, character: UserRound, style: Palette };
 
 export function StudioTargetPicker({ id, options, highlighted, highlight, select }: {
   id: string;

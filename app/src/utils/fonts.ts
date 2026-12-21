@@ -131,6 +131,7 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
     projectState?.inner_text_settings,
     projectState?.author_text_settings,
     ...Object.values(projectState?.page_text_overrides || {}),
+    ...Object.values(projectState?.region_text_overrides || {}).map(region => region.style),
   ];
   Object.values(projectState?.languages || {}).forEach(language => {
     settings.push(
@@ -139,6 +140,7 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
       language.inner_text_settings,
       language.author_text_settings,
       ...Object.values(language.page_text_overrides || {}),
+      ...Object.values(language.region_text_overrides || {}).map(region => region.style),
     );
   });
   const families = settings.map(setting => setting?.font_family || 'serif');

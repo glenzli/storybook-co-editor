@@ -9,3 +9,129 @@
 .canvas-viewport {
   flex: 1 1 0;
 }
+
+.composition-empty-image {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #777;
+  background: repeating-linear-gradient(135deg, #f4f4f4 0, #f4f4f4 11px, #ebebeb 11px, #ebebeb 12px);
+}
+
+.composition-empty-image svg {
+  width: min(40%, calc(var(--composition-label, 14px) * 2.8));
+  height: auto;
+  opacity: .6;
+}
+
+.composition-region-target {
+  position: absolute;
+  display: block;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  outline: none;
+  background: transparent;
+  text-align: left;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.composition-region-target[data-guides='true'] {
+  outline: var(--composition-outline) dashed #6669;
+  outline-offset: calc(-1 * var(--composition-outline));
+  cursor: grab;
+}
+
+.composition-region-target:is(:hover, :focus-visible),
+.composition-region-target[data-selected='true'] {
+  outline: var(--composition-outline) solid #217bdc;
+  outline-offset: calc(-1 * var(--composition-outline));
+  box-shadow: 0 0 0 calc(var(--composition-outline) * .6) #fff9 inset;
+}
+
+.composition-region-target[data-region-kind='text'][data-guides='true'] {
+  outline-color: #a87326bb;
+}
+
+.composition-region-target[data-region-kind='text']:is(:hover, :focus-visible),
+.composition-region-target[data-region-kind='text'][data-selected='true'] {
+  outline-color: #bd801c;
+  outline-style: solid;
+}
+
+.composition-region-target:active[data-guides='true'] {
+  cursor: grabbing;
+}
+
+.composition-region-label {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--composition-label) * .35);
+  position: absolute;
+  top: calc(-1 * var(--composition-label) * 1.7);
+  left: 0;
+  max-width: 100%;
+  padding: calc(var(--composition-label) * .12) calc(var(--composition-label) * .45);
+  overflow: hidden;
+  white-space: nowrap;
+  background: #217bdc;
+  color: white;
+  border-radius: calc(var(--composition-label) * .2);
+  font: 500 var(--composition-label)/1.4 system-ui, sans-serif;
+  pointer-events: none;
+}
+
+.composition-region-target[data-region-kind='text'] .composition-region-label {
+  background: #a66919;
+}
+
+.composition-region-label svg {
+  flex-shrink: 0;
+  width: var(--composition-label);
+  height: var(--composition-label);
+}
+
+.composition-resize-geometry {
+  position: absolute;
+  pointer-events: none;
+}
+
+.composition-resize-handle {
+  position: absolute;
+  width: var(--composition-handle);
+  height: var(--composition-handle);
+  border: var(--composition-outline) solid #217bdc;
+  border-radius: calc(var(--composition-handle) * .12);
+  background: white;
+  box-shadow: 0 0 var(--composition-outline) #0006;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.composition-resize-geometry:has(.composition-resize-handle:active) .composition-resize-handle {
+  background-color: #dcecff;
+}
+
+.composition-resize-nw { top: 0; left: 0; cursor: nwse-resize; }
+.composition-resize-ne { top: 0; left: 100%; cursor: nesw-resize; }
+.composition-resize-sw { top: 100%; left: 0; cursor: nesw-resize; }
+.composition-resize-se { top: 100%; left: 100%; cursor: nwse-resize; }
+
+.composition-text-overflow {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  max-width: 100%;
+  padding: calc(var(--composition-label) * .18) calc(var(--composition-label) * .45);
+  border-radius: calc(var(--composition-label) * .22);
+  background: #a6322e;
+  color: white;
+  font: 500 var(--composition-label)/1.4 system-ui, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

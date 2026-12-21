@@ -7,6 +7,7 @@ import {
   resolveProjectLanguageState,
 } from '../project/languages';
 import { getElectronicStoryPageCount, isPagePrintOnly } from '../project/pageSettings';
+import { getStoryboard } from '../project/storyboard';
 import {
   buildStoryPages,
   layoutStoryPageText,
@@ -47,6 +48,7 @@ interface PublicationArchiveAsset {
 export interface ExportWebPublicationOptions {
   projectState: ProjectState;
   imageSources: string[];
+  resolveImageSource?: (source: string) => string;
   targetPath: string;
   createdAt?: string;
   onProgress?: (progress: PublicationExportProgress) => void;
@@ -103,9 +105,12 @@ export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages
   const measurementContext = measurementCanvas.getContext('2d');
   if (!measurementContext) throw new Error('PUBLICATION_CANVAS_UNAVAILABLE');
 
-  return layoutStoryPageText(measurementContext, page).map(layout => ({
+  const layouts = layoutStoryPageText(measurementContext, page);
+  if (layouts.some(layout => layout.regionOverflow)) throw new Error('PUBLICATION_TEXT_REGION_TOO_SMALL');
+  return layouts.map(layout => ({
     id: layout.id,
     text: layout.sourceText,
+    ...(layout.region ? { clip: layout.region } : {}),
     // Encode the frozen physical line positions using the existing reader's center anchor.
     lines: layout.lines.map(line => ({
       text: line.text,
@@ -175,13 +180,14 @@ export function buildPublishedCopyrightTextLayers(page: PublicationPage): Publis
 export async function exportWebPublication({
   projectState,
   imageSources,
+  resolveImageSource,
   targetPath,
   createdAt = new Date().toISOString(),
   onProgress,
 }: ExportWebPublicationOptions): Promise<PublicationWriteResult> {
   const defaultLanguage = getDefaultProjectLanguage(projectState);
   const defaultProjectState = resolveProjectLanguageState(projectState, defaultLanguage);
-  const storyPages = buildStoryPages(defaultProjectState, imageSources);
+  const storyPages = buildStoryPages(defaultProjectState, imageSources, resolveImageSource);
   const electronicPages = storyPages.filter(page => !isPagePrintOnly(projectState, page.index));
   if (electronicPages.length === 0) throw new Error('PUBLICATION_NO_PAGES');
   const languageStates = getProjectLanguageTags(projectState).map(language => ({
@@ -197,10 +203,12 @@ export async function exportWebPublication({
   const pages: PublishedPage[] = [];
   const pageIds = new Map<number, string>();
   const sourceOccurrences = new Map<string, number>();
+  const storyPageIds = getStoryboard(projectState).page_ids;
 
   // Count source occurrences before filtering, so print-only changes do not change story IDs.
   for (const page of storyPages) {
-    const sourceKey = projectState.visible_images[page.index] || `blank:${page.index}`;
+    const sourceKey = page.imageLayers ? `story-page:${storyPageIds[page.index]}` :
+      projectState.visible_images[page.index] || `blank:${page.index}`;
     const occurrence = sourceOccurrences.get(sourceKey) ?? 0;
     sourceOccurrences.set(sourceKey, occurrence + 1);
     pageIds.set(page.index, await createPublishedPageId(sourceKey, occurrence));
@@ -246,7 +254,7 @@ export async function exportWebPublication({
   }
 
   const languages = languageStates.map(({ language, state }) => {
-    const languageStoryPages = new Map(buildStoryPages(state, imageSources).map(page => [page.index, page]));
+    const languageStoryPages = new Map(buildStoryPages(state, imageSources, resolveImageSource).map(page => [page.index, page]));
     const languagePages: PublishedLanguagePage[] = sharedPages.flatMap<PublishedLanguagePage>(page => {
       if (!page) {
         return shouldIncludeCopyrightPage(state, 'electronic')

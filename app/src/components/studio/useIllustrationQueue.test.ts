@@ -3,7 +3,7 @@ import { ProjectHistory, sameProjectContent } from '../../project/history';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
 import { getElectronicStoryPageCount } from '../../project/pageSettings';
-import type { StudioDockProps } from '../../storyboard/contract';
+import { getStudioImageRegion, type StudioDockProps } from '../../storyboard/contract';
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
 import { drawStudioIllustration, promoteStudioIllustration, requiresStudioIllustrationReview, type IllustrationJob } from './useIllustrationQueue';
@@ -246,6 +246,33 @@ describe('page illustration candidate and scene', () => {
     expect(createElement).not.toHaveBeenCalled();
   });
 
+  it('projects only overlapping text bounds into the local coordinates of an independent image', async () => {
+    const { snapshot, pageId, job } = setup();
+    stubMeasuringCanvas();
+    const project = applyStudioBatch(snapshot().project, 'en-US', [
+      { type: 'layout', pageId, preset: 'columns' },
+      { type: 'regions', pageId, edits: [
+        { id: 'text-1', kind: 'text', action: 'update', text: 'Left only.', rect: { x: 0.05, y: 0.1, width: 0.35, height: 0.25 } },
+        { id: 'text-2', kind: 'text', action: 'update', text: 'Right only.', rect: { x: 0.6, y: 0.2, width: 0.3, height: 0.25 } },
+      ] },
+    ]).state;
+    const context = buildStudioContext({ workspace_id: workspace, state: project }, 'en-US', pageId);
+    const region = getStudioImageRegion(context, pageId, 'image-2')!;
+    transport.invoke.mockResolvedValueOnce({ filename: 'art.png' });
+    await drawStudioIllustration({ ...job, page: context.pages[1], region, original: undefined, refinement: undefined },
+      { project, context }, 1, 'region', 'invalid');
+    const wire = transport.invoke.mock.lastCall?.[1];
+    expect(wire.textRegions).toHaveLength(1);
+    expect(wire.textRegions[0]).toMatchObject({ layer: 'region/text-2' });
+    const { x, y, width, height } = wire.textRegions[0];
+    expect(x).toBeGreaterThan(0);
+    expect(y).toBeGreaterThan(0);
+    expect(width).toBeGreaterThan(0);
+    expect(height).toBeGreaterThan(0);
+    expect(x + width).toBeLessThan(1);
+    expect(y + height).toBeLessThan(1);
+  });
+
   it('routes adopted art, then the exact reviewed candidate and its scene, without editing the current page', async () => {
     const { snapshot, apply, history, job } = setup();
     transport.invoke.mockResolvedValueOnce({ filename: 'alternative-a.png', scene: firstScene });
@@ -253,7 +280,7 @@ describe('page illustration candidate and scene', () => {
     expect(first).toEqual({ candidate: 'alternative-a.png', proposedScene: firstScene });
     expect(transport.invoke).toHaveBeenNthCalledWith(1, 'storyboard_refine_page', {
       request: {
-        workspaceId: workspace, requestId: 'first', ...selection, language: 'en-US', width: 320, height: 240,
+        workspaceId: workspace, requestId: 'first', pageId: job.page.id, ...selection, language: 'en-US', width: 320, height: 240,
         references: ['watercolor.png', 'cover.png'], characters: [], scene, caption, style,
         feedback: 'Move the lantern above the river.', sourceImage: 'adopted.png', candidateImage: undefined,
       },
@@ -266,7 +293,7 @@ describe('page illustration candidate and scene', () => {
     expect(next).toEqual({ candidate: 'alternative-b.png', proposedScene: finalScene });
     expect(transport.invoke).toHaveBeenNthCalledWith(2, 'storyboard_refine_page', {
       request: expect.objectContaining({
-        requestId: 'second', scene: firstScene, caption, sourceImage: undefined, candidateImage: first.candidate,
+        requestId: 'second', pageId: job.page.id, scene: firstScene, caption, sourceImage: undefined, candidateImage: first.candidate,
       }),
     });
     expect(snapshot().project.visible_images[1]).toBe('adopted.png');

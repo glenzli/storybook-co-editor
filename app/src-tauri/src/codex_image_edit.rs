@@ -3,7 +3,7 @@ use crate::codex_app_server::{
 };
 use crate::local_image_import::prepare_image;
 use crate::project_manager::ProjectManager;
-use crate::project_model::{ProjectState, Storyboard, StoryboardCharacter};
+use crate::project_model::{ProjectState, RegionRect, Storyboard, StoryboardCharacter};
 use crate::project_operations::{self, ActiveProjectSnapshot};
 use crate::project_storage;
 use crate::storyboard_assets;
@@ -721,7 +721,14 @@ fn image_redraw_page(
     source_image: &str,
     page_index: Option<usize>,
 ) -> Result<Option<usize>, String> {
+    let ids = storyboard_assets::project_page_ids(state);
     if let Some(index) = page_index {
+        if ids
+            .get(index)
+            .is_some_and(|id| state.requires_page_composition(id))
+        {
+            return Err("PAGE_REGION_TARGET_REQUIRED".into());
+        }
         return state
             .visible_images
             .get(index)
@@ -733,10 +740,105 @@ fn image_redraw_page(
         .visible_images
         .iter()
         .enumerate()
-        .filter(|(_, filename)| filename.as_str() == source_image);
+        .filter(|(index, filename)| {
+            filename.as_str() == source_image
+                && !ids
+                    .get(*index)
+                    .is_some_and(|id| state.requires_page_composition(id))
+        });
     let (index, _) = matches.next().ok_or("CODEX_IMAGE_SOURCE_CONFLICT")?;
     // Older invocations lack a page index. A shared source alone cannot identify its scene.
     Ok(matches.next().is_none().then_some(index))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoryboardRegionTarget {
+    page_id: String,
+    region_id: String,
+    source: Option<String>,
+    rect: RegionRect,
+    scene: String,
+}
+
+fn validate_illustration_target(
+    state: &ProjectState,
+    language: &str,
+    page_id: Option<&str>,
+    region_target: Option<&StoryboardRegionTarget>,
+    source_image: Option<&str>,
+    candidate: bool,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if let Some(target) = region_target {
+        if page_id.is_some_and(|id| id != target.page_id)
+            || !valid_id(&target.page_id, 96)
+            || !crate::project_model::valid_page_region_id(&target.region_id)
+            || target
+                .source
+                .as_deref()
+                .is_some_and(|source| !valid_image_filename(source))
+            || !valid_direction(&target.scene, MAX_REFINEMENT_SCENE_UNITS)
+        {
+            return Err("STORYBOARD_REGION_TARGET_INVALID".into());
+        }
+        let rect = target.rect;
+        if ![rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|value| value.is_finite())
+            || rect.x < 0.0
+            || rect.y < 0.0
+            || rect.width < 0.01
+            || rect.height < 0.01
+            || rect.x + rect.width > 1.0 + 1e-9
+            || rect.y + rect.height > 1.0 + 1e-9
+        {
+            return Err("STORYBOARD_REGION_TARGET_INVALID".into());
+        }
+        state.story_script(Some(language))?;
+        let region = state
+            .page_composition(&target.page_id, Some(language))
+            .and_then(|composition| {
+                composition
+                    .image_regions
+                    .into_iter()
+                    .find(|region| region.id == target.region_id)
+            })
+            .ok_or("REGION_NOT_FOUND")?;
+        if region.source != target.source
+            || region.scene != target.scene
+            || (region.rect.width / region.rect.height - rect.width / rect.height).abs() > 1e-9
+            || (!candidate && source_image != target.source.as_deref())
+        {
+            return Err("STALE_PROJECT_STATE".into());
+        }
+        let intended_ratio = rect.width * f64::from(state.canvas_width)
+            / (rect.height * f64::from(state.canvas_height));
+        // Rounding region pixels can change the supplied ratio by up to half a pixel
+        // along each axis. Permit proportional resizing while retaining the frame's aspect.
+        let expected_width = intended_ratio * f64::from(height);
+        if !intended_ratio.is_finite()
+            || (f64::from(width) - expected_width).abs() > (1.0 + intended_ratio) * 0.5 + 1e-6
+        {
+            return Err("CODEX_IMAGE_DIMENSIONS_INVALID".into());
+        }
+        return Ok(());
+    }
+    if let Some(page) = page_id {
+        let ids = storyboard_assets::project_page_ids(state);
+        let index = ids
+            .iter()
+            .position(|id| id == page)
+            .ok_or("PAGE_NOT_FOUND")?;
+        if state.requires_page_composition(page) {
+            return Err("PAGE_REGION_TARGET_REQUIRED".into());
+        }
+        if source_image.is_some_and(|source| state.visible_images[index] != source) {
+            return Err("STALE_PROJECT_STATE".into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_create_references(
@@ -1131,6 +1233,38 @@ pub(crate) fn prepare_chat_candidate_image(
     Ok(images)
 }
 
+pub(crate) fn prepare_chat_region_image(
+    workspace: &Path,
+    page_id: &str,
+    region_id: &str,
+    filename: &str,
+    candidate: bool,
+) -> Result<Vec<Value>, String> {
+    if !valid_id(page_id, 96) || !crate::project_model::valid_page_region_id(region_id) {
+        return Err("REGION_NOT_FOUND".into());
+    }
+    if candidate {
+        let mut images = prepare_chat_candidate_image(workspace, page_id, filename)?;
+        if let Some(label) = images.first_mut() {
+            label["text"] = json!(format!(
+                "Unadopted illustration candidate. Page ID: {page_id}. Region ID: {region_id}"
+            ));
+        }
+        return Ok(images);
+    }
+    let image = read_storyboard_attachment(workspace, filename, false)?.thumbnail(
+        STORYBOARD_REFERENCE_DIMENSION,
+        STORYBOARD_REFERENCE_DIMENSION,
+    );
+    let mut images = Vec::new();
+    push_storyboard_attachment(
+        &mut images,
+        &format!("Original image region artwork. Page ID: {page_id}. Region ID: {region_id}"),
+        &image,
+    )?;
+    Ok(images)
+}
+
 enum StoryboardImageSource {
     Approved(String),
     Candidate(String),
@@ -1221,11 +1355,29 @@ fn prepare_storyboard_images(
     Ok(attachments)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum PageTextLayer {
-    Main,
-    Author,
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+struct PageTextLayer(String);
+
+impl TryFrom<String> for PageTextLayer {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, String> {
+        if matches!(value.as_str(), "main" | "author")
+            || value
+                .strip_prefix("region/")
+                .is_some_and(crate::project_model::valid_page_region_id)
+        {
+            Ok(Self(value))
+        } else {
+            Err("STORYBOARD_TEXT_LAYER_INVALID".into())
+        }
+    }
+}
+
+impl From<PageTextLayer> for String {
+    fn from(value: PageTextLayer) -> Self {
+        value.0
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1238,16 +1390,20 @@ pub struct PageTextRegion {
     height: f64,
 }
 
-fn validate_page_text_regions(regions: &[PageTextRegion]) -> Result<(), String> {
+fn validate_page_text_regions(
+    regions: &[PageTextRegion],
+    independent_region: bool,
+) -> Result<(), String> {
     let valid_axis = |start: f64, length: f64| {
         (0.0..1.0).contains(&start)
             && (0.0..=1.0).contains(&length)
             && length > 0.0
             && length <= 1.0 - start + f64::EPSILON
     };
-    if regions.len() > 2
+    if regions.len() > if independent_region { 16 } else { 2 }
         || regions.iter().enumerate().any(|(index, region)| {
-            !valid_axis(region.x, region.width)
+            region.layer.0.starts_with("region/") != independent_region
+                || !valid_axis(region.x, region.width)
                 || !valid_axis(region.y, region.height)
                 || regions[..index]
                     .iter()
@@ -1562,6 +1718,8 @@ pub async fn storyboard_illustrate(
     characters: Option<Vec<StoryboardCharacter>>,
     attachments: Option<Vec<String>>,
     text_regions: Option<Vec<PageTextRegion>>,
+    page_id: Option<String>,
+    region_target: Option<StoryboardRegionTarget>,
 ) -> Result<CodexImageEditResult, String> {
     validate_model_choice(&model, effort.as_deref())?;
     if instructions.trim().is_empty() || instructions.len() > 96_000 || language.len() > 80 {
@@ -1573,13 +1731,24 @@ pub async fn storyboard_illustrate(
     let characters = characters.unwrap_or_default();
     let attachments = attachments.unwrap_or_default();
     let text_regions = text_regions.unwrap_or_default();
-    validate_page_text_regions(&text_regions)?;
+    validate_page_text_regions(&text_regions, region_target.is_some())?;
     storyboard_assets::validate_attachment_names(&attachments)?;
     storyboard_assets::validate_characters(&characters)?;
     if references.len() > MAX_STORYBOARD_REFERENCES {
         return Err("STORYBOARD_REFERENCE_LIMIT".to_string());
     }
     let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
+    let state = project_storage::load_state(&workspace)?;
+    validate_illustration_target(
+        &state,
+        &language,
+        page_id.as_deref(),
+        region_target.as_ref(),
+        source_image.as_deref(),
+        false,
+        width,
+        height,
+    )?;
     let mut prompt = storyboard_image_prompt(
         &language,
         &instructions,
@@ -1589,6 +1758,9 @@ pub async fn storyboard_illustrate(
         &characters,
     );
     append_page_text_guidance(&mut prompt, &text_regions, false);
+    if region_target.is_some() {
+        prompt.push_str("\nRender this independent region only. Any text readability rectangles describe overlaps in this image's own local frame. The editor positions it with the other independently rendered regions; do not draw a complete page layout or neighboring panels.");
+    }
     emit_progress(&app, &request_id, "preparing-request");
     let (bytes, usage) = run_project_job(
         &app,
@@ -1993,6 +2165,10 @@ pub struct StoryboardPageRefinementRequest {
     model: String,
     effort: Option<String>,
     language: String,
+    #[serde(default)]
+    page_id: Option<String>,
+    #[serde(default)]
+    region_target: Option<StoryboardRegionTarget>,
     width: u32,
     height: u32,
     scene: String,
@@ -2018,6 +2194,7 @@ impl StoryboardPageRefinementRequest {
             || self.prepared_scene.is_some()
             || self.source_image.is_some()
             || self.candidate_image.is_some()
+            || self.region_target.is_some()
             || !self.references.is_empty()
             || !self.attachments.is_empty()
             || !self.text_regions.is_empty()
@@ -2055,7 +2232,7 @@ impl StoryboardPageRefinementRequest {
         }
         storyboard_assets::validate_characters(&self.characters)?;
         storyboard_assets::validate_attachment_names(&self.attachments)?;
-        validate_page_text_regions(&self.text_regions)?;
+        validate_page_text_regions(&self.text_regions, self.region_target.is_some())?;
         if self.references.len() > MAX_STORYBOARD_REFERENCES {
             return Err("STORYBOARD_REFERENCE_LIMIT".to_string());
         }
@@ -2151,7 +2328,7 @@ fn prepare_page_refinement_images(
     }
     if let Some(StoryboardImageSource::Approved(filename)) = source {
         let state = project_storage::load_state(workspace)?;
-        if !state.visible_images.contains(filename) {
+        if image_redraw_page(&state, filename, None).is_err() {
             return Err("CODEX_IMAGE_SOURCE_MISSING".to_string());
         }
     }
@@ -2176,7 +2353,7 @@ async fn plan_refined_scene(
         .iter()
         .map(|card| json!({ "name": card.name, "description": card.description }))
         .collect();
-    let editor_direction = json!({
+    let mut editor_direction = json!({
         "language": request.language,
         "width": request.width,
         "height": request.height,
@@ -2186,6 +2363,10 @@ async fn plan_refined_scene(
         "feedback": request.feedback,
         "characters": characters,
     });
+    if let Some(region) = &request.region_target {
+        editor_direction["imageRegion"] = json!({"pageId":region.page_id,"regionId":region.region_id,
+            "instruction":"Refine the independent illustration region's scene only. The page and all other regions are separate."});
+    }
     let mut input =
         vec![json!({"type": "text", "text": editor_direction.to_string(), "text_elements": []})];
     input.extend(visual_context);
@@ -2231,6 +2412,9 @@ fn refined_image_prompt(request: &StoryboardPageRefinementRequest, scene: &str) 
         &request.text_regions,
         has_source && has_feedback,
     );
+    if request.region_target.is_some() {
+        prompt.push_str("\nRender this independent image region only, preserving the requested scene and focal subject. Any reading rectangles are in this image's own frame. Other panels and text are placed separately by the editor.");
+    }
     prompt
 }
 
@@ -2245,14 +2429,42 @@ async fn run_page_refinement(
     let references = request.references.clone();
     let characters = request.characters.clone();
     let one_time_references = request.attachments.clone();
+    let region_target = request.region_target.clone();
+    let page_id = request.page_id.clone();
+    let language = request.language.clone();
+    let source_image = request.source_image.clone();
+    let candidate = request.candidate_image.is_some();
+    let (width, height) = (request.width, request.height);
     let attachments = tauri::async_runtime::spawn_blocking(move || {
-        prepare_page_refinement_images(
-            &attachment_workspace,
-            source.as_ref(),
-            &references,
-            &characters,
-            &one_time_references,
-        )
+        let state = project_storage::load_state(&attachment_workspace)?;
+        validate_illustration_target(
+            &state,
+            &language,
+            page_id.as_deref(),
+            region_target.as_ref(),
+            source_image.as_deref(),
+            candidate,
+            width,
+            height,
+        )?;
+        if region_target.is_some() {
+            prepare_storyboard_images(
+                &attachment_workspace,
+                source.as_ref(),
+                &references,
+                &[],
+                &characters,
+                &one_time_references,
+            )
+        } else {
+            prepare_page_refinement_images(
+                &attachment_workspace,
+                source.as_ref(),
+                &references,
+                &characters,
+                &one_time_references,
+            )
+        }
     })
     .await
     .map_err(|_| "CODEX_IMAGE_START_FAILED")??;
@@ -2303,6 +2515,17 @@ pub async fn storyboard_refine_page(
 ) -> Result<StoryboardPageRefinementResult, String> {
     let source = request.validate()?;
     let workspace = project_storage::get_workspace_dir_for_active(&app, &request.workspace_id)?;
+    let state = project_storage::load_state(&workspace)?;
+    validate_illustration_target(
+        &state,
+        &request.language,
+        request.page_id.as_deref(),
+        request.region_target.as_ref(),
+        request.source_image.as_deref(),
+        request.candidate_image.is_some(),
+        request.width,
+        request.height,
+    )?;
     run_project_job(
         &app,
         &request.workspace_id,
@@ -2442,7 +2665,10 @@ pub fn discard_codex_image_variant(
     {
         return Err("PROJECT_CHANGED".to_string());
     }
-    if snapshot.state.visible_images.contains(&generated_image)
+    if snapshot
+        .state
+        .project_asset_sources()
+        .contains(&generated_image)
         || snapshot.state.trashed_images.contains(&generated_image)
     {
         return Ok(());
@@ -2463,9 +2689,9 @@ mod tests {
         image_create_prompt, image_edit_prompt, is_generated_filename, normalize_image_effort,
         output_from_message, prepare_character_reference_images, prepare_storyboard_images,
         promote_character_reference_candidate, storyboard_image_prompt, token_usage_from_message,
-        valid_image_filename, CharacterReferenceLayout, CodexImageReference, StoryboardCharacter,
-        StoryboardCharacterReferenceRequest, StoryboardImageSource,
-        StoryboardPageRefinementRequest,
+        valid_image_filename, CharacterReferenceLayout, CodexImageReference, ProjectState,
+        Storyboard, StoryboardCharacter, StoryboardCharacterReferenceRequest,
+        StoryboardImageSource, StoryboardPageRefinementRequest,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -2897,6 +3123,82 @@ mod tests {
 
     fn refinement_request() -> StoryboardPageRefinementRequest {
         serde_json::from_value(refinement_request_input()).unwrap()
+    }
+
+    #[test]
+    fn independent_refinement_targets_exact_nonrepresentative_region_and_local_aspect() {
+        let mut state = ProjectState::default();
+        state.visible_images = vec!["cover.png".into(), "first.png".into()];
+        state.storyboard = Some(Storyboard {
+            page_ids: vec!["cover".into(), "page-1".into()],
+            ..Default::default()
+        });
+        state.canvas_width = 800;
+        state.canvas_height = 600;
+        state
+            .set_page_layout("page-1", crate::project_model::PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork("page-1", "image-2", "second.png", Some("A pale moon."))
+            .unwrap();
+        let composition = state.page_composition("page-1", Some("zh-CN")).unwrap();
+        let region = &composition.image_regions[1];
+        assert_eq!(state.visible_images[1], "first.png");
+        let target = super::StoryboardRegionTarget {
+            page_id: "page-1".into(),
+            region_id: region.id.clone(),
+            source: region.source.clone(),
+            rect: region.rect,
+            scene: region.scene.clone(),
+        };
+        let width = (800.0 * target.rect.width).round() as u32;
+        let height = (600.0 * target.rect.height).round() as u32;
+        let validate = |state: &ProjectState, source, candidate, width| {
+            super::validate_illustration_target(
+                state,
+                "zh-CN",
+                Some("page-1"),
+                Some(&target),
+                source,
+                candidate,
+                width,
+                height,
+            )
+        };
+        assert!(validate(&state, Some("second.png"), false, width).is_ok());
+        assert!(validate(&state, None, true, width).is_ok());
+        assert!(validate(&state, Some("first.png"), false, width).is_err());
+        assert!(validate(&state, Some("second.png"), false, 800).is_err());
+        assert!(super::validate_illustration_target(
+            &state,
+            "zh-CN",
+            Some("page-1"),
+            None,
+            Some("first.png"),
+            false,
+            800,
+            600
+        )
+        .is_err());
+        let update: crate::project_model::PageRegionEdit =
+            serde_json::from_value(json!({"id":"image-2","kind":"image",
+            "action":"update","rect":{"width":0.3}}))
+            .unwrap();
+        state
+            .apply_page_region_edits("page-1", Some("zh-CN"), &[update])
+            .unwrap();
+        assert!(validate(&state, Some("second.png"), false, width).is_err());
+        let mut payload = refinement_request_input();
+        payload["regionTarget"] = json!({"pageId":"page-1","regionId":"image-2","source":"second.png",
+            "rect":target.rect,"scene":target.scene});
+        payload["textRegions"] = json!([
+            {"layer":"region/text-1","x":0.1,"y":0.6,"width":0.2,"height":0.3},
+            {"layer":"region/text-2","x":0.5,"y":0.5,"width":0.4,"height":0.2},
+            {"layer":"region/text-3","x":0.5,"y":0.8,"width":0.4,"height":0.2}
+        ]);
+        let request: StoryboardPageRefinementRequest = serde_json::from_value(payload).unwrap();
+        assert!(request.validate().is_ok());
+        assert!(super::refined_image_prompt(&request, "Moon").contains("own frame"));
     }
 
     #[test]

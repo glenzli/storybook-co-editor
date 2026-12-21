@@ -188,6 +188,10 @@ pub fn set_page_text_position(
                 page_index
             ));
         }
+        let page_ids = crate::storyboard_assets::project_page_ids(state);
+        if state.requires_page_composition(&page_ids[page_index]) {
+            return Err("PAGE_REGION_TARGET_REQUIRED".to_string());
+        }
 
         let max_x = f64::from(state.canvas_width);
         let max_y = f64::from(state.canvas_height);
@@ -271,6 +275,13 @@ pub fn activate_codex_image_variant(
     if current_image != &source_image {
         return Err("CODEX_IMAGE_SOURCE_CONFLICT".to_string());
     }
+    let page_ids = crate::storyboard_assets::project_page_ids(&snapshot.state);
+    if snapshot
+        .state
+        .requires_page_composition(&page_ids[page_index])
+    {
+        return Err("PAGE_REGION_TARGET_REQUIRED".to_string());
+    }
 
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
     let destination = workspace_dir.join(&generated_image);
@@ -281,7 +292,11 @@ pub fn activate_codex_image_variant(
         .state
         .image_adjustments
         .remove(&page_index.to_string());
-    if !snapshot.state.visible_images.contains(&source_image)
+    if !source_image.starts_with("blank://")
+        && !snapshot
+            .state
+            .project_asset_sources()
+            .contains(&source_image)
         && !snapshot.state.trashed_images.contains(&source_image)
     {
         snapshot.state.trashed_images.push(source_image);
@@ -377,10 +392,7 @@ pub fn validate_story_script(script: &str) -> Result<(), String> {
             continue;
         };
         let tag = &trimmed[1..end];
-        let normalized = tag.to_ascii_lowercase();
-        let valid = matches!(normalized.as_str(), "cover" | "title" | "author")
-            || matches!(tag, "封面" | "扉页" | "作者")
-            || !tag.is_empty() && tag.chars().all(|character| character.is_ascii_digit());
+        let valid = crate::project_model::valid_story_region_tag(tag);
         if !valid {
             invalid.push(format!("line {}: [{}]", index + 1, tag));
         }

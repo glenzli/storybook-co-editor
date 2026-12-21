@@ -2,6 +2,13 @@ import type { PageSettings, ProjectState } from './model';
 import { isStoryPlaceholder } from './storyboard';
 import type { StoryPageRole } from '../story/script';
 
+const BLANK_PAGE_PREFIX = 'blank://empty-';
+
+/** An intentional blank page, including a title page explicitly set to blank. */
+export function blankPageSource(id: string): string {
+  return BLANK_PAGE_PREFIX + id;
+}
+
 export function isPagePrintOnly(projectState: ProjectState, pageIndex: number): boolean {
   return projectState.page_settings?.[String(pageIndex)]?.print_only === true;
 }
@@ -11,7 +18,8 @@ export function isBackCoverPage(projectState: Pick<ProjectState, 'print_settings
 }
 
 export function isStoryDraftPlaceholder(source: string, role: StoryPageRole): boolean {
-  return isStoryPlaceholder(source) || (role === 'title' && source.startsWith('blank://'));
+  return isStoryPlaceholder(source) || (role === 'title' && source.startsWith('blank://')
+    && !source.startsWith(BLANK_PAGE_PREFIX));
 }
 
 /** Repagination may replace only explicitly planned placeholders or a blank legacy title. */

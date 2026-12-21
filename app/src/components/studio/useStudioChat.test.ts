@@ -2,10 +2,12 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectHistory, sameProjectContent } from '../../project/history';
+import { deletePage, insertBlankPage, movePage } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
+import { getPageComposition } from '../../project/pageComposition';
 import { getStoryboard } from '../../project/storyboard';
-import type { StudioDockProps, StudioTarget, StudioToolRequest } from '../../storyboard/contract';
+import { getStudioImageRegion, type StudioDockProps, type StudioTarget, type StudioToolRequest } from '../../storyboard/contract';
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
 import { parseStoryScript } from '../../story/script';
@@ -359,6 +361,103 @@ describe('Studio clarification continuation', () => {
 });
 
 describe('unified Storybook Studio conversation', () => {
+  it('retries a stale page feedback turn on the same thread with its current stable ID, feedback and attachments', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn(), getJobOutcome: vi.fn(), refine: vi.fn().mockReturnValue(true),
+    };
+    const { chat, pageId, otherPageId, choosePage, getProps, project, updateProject, apply, stageIllustration } = setup(true, false, 2, queueTools);
+    const target = { kind: 'page', id: pageId } as const;
+    const oldCandidate = { id: 'old-candidate', workspaceId: 'lantern-book', language: 'en-US', page: getProps().context().pages[1],
+      original: 'adopted.png', instructions: '', status: 'review' as const, variant: 1, candidate: styleImage, proposedScene: candidateScene };
+    vi.mocked(queueTools.getPendingJobs).mockReturnValue([oldCandidate]);
+    const intent: StudioIntent = { message: 'Keep the lantern blue', target, source: 'Manuscript', attachments: [uploaded],
+      pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene, candidateId: oldCandidate.id, candidateImage: styleImage,
+        isCandidateCurrent: () => queueTools.getPendingJobs().length > 0, stageIllustration } };
+    choosePage(otherPageId);
+    transport.invoke.mockImplementationOnce(async () => {
+      const inserted = insertBlankPage(project(), 1, 'before');
+      updateProject(state => ({ ...state, ...inserted.updates, last_modified: 'revision-1' }));
+      updateProject(state => ({ ...state, ...movePage(state, state.storyboard!.page_ids.indexOf(pageId), state.visible_images.length - 1),
+        last_modified: 'revision-2' }));
+      updateProject(state => ({ ...applyStudioBatch(state, 'en-US', [{ type: 'edit', pageId, scene: 'Current saved scene', text: 'Current caption' }]).state,
+        last_modified: 'revision-3' }));
+      vi.mocked(queueTools.getPendingJobs).mockReturnValue([]);
+      return pageResponse(pageId, 'illustration');
+    });
+    await expect(chat.send(intent)).resolves.toBeUndefined();
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    const request = questionHandle({ status: 'failed', intent, requestPageId: otherPageId, workspaceId: 'lantern-book', requestRevision: 'revision-0' });
+    choosePage(pageId);
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+
+    await chat.send(intent, request);
+    const retry = transport.invoke.mock.lastCall![1];
+    expect(retry).toMatchObject({ threadId: response.threadId, message: intent.message, source: 'Manuscript',
+      attachments: [uploaded], target, context: { selectedPageId: otherPageId, lastModified: 'revision-3' },
+      pageFeedback: { mode: 'auto', pageId, illustrationScene: 'Current saved scene' } });
+    expect(retry.pageFeedback).not.toHaveProperty('candidateId');
+    expect(retry.pageFeedback).not.toHaveProperty('candidateImage');
+    expect(retry.context.pages.find((page: { id: string }) => page.id === pageId)).toMatchObject({ text: 'Current caption' });
+    expect(queueTools.refine).toHaveBeenCalledExactlyOnceWith(pageId, intent.message, undefined, revisedScene, [uploaded],
+      { originRequestId: retry.requestId, selection });
+    expect(stageIllustration).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('retries an explicit surviving target after the previously selected page was deleted and rejects a deleted target', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(), refine: vi.fn().mockReturnValue(true),
+    };
+    const { chat, pageId, otherPageId, choosePage, updateProject, stageIllustration } = setup(true, false, 2, queueTools);
+    const target = { kind: 'page', id: otherPageId } as const;
+    const intent: StudioIntent = { message: 'Illustrate the other page', target, attachments: [uploaded],
+      pageFeedback: { mode: 'auto', pageId: otherPageId, stageIllustration } };
+    transport.invoke.mockRejectedValueOnce('STALE_PROJECT_STATE');
+    await chat.send(intent);
+    const failed = questionHandle({ status: 'failed', intent, requestPageId: pageId, workspaceId: 'lantern-book' });
+    updateProject(state => ({ ...state, ...deletePage(state, state.storyboard!.page_ids.indexOf(pageId)), last_modified: 'revision-1' }));
+    choosePage(null);
+    transport.invoke.mockResolvedValueOnce(pageResponse(otherPageId, 'illustration'));
+    await chat.send(intent, failed);
+    expect(transport.invoke.mock.lastCall![1]).toMatchObject({ target, context: { selectedPageId: otherPageId, lastModified: 'revision-1' },
+      pageFeedback: { pageId: otherPageId, illustrationScene: 'Path through the woods' } });
+    expect(queueTools.refine).toHaveBeenCalledOnce();
+    updateProject(state => ({ ...state, ...deletePage(state, state.storyboard!.page_ids.indexOf(otherPageId)), last_modified: 'revision-2' }));
+    await expect(chat.send(intent, failed)).resolves.toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('replans the selected clarification after an actual revision update instead of retaining an expired candidate', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(), refine: vi.fn().mockReturnValue(true),
+    };
+    const { chat, pageId, choosePage, otherPageId, updateProject, stageIllustration } = setup(true, false, 2, queueTools);
+    const target = { kind: 'page', id: pageId } as const;
+    const option = { kind: 'answer' as const, label: 'Wide', answer: 'Use a wider view of the lantern.', target: null };
+    let currentCandidate = true;
+    transport.invoke.mockResolvedValueOnce({ ...response, target, clarification: { question: 'What view?',
+      options: [option, { kind: 'answer', label: 'Close', answer: 'Move closer.' }] } });
+    await chat.send({ message: 'Change the composition', target, attachments: [uploaded],
+      pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene, candidateId: 'older', candidateImage: styleImage,
+        isCandidateCurrent: () => currentCandidate, stageIllustration } });
+    const question = questionHandle();
+    updateProject(state => ({ ...applyStudioBatch(state, 'en-US', [{ type: 'edit', pageId, scene: 'A different shore' }]).state,
+      last_modified: 'revision-1' }));
+    currentCandidate = false;
+    choosePage(otherPageId);
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+
+    await chat.answerClarification(question, { kind: 'answer', option });
+    const retry = transport.invoke.mock.lastCall![1];
+    expect(retry).toMatchObject({ threadId: response.threadId, target, message: option.answer, attachments: [uploaded],
+      context: { selectedPageId: pageId, lastModified: 'revision-1' }, pageFeedback: { pageId, illustrationScene: 'A different shore' } });
+    expect(retry.pageFeedback).not.toHaveProperty('candidateImage');
+    expect(queueTools.refine).toHaveBeenCalledExactlyOnceWith(pageId, option.answer, undefined, revisedScene, [uploaded],
+      { originRequestId: retry.requestId, selection });
+    expect(stageIllustration).not.toHaveBeenCalled();
+  });
+
   it('illustrates both a legacy title and an unconfigured print-only final page through the same thread', async () => {
     const { chat, pageId, otherPageId, updateProject, apply, enqueue, getProps, project } = setup(false);
     updateProject(state => ({ ...state, visible_images: state.visible_images.map((source, index) => index === 1 ? 'blank://legacy-title' : index === 2 ? 'blank://legacy-last' : source),
@@ -443,7 +542,7 @@ describe('unified Storybook Studio conversation', () => {
 
   it('preflights the model-selected candidate before any accompanying caption edit and passes its actual ID to the queue', async () => {
     const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
-      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(),
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(), refine: vi.fn(),
     };
     const prepare = vi.mocked(queueTools.prepareRequests);
     const { chat, pageId, project, getProps, apply } = setup(true, false, 2, queueTools);
@@ -475,6 +574,122 @@ describe('unified Storybook Studio conversation', () => {
     expect(staged).toHaveBeenCalledOnce();
     expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, text: captionEdit.text }], 'revision-0');
     expect(getStoryboard(project()).scenes[pageId]).toBe(scene);
+  });
+
+  it('preflights a new multi-region layout and stages its drawings together against the committed snapshot', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(), refine: vi.fn(),
+    };
+    const { chat, pageId, project, getProps, apply } = setup(true, false, 2, queueTools);
+    const original = project();
+    const edits = [
+      { type: 'layout' as const, pageId, preset: 'columns' as const },
+      { type: 'regions' as const, pageId, edits: [
+        { id: 'image-1', kind: 'image' as const, action: 'update' as const, scene: 'An airy forest.' },
+        { id: 'image-2', kind: 'image' as const, action: 'update' as const, scene: 'A small cottage.' },
+        { id: 'text-2', kind: 'text' as const, action: 'update' as const, text: 'The cottage was warm.' },
+      ] },
+      { type: 'select' as const, pageId, regionId: 'image-2' },
+    ];
+    const drawings = [
+      { type: 'illustrate' as const, pageId, regionId: 'image-1', instructions: 'Draw the forest.', scene: 'An airy pine forest.', review: true },
+      { type: 'illustrate' as const, pageId, regionId: 'image-2', instructions: 'Draw the cottage.', review: true },
+    ];
+    const target = { kind: 'page' as const, id: pageId };
+    const plan = { ...response, target, actions: [...edits, ...drawings] };
+
+    vi.mocked(queueTools.prepareRequests).mockReturnValueOnce(null);
+    transport.invoke.mockResolvedValueOnce(plan);
+    await chat.send({ message: 'Make two panels with two illustrations.', target });
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+    expect(getPageComposition(project(), pageId)?.image_regions).toHaveLength(1);
+
+    const execute = vi.fn(() => {
+      const committed = getPageComposition(project(), pageId)!;
+      expect(committed.image_regions.map(region => region.scene)).toEqual(['An airy forest.', 'A small cottage.']);
+      expect(committed.image_regions[0].source).toBe('adopted.png');
+      return 2;
+    });
+    vi.mocked(queueTools.prepareRequests).mockImplementationOnce((requests, chosen, draft) => {
+      expect(project()).toBe(original);
+      expect(requests.map(request => request.regionId)).toEqual(['image-1', 'image-2']);
+      expect(requests[0].proposedScene).toBe(drawings[0].scene);
+      expect(chosen).toEqual(selection);
+      expect(draft?.context.pages.find(page => page.id === pageId)?.regions?.find(region => region.id === 'text-2'))
+        .toMatchObject({ text: 'The cottage was warm.' });
+      expect(getStudioImageRegion(draft!.context, pageId, 'image-2')).toMatchObject({ scene: 'A small cottage.', hasImage: false });
+      return execute;
+    });
+    transport.invoke.mockResolvedValueOnce(plan);
+    await chat.send({ message: 'Make both panels and draw both.', target });
+    expect(apply).toHaveBeenCalledExactlyOnceWith(edits, original.last_modified);
+    expect(execute).toHaveBeenCalledOnce();
+
+    const recorded = getProps().context();
+    const invalid = { ...response, target, actions: [
+      { type: 'regions', pageId, edits: [{ id: 'image-2', kind: 'image', action: 'update', rect: { x: 0.99 } }] },
+      drawings[1],
+    ] };
+    transport.invoke.mockResolvedValueOnce(invalid);
+    await chat.send({ message: 'An invalid geometry must not be applied.', target });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(getProps().context().lastModified).toBe(recorded.lastModified);
+    expect(queueTools.prepareRequests).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a region pin and its candidate bound to the exact page and independent image region', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn().mockReturnValue(() => 1), getPendingJobs: vi.fn().mockReturnValue([]),
+      getJobOutcome: vi.fn(), refine: vi.fn(),
+    };
+    const { chat, pageId, otherPageId, getProps, updateProject, apply } = setup(true, false, 2, queueTools);
+    updateProject(state => applyStudioBatch(state, 'en-US', [
+      { type: 'layout', pageId, preset: 'columns' }, { type: 'layout', pageId: otherPageId, preset: 'columns' },
+    ]).state);
+    const context = getProps().context();
+    const page = context.pages.find(page => page.id === otherPageId)!;
+    const region = getStudioImageRegion(context, otherPageId, 'image-2')!;
+    const job = { id: 'regional-review', workspaceId: context.workspaceId, language: context.language, page, region,
+      instructions: '', status: 'review' as const, variant: 1, candidate: styleImage, proposedScene: candidateScene };
+    vi.mocked(queueTools.getPendingJobs).mockReturnValue([job]);
+    const target = { kind: 'region' as const, pageId: otherPageId, id: region.id };
+    const intent: StudioIntent = { message: 'Refine the chosen region.', target, pageFeedback: {
+      mode: 'auto', pageId: otherPageId, regionId: region.id, candidateId: job.id, candidateImage: job.candidate,
+      isCandidateCurrent: () => true, stageIllustration: vi.fn(),
+    } };
+    const drawing = { type: 'illustrate', pageId: otherPageId, regionId: region.id, instructions: 'Make it blue.', review: true, candidateId: job.id };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [{ ...drawing, pageId }] });
+    await chat.send(intent);
+    expect(queueTools.prepareRequests).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [drawing] });
+    await chat.send(intent);
+    expect(transport.invoke.mock.lastCall?.[1]).toMatchObject({ target, pageFeedback: { pageId: otherPageId, regionId: region.id, candidateId: job.id },
+      context: { pendingCandidates: { pageIllustrations: [expect.objectContaining({ pageId: otherPageId, regionId: region.id })] } } });
+    expect(queueTools.prepareRequests).toHaveBeenCalledTimes(1);
+  });
+
+  it('carries an unsaved image-region scene into its candidate when chat requests generation', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn().mockReturnValue(() => 1), getPendingJobs: vi.fn().mockReturnValue([]),
+      getJobOutcome: vi.fn(), refine: vi.fn(),
+    };
+    const { chat, pageId, getProps, updateProject, apply } = setup(true, false, 2, queueTools);
+    updateProject(state => applyStudioBatch(state, 'en-US', [{ type: 'layout', pageId, preset: 'columns' },
+      { type: 'regions', pageId, edits: [{ id: 'image-2', kind: 'image', action: 'update', scene: 'Earlier direction.' }] }]).state);
+    const target = { kind: 'region' as const, pageId, id: 'image-2' };
+    const drafted = { base: 'Earlier direction.', text: 'My new scene draft.' };
+    const action = { type: 'illustrate', pageId, regionId: target.id, instructions: 'Make a new version.', review: true };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [action] });
+    await chat.send({ message: 'Draw this draft', target, pageFeedback: { mode: 'auto', pageId, regionId: target.id,
+      illustrationScene: drafted.text, draftScene: drafted, stageIllustration: vi.fn() } });
+    expect(transport.invoke.mock.lastCall?.[1].pageFeedback).toMatchObject({ illustrationScene: drafted.text, regionId: target.id });
+    expect(queueTools.prepareRequests).toHaveBeenCalledWith([
+      expect.objectContaining({ regionId: target.id, proposedScene: drafted.text, preparedSceneIsDraft: true }),
+    ], selection, expect.any(Object));
+    expect(apply).not.toHaveBeenCalled();
+    expect(getStudioImageRegion(getProps().context(), pageId, target.id)?.scene).toBe(drafted.base);
   });
 
   it.for([

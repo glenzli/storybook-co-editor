@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, MessageCircle, Type, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Image as ImageIcon, LayoutTemplate, MessageCircle, Type, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { StudioActivity } from '../storyboard/contract';
 import type { CanvasTool } from './CanvasTools';
@@ -51,8 +51,8 @@ export function RightSidebar({
     studioActivity === 'review' ? 'studio.activityReview' : 'studio.activityWorking',
   );
   const toggleLabel = t(isRightOpen ? 'rightSidebar.collapse' : 'rightSidebar.expand');
-  const toolLabel = tool ? t(tool === 'text' ? 'rightSidebar.canvasTextTool' : 'rightSidebar.canvasImageTool') : '';
-  const ToolIcon = tool === 'text' ? Type : ImageIcon;
+  const toolLabel = tool ? t(tool === 'text' ? 'rightSidebar.canvasTextTool' : tool === 'image' ? 'rightSidebar.canvasImageTool' : 'layout.title') : '';
+  const ToolIcon = tool === 'text' ? Type : tool === 'image' ? ImageIcon : LayoutTemplate;
   const statusColor = studioActivity === 'review' ? 'bg-amber-500' : 'bg-muted-foreground';
 
   const closeTool = () => {

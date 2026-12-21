@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
-import type { ImageImportResult, ImportedImage } from './localImageImport';
+import type { ImageImportAnchor, ImageImportMode, ImageImportResult, ImportedImage } from './localImageImport';
 
 interface ImportSummary {
   added: number;
@@ -25,46 +25,53 @@ function inStudio(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('[data-storybook-studio]'));
 }
 
-export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTitle }: {
+function isRegionImport(mode: ImageImportMode, anchor: ImageImportAnchor): boolean {
+  return mode === 'region' || (mode === 'fill-or-insert' && Boolean(anchor.regionId));
+}
+
+export function useLocalImageImport({ workspaceId, enabled, getAnchor, onImported, dialogTitle }: {
   workspaceId: string | null;
   enabled: boolean;
-  onImported: (images: ImportedImage[]) => ImportSummary;
+  getAnchor: () => ImageImportAnchor;
+  onImported: (images: ImportedImage[], anchor: ImageImportAnchor, mode: ImageImportMode) => ImportSummary;
   dialogTitle: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [feedback, setFeedback] = useState<ImportFeedback | null>(null);
-  const context = useRef({ workspaceId, enabled, onImported, dialogTitle });
+  const context = useRef({ workspaceId, enabled, getAnchor, onImported, dialogTitle });
   const running = useRef(false);
   const mounted = useRef(false);
 
   useEffect(() => {
-    context.current = { workspaceId, enabled, onImported, dialogTitle };
-  }, [workspaceId, enabled, onImported, dialogTitle]);
+    context.current = { workspaceId, enabled, getAnchor, onImported, dialogTitle };
+  }, [workspaceId, enabled, getAnchor, onImported, dialogTitle]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
   const run = useCallback(async (
-    operation: (workspace: string) => Promise<ImageImportResult | null>,
+    operation: (workspace: string, anchor: ImageImportAnchor) => Promise<ImageImportResult | null>,
+    mode: ImageImportMode = 'fill-or-insert',
     quietIfEmpty = false,
   ) => {
     const initial = context.current;
     if (!initial.enabled || !initial.workspaceId || running.current) return;
     const workspace = initial.workspaceId;
+    const anchor = initial.getAnchor();
     running.current = true;
     setDragging(false);
     setBusy(true);
     setFeedback(null);
     try {
-      const result = await operation(workspace);
+      const result = await operation(workspace, anchor);
       if (!result || !mounted.current || context.current.workspaceId !== workspace) return;
-      const summary = context.current.onImported(result.images);
+      const summary = context.current.onImported(result.images, anchor, mode);
       setFeedback({ ...summary, failures: result.failures });
     } catch (error) {
       if (!mounted.current || context.current.workspaceId !== workspace) return;
-      const message = String(error);
+      const message = error instanceof Error ? error.message : String(error);
       if (!quietIfEmpty || message !== 'IMAGE_IMPORT_CLIPBOARD_EMPTY') {
         setFeedback({ added: 0, duplicates: 0, trashed: 0, failures: [], error: message });
       }
@@ -74,14 +81,15 @@ export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTi
     }
   }, []);
 
-  const importFiles = useCallback((paths: string[]) => run(workspace => (
-    invoke<ImageImportResult>('import_local_images', { workspaceId: workspace, paths })
-  )), [run]);
+  const importFiles = useCallback((paths: string[]) => run((workspace, anchor) => {
+    if (isRegionImport('fill-or-insert', anchor) && paths.length > 1) throw new Error('IMAGE_IMPORT_REGION_SINGLE');
+    return invoke<ImageImportResult>('import_local_images', { workspaceId: workspace, paths });
+  }), [run]);
 
-  const chooseFiles = useCallback(() => run(async workspace => {
+  const chooseFiles = useCallback((mode: ImageImportMode = 'fill-or-insert') => run(async (workspace, anchor) => {
     const paths = await open({
       title: context.current.dialogTitle,
-      multiple: true,
+      multiple: !isRegionImport(mode, anchor),
       filters: [{ name: context.current.dialogTitle, extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'] }],
     });
     if (!paths || (Array.isArray(paths) && paths.length === 0)) return null;
@@ -90,11 +98,11 @@ export function useLocalImageImport({ workspaceId, enabled, onImported, dialogTi
       workspaceId: workspace,
       paths: typeof paths === 'string' ? [paths] : paths,
     });
-  }), [run]);
+  }, mode), [run]);
 
-  const pasteImage = useCallback((quietIfEmpty = false) => run(workspace => (
+  const pasteImage = useCallback((quietIfEmpty = false, mode: ImageImportMode = 'fill-or-insert') => run(workspace => (
     invoke<ImageImportResult>('import_clipboard_image', { workspaceId: workspace })
-  ), quietIfEmpty), [run]);
+  ), mode, quietIfEmpty), [run]);
 
   useEffect(() => {
     let disposed = false;

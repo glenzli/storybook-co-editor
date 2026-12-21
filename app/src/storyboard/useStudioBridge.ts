@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getDefaultProjectLanguage, getProjectLanguageTags } from '../project/languages';
+import { getProjectLanguageTags } from '../project/languages';
 import type { ProjectInfo, ProjectState } from '../project/model';
+import { requiresPageComposition } from '../project/pageComposition';
 import { getStoryboard, isStoryboardReferenceFilename, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { isStudioCharacterBox, parseLocalStudioActions, requireStudioLanguage,
   type StudioCharacterBox, type StudioCharacterCropSource, type StudioDockProps, type StudioToolRegistration, type StudioToolRequest } from './contract';
@@ -17,7 +18,9 @@ export interface BridgeHost {
   systemFonts?: readonly string[];
   getProjectSnapshot: () => ProjectInfo | null;
   getSelectedPageId: (state: ProjectState) => string | null;
+  getSelectedRegionId?: (state: ProjectState) => string | null;
   selectPageId: (pageId: string) => void;
+  selectRegionId?: (pageId: string, regionId: string) => void;
   updateProjectState: (state: ProjectState, guard: { workspaceId: string; expectedLastModified: string }) => ProjectState | null;
   prepareGeneration: StudioDockProps['prepareGeneration'];
 }
@@ -38,9 +41,8 @@ function requireOpenProject(host: BridgeHost, workspaceId?: string, revision?: s
     throw new Error('PROJECT_WORKSPACE_CHANGED');
   }
   if (revision !== undefined && snapshot.state.last_modified !== revision) throw new Error('STALE_PROJECT_STATE');
-  const language = getProjectLanguageTags(snapshot.state).includes(host.language)
-    ? host.language : getDefaultProjectLanguage(snapshot.state);
-  return { snapshot, language };
+  if (!getProjectLanguageTags(snapshot.state).includes(host.language)) throw new Error('STUDIO_LANGUAGE_CHANGED');
+  return { snapshot, language: host.language };
 }
 
 function requireLiveRequest(request: EditorRequest) {
@@ -76,6 +78,7 @@ export async function extractWorkspaceCharacterReferences(
   const index = getStoryboard(snapshot.state).page_ids.indexOf(pageId);
   const image = snapshot.state.visible_images[index];
   if ((cropSource !== 'preview' && cropSource !== 'artwork') || !image || image.startsWith('blank://')
+    || (cropSource === 'artwork' && requiresPageComposition(snapshot.state, pageId, language))
     || boxes.length > MAX_STORY_CHARACTERS || !Array.from(boxes).every(box => box === null || isStudioCharacterBox(box))) {
     throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
   }
@@ -152,12 +155,28 @@ export function bindStudioEditorRequests(getHost: () => BridgeHost, getTools: ()
       const snapshot = initial.snapshot;
       const { language } = initial;
       if (request.kind === 'context') {
-        await current.prepareGeneration(snapshot.workspace_id, snapshot.state.last_modified);
+        let revision = snapshot.state.last_modified;
+        try {
+          await current.prepareGeneration(snapshot.workspace_id, revision);
+        } catch (error) {
+          // An unpinned context read may discover a missed native update during synchronization.
+          // Re-read once with the actual revision; scoped reads and all writes remain strictly guarded.
+          const code = error instanceof Error ? error.message : String(error);
+          if (request.expectedLastModified !== undefined || code !== 'STALE_PROJECT_STATE') throw error;
+          const live = getHost();
+          const fresh = requireOpenProject(live, request.workspaceId);
+          requireStudioLanguage(language, fresh.language);
+          if (revision === fresh.snapshot.state.last_modified) throw error;
+          requireLiveRequest(request);
+          revision = fresh.snapshot.state.last_modified;
+          await live.prepareGeneration(fresh.snapshot.workspace_id, revision);
+        }
         requireLiveRequest(request);
         const live = getHost();
-        const fresh = requireOpenProject(live, request.workspaceId, snapshot.state.last_modified);
+        const fresh = requireOpenProject(live, request.workspaceId, revision);
         requireStudioLanguage(language, fresh.language);
-        const context = buildStudioContext(fresh.snapshot, language, live.getSelectedPageId(fresh.snapshot.state), live.systemFonts);
+        const context = buildStudioContext(fresh.snapshot, language, live.getSelectedPageId(fresh.snapshot.state), live.systemFonts,
+          live.getSelectedRegionId?.(fresh.snapshot.state));
         const tools = getTools();
         return { ...context, ...(tools?.workspaceId === snapshot.workspace_id && { pendingCandidates: tools.pendingCandidates() }) };
       }
@@ -213,7 +232,8 @@ export function useStudioBridge(host: BridgeHost) {
   const context = useCallback<StudioDockProps['context']>(() => {
     const current = latest.current;
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined);
-    return buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state), current.systemFonts);
+    return buildStudioContext(snapshot, language, current.getSelectedPageId(snapshot.state), current.systemFonts,
+      current.getSelectedRegionId?.(snapshot.state));
   }, [host.workspaceId]);
 
   const preview = useCallback<StudioDockProps['preview']>(async (pageId, signal) => {
@@ -239,6 +259,7 @@ export function useStudioBridge(host: BridgeHost) {
     if (batch.illustrations.length > 0) throw new Error('STUDIO_SUBMIT_ILLUSTRATIONS_SEPARATELY');
     current.updateProjectState(batch.state, { workspaceId: snapshot.workspace_id, expectedLastModified });
     if (batch.selectedPageId) current.selectPageId(batch.selectedPageId);
+    if (batch.selectedPageId && batch.selectedRegionId) current.selectRegionId?.(batch.selectedPageId, batch.selectedRegionId);
   }, [host.workspaceId]);
 
   useEffect(() => bindStudioEditorRequests(() => latest.current, () => tools.current), []);

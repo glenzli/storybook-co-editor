@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+#[path = "project_composition.rs"]
+mod composition;
+pub use composition::*;
+
 pub const PROJECT_SCHEMA_VERSION: &str = "20261215.01";
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -91,7 +95,7 @@ impl Default for TextSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PageTextOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_effects: Option<TextEffects>,
@@ -180,7 +184,7 @@ fn default_scale() -> f64 {
     1.0
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SelectiveColor {
     pub id: String,
     pub target_hue: f64,
@@ -191,7 +195,7 @@ pub struct SelectiveColor {
     pub range: Option<f64>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ImageAdjustments {
     #[serde(default)]
     pub offset_x: f64,
@@ -284,6 +288,8 @@ pub struct ProjectLanguage {
     pub inner_text_settings: TextSettings,
     pub author_text_settings: TextSettings,
     pub page_text_overrides: HashMap<String, PageTextOverride>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub region_text_overrides: HashMap<String, RegionTextOverride>,
     pub publication_metadata: Option<PublicationMetadata>,
 }
 
@@ -352,6 +358,8 @@ pub struct ProjectState {
     pub trashed_images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storyboard: Option<Storyboard>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub page_compositions: HashMap<String, PageComposition>,
     #[serde(default)]
     pub source_url_map: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +388,8 @@ pub struct ProjectState {
     pub author_text_settings: Option<TextSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_text_overrides: Option<HashMap<String, PageTextOverride>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_text_overrides: Option<HashMap<String, RegionTextOverride>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub page_settings: HashMap<String, PageSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -455,6 +465,7 @@ impl ProjectState {
                     ..TextSettings::default()
                 },
                 page_text_overrides: HashMap::new(),
+                region_text_overrides: HashMap::new(),
                 publication_metadata: Some(PublicationMetadata {
                     version: Some(1),
                     language: default_language.clone(),
@@ -471,6 +482,7 @@ impl ProjectState {
             visible_images: vec![],
             trashed_images: vec![],
             storyboard: None,
+            page_compositions: HashMap::new(),
             source_url_map: HashMap::new(),
             default_language: Some(default_language),
             languages,
@@ -485,6 +497,7 @@ impl ProjectState {
             canvas_size_fixed: false,
             author_text_settings: None,
             page_text_overrides: None,
+            region_text_overrides: None,
             page_settings: HashMap::new(),
             publication_metadata: None,
             electronic_pdf_settings: None,
@@ -582,7 +595,7 @@ impl ProjectState {
 
 /// Match the editor's supported title-page tags in the active story script.
 pub(crate) fn has_story_title(script: &str) -> bool {
-    script.to_ascii_lowercase().contains("[title]") || script.contains("[扉页]")
+    composition::story_has_title(script)
 }
 
 fn valid_creation_language(tag: &str) -> bool {

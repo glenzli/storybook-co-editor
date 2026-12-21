@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ClipboardPaste, Copy, RotateCcw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { ImageAdjustments, ProjectState, SelectiveColor } from '../../project/model';
+import type { ImageAdjustments, PageImageRegion, ProjectState, SelectiveColor } from '../../project/model';
 import { ColorEyedropperButton, ColorPickerPanel, InspectorGroup, SliderControl } from './InspectorControls';
 import { imageCoverScale, replacePageImageAdjustments } from './inspectorSettings';
 
@@ -58,27 +58,44 @@ interface ImageInspectorProps {
   colors: string[];
   isCurrent: () => boolean;
   updateProjectState: (updates: Partial<ProjectState>) => void;
+  region?: PageImageRegion;
+  onRegionChange?: (adjustments: Partial<ImageAdjustments>, fit?: PageImageRegion['fit']) => void;
 }
 
-export function CanvasImageInspector({ project, index, imageMeta, hasImage, colors, isCurrent, updateProjectState }: ImageInspectorProps) {
+const DEFAULT_REGION_ADJUSTMENTS: ImageAdjustments = {
+  scale: 1, offset_x: 0, offset_y: 0, bg_color: 'transparent', brightness: 0,
+  exposure: 0, highlights: 0, shadows: 0, contrast: 0, saturate: 0, temperature: 0,
+  tint: 0, selective_colors: [], remove_white_bg: 0, remove_bg_color: '#ffffff',
+};
+
+export function CanvasImageInspector({ project, index, imageMeta, hasImage, colors, isCurrent, updateProjectState, region, onRegionChange }: ImageInspectorProps) {
   const { t } = useTranslation();
   const key = String(index);
   const overrides = project.image_adjustments || {};
-  const adjustment = overrides[key] || {};
+  const adjustment = region ? region.adjustments || {} : overrides[key] || {};
   const [hasClipboard, setHasClipboard] = useState(clipboardAdjustments !== null);
-  const replaceAdjustments = (next: ImageAdjustments) => updateProjectState({ image_adjustments: replacePageImageAdjustments(overrides, key, next) });
-  const updateAdjustment = (patch: Partial<ImageAdjustments>) => replaceAdjustments({ ...adjustment, ...patch });
+  const replaceAdjustments = (next: ImageAdjustments) => {
+    if (region && onRegionChange) onRegionChange({ ...DEFAULT_REGION_ADJUSTMENTS, ...next });
+    else updateProjectState({ image_adjustments: replacePageImageAdjustments(overrides, key, next) });
+  };
+  const updateAdjustment = (patch: Partial<ImageAdjustments>) => {
+    if (region && onRegionChange) onRegionChange(patch);
+    else replaceAdjustments({ ...adjustment, ...patch });
+  };
   const copyAdjustments = () => {
     clipboardAdjustments = structuredClone(adjustment);
     setHasClipboard(true);
   };
 
-  const coverScale = imageCoverScale({ width: project.canvas_width || 1024, height: project.canvas_height || 1024 }, imageMeta);
+  const coverScale = region ? 1 : imageCoverScale({ width: project.canvas_width || 1024, height: project.canvas_height || 1024 }, imageMeta);
   const scale = adjustment.scale ?? 1;
   const offsetX = adjustment.offset_x ?? 0;
   const offsetY = adjustment.offset_y ?? 0;
   const centered = offsetX === 0 && offsetY === 0;
-  const chooseFit = (nextScale: number) => updateAdjustment({ scale: nextScale, offset_x: 0, offset_y: 0 });
+  const chooseFit = (name: PageImageRegion['fit'], nextScale: number) => {
+    if (region && onRegionChange) onRegionChange({ scale: 1, offset_x: 0, offset_y: 0 }, name);
+    else updateAdjustment({ scale: nextScale, offset_x: 0, offset_y: 0 });
+  };
   const toneSlider = (field: typeof TONE_CONTROLS[number] | typeof ADVANCED_TONE_CONTROLS[number]) => (
     <SliderControl key={field} field={field} label={t(`rightSidebar.${field === 'saturate' ? 'saturation' : field}`)} value={adjustment[field] ?? 0}
       min={-100} max={100} defaultValue={0} onChange={value => updateAdjustment({ [field]: value })} />
@@ -97,21 +114,22 @@ export function CanvasImageInspector({ project, index, imageMeta, hasImage, colo
         data-image-copy onClick={copyAdjustments}><Copy size={13} aria-hidden="true" />{t('rightSidebar.copyShort')}</button>
       <button type="button" className={actionStyle} aria-label={t('rightSidebar.paste')} disabled={!hasClipboard}
         data-image-paste onClick={() => { if (clipboardAdjustments) replaceAdjustments(clipboardAdjustments); }}><ClipboardPaste size={13} aria-hidden="true" />{t('rightSidebar.paste')}</button>
-      <button type="button" className={actionStyle} title={t('rightSidebar.reset')} aria-label={t('rightSidebar.reset')} disabled={!(key in overrides)}
+      <button type="button" className={actionStyle} title={t('rightSidebar.reset')} aria-label={t('rightSidebar.reset')} disabled={region ? !Object.keys(adjustment).length : !(key in overrides)}
         data-image-reset onClick={() => replaceAdjustments({})}><RotateCcw size={13} aria-hidden="true" />{t('rightSidebar.resetShort')}</button>
     </div>
 
     <InspectorGroup id="composition" title={t('rightSidebar.composition')}>
-      {hasImage && <><div role="group" aria-label={t('rightSidebar.imageFit')} className="grid grid-cols-2 gap-1 rounded border border-border bg-muted/50 p-0.5">
+      {(hasImage || region) && <div role="group" aria-label={t('rightSidebar.imageFit')} className="grid grid-cols-2 gap-1 rounded border border-border bg-muted/50 p-0.5">
         {([{ name: 'contain', scale: 1, label: t('rightSidebar.fitImage') }, { name: 'cover', scale: coverScale, label: t('rightSidebar.fillImage') }] as const).map(fit => {
-          const pressed = hasImage && centered && fit.scale !== undefined && Math.abs(fit.scale - scale) < 0.0001;
-          return <button type="button" key={fit.name} data-image-fit={fit.name} disabled={!hasImage || fit.scale === undefined}
-            aria-pressed={pressed} onClick={() => { if (fit.scale !== undefined) chooseFit(fit.scale); }}
+          const pressed = region ? region.fit === fit.name : hasImage && centered && fit.scale !== undefined && Math.abs(fit.scale - scale) < 0.0001;
+          return <button type="button" key={fit.name} data-image-fit={fit.name} disabled={(!hasImage && !region) || fit.scale === undefined}
+            aria-pressed={pressed} onClick={() => { if (fit.scale !== undefined) chooseFit(fit.name, fit.scale); }}
             className={`rounded px-1 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40 ${pressed ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
             {fit.label}
           </button>;
         })}
-      </div>
+      </div>}
+      {hasImage && <>
       <SliderControl field="scale" label={t('rightSidebar.scale')} value={scale} min={0.1} max={Math.max(3, Math.ceil((coverScale || 1) * 20) / 20, scale)} step={0.05}
         defaultValue={1} unit="×" valueFormat={value => value.toFixed(2)} onChange={value => updateAdjustment({ scale: value })} />
       <div className="grid min-w-0 gap-x-3 gap-y-2" style={responsiveControls}>
@@ -119,7 +137,7 @@ export function CanvasImageInspector({ project, index, imageMeta, hasImage, colo
         <SliderControl field="offset-y" label={t('rightSidebar.verticalOffset')} value={offsetY} min={-100} max={100} defaultValue={0} unit="%" onChange={value => updateAdjustment({ offset_y: value })} />
       </div></>}
       <ColorPickerPanel colors={colors} value={adjustment.bg_color || 'transparent'} allowTransparent isCurrent={isCurrent}
-        onChange={color => updateAdjustment({ bg_color: color })} title={t('rightSidebar.canvasColor')} />
+        onChange={color => updateAdjustment({ bg_color: color })} title={t(region ? 'layout.regionBackground' : 'rightSidebar.canvasColor')} />
     </InspectorGroup>
 
     {hasImage && <><InspectorGroup id="tone" title={t('rightSidebar.lightAndColor')}>

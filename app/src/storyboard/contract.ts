@@ -1,4 +1,6 @@
-import type { ProjectInfo, ProjectState, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
+import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
+  ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
+import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
 import { isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
 import type { StoryImageLayer, StoryPage, StoryTextLayer, StoryTextTypography } from '../utils/storyPageRenderer';
@@ -7,7 +9,12 @@ import type { useStudioModels } from '../components/studio/studioModels';
 import type { PageFeedbackMode, StudioClarification } from '../components/studio/studioRequests';
 import type { CharacterExtractionSummary } from '../components/studio/studioCharacterExtraction';
 
-export type StudioTarget = { kind: 'page'; id: string } | { kind: 'character'; id: string } | { kind: 'style' } | { kind: 'script' };
+export type StudioTarget = { kind: 'page'; id: string } | { kind: 'region'; pageId: string; id: string }
+  | { kind: 'character'; id: string } | { kind: 'style' } | { kind: 'script' };
+
+export function studioTargetPageId(target?: StudioTarget | null) {
+  return target?.kind === 'page' ? target.id : target?.kind === 'region' ? target.pageId : undefined;
+}
 
 export interface StudioPageEdit {
   type: 'edit';
@@ -55,10 +62,23 @@ export type StudioAction =
   | { type: 'editScript'; edits: { pageId: string; text: string }[]; cover?: string; author?: string }
   | { type: 'editScenes'; edits: { pageId: string; scene: string }[] }
   | { type: 'editCharacter'; characterId: string; description: string }
-  | { type: 'illustrate'; pageId: string; instructions: string; review?: boolean; candidateId?: string }
-  | { type: 'select'; pageId: string }
+  | { type: 'layout'; pageId: string; preset: PageLayoutPreset }
+  | { type: 'regions'; pageId: string; edits: PageRegionEdit[] }
+  | { type: 'illustrate'; pageId: string; regionId?: string; scene?: string; instructions: string; review?: boolean; candidateId?: string }
+  | { type: 'select'; pageId: string; regionId?: string }
   | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[] }
-  | { type: 'artwork'; pageId: string; filename: string };
+  | { type: 'artwork'; pageId: string; filename: string }
+  | { type: 'regionArtwork'; pageId: string; regionId: string; filename: string; scene?: string };
+
+export type StudioImageRegionContext = {
+  kind: 'image'; id: string; name: string; rect: RegionRect; source?: string; hasImage: boolean;
+  scene: string; fit: 'cover' | 'contain'; adjustments?: ImageAdjustments;
+};
+export type StudioTextRegionContext = {
+  kind: 'text'; id: string; name: string; rect: RegionRect; slot: number; role?: 'author';
+  text: string; style?: PageTextOverride;
+};
+export type StudioRegionContext = StudioImageRegionContext | StudioTextRegionContext;
 
 export interface StudioPageContext {
   id: string;
@@ -74,6 +94,19 @@ export interface StudioPageContext {
   textStyle?: Omit<StoryTextLayer, 'id' | 'text'>;
   authorTextStyle?: Omit<StoryTextLayer, 'id' | 'text'>;
   imageAdjustments: Omit<StoryImageLayer, 'source'>;
+  composed?: boolean;
+  layoutPreset?: PageLayoutPreset;
+  regions?: StudioRegionContext[];
+  retiredRegionIds?: string[];
+}
+
+export function getStudioRegion(context: StudioContext, pageId: string, regionId?: string): StudioRegionContext | undefined {
+  return regionId === undefined ? undefined : context.pages.find(page => page.id === pageId)?.regions?.find(region => region.id === regionId);
+}
+
+export function getStudioImageRegion(context: StudioContext, pageId: string, regionId?: string): StudioImageRegionContext | undefined {
+  const region = getStudioRegion(context, pageId, regionId);
+  return region?.kind === 'image' ? region : undefined;
 }
 
 export interface StudioCharacterBox {
@@ -101,6 +134,7 @@ export interface StudioContext {
   lastModified: string;
   language: string;
   selectedPageId: string | null;
+  selectedRegionId?: string | null;
   canvasWidth: number;
   canvasHeight: number;
   author: string;
@@ -118,6 +152,7 @@ export type StudioActivity = 'idle' | 'working' | 'review';
 export interface StudioToolPageBasis {
   mode: PageFeedbackMode;
   pageId?: string;
+  regionId?: string;
   candidateId?: string;
   illustrationScene?: string;
   candidateImage?: string;
@@ -157,7 +192,7 @@ export interface StudioToolReceipt {
 export type StudioToolHandler = (request: StudioToolRequest, signal: AbortSignal) => Promise<StudioToolReceipt>;
 
 export interface StudioPendingCandidates {
-  pageIllustrations: { id: string; pageId: string; workspaceId: string; language: string; projectRevision: string;
+  pageIllustrations: { id: string; pageId: string; regionId?: string; workspaceId: string; language: string; projectRevision: string;
     status: 'queued' | 'drawing' | 'applying' | 'review'; candidateImage?: string; scene?: string }[];
   characterDesigns: { id: string; name: string; filename: string; existingCharacterId?: string }[];
   styleDesigns: { id: string; filename: string; description: string }[];
@@ -176,6 +211,7 @@ export interface StudioDockProps {
   language: string;
   systemFonts?: readonly string[];
   selectedIndex: number | null;
+  selectedRegionId?: string | null;
   enabled: boolean;
   available: boolean;
   panelActive: boolean;
@@ -186,6 +222,7 @@ export interface StudioDockProps {
   onSettings: () => void;
   onImportImages: () => void;
   selectPage: (index: number) => void;
+  onSelectRegion?: (pageId: string, regionId: string) => void;
   apply: (actions: StudioAction[], expectedLastModified: string) => void;
   preview: (pageId?: string, signal?: AbortSignal) => Promise<string>;
   extractCharacterReferences: (pageId: string, boxes: (StudioCharacterBox | null)[], expectedLastModified: string,
@@ -280,6 +317,11 @@ const optional = (validate: FieldRule['validate']): FieldRule => ({ validate, op
 
 export function isStudioTarget(value: unknown, context: StudioContext): value is StudioTarget {
   if (!isRecord(value)) return false;
+  if (value.kind === 'region') {
+    return readFields(value, { kind: required(kind => kind === 'region'), id: required(isStudioRegionId),
+      pageId: required(isStoryboardPageId) })
+      && Boolean(getStudioRegion(context, value.pageId as string, value.id as string));
+  }
   const { kind, id, ...extra } = value;
   if (Object.keys(extra).length) return false;
   if (kind === 'style' || kind === 'script') return !hasOwn(value, 'id');
@@ -315,6 +357,61 @@ export function parseStudioCharacterExtraction(value: unknown, context: StudioCo
 
   const extraction = value as StudioCharacterExtraction;
   return { ...extraction, cards: extraction.cards.map(card => ({ ...card, name: card.name.trim() })) };
+}
+
+const rectFields: Record<string, FieldRule> = {
+  x: optional(boundedNumber(0, 1)), y: optional(boundedNumber(0, 1)),
+  width: optional(boundedNumber(0.01, 1)), height: optional(boundedNumber(0.01, 1)),
+};
+export const isStudioRegionId = isPageRegionId;
+function regionRectPatch(value: unknown, complete = false): boolean {
+  if (!readFields(value, rectFields) || !Object.keys(value as object).length) return false;
+  const rect = value as Partial<RegionRect>;
+  if (complete && Object.keys(rect).length !== 4) return false;
+  return (rect.x === undefined || rect.width === undefined || rect.x + rect.width <= 1 + 1e-9)
+    && (rect.y === undefined || rect.height === undefined || rect.y + rect.height <= 1 + 1e-9);
+}
+const signed = boundedNumber(-100, 100);
+const adjustmentsFields: Record<string, FieldRule> = {
+  offset_x: optional(signed), offset_y: optional(signed), scale: optional(boundedNumber(0.1, 3)),
+  bg_color: optional(value => value === 'transparent' || hexColor(value)),
+  remove_bg_color: optional(hexColor), remove_white_bg: optional(boundedNumber(0, 100)),
+  brightness: optional(signed), exposure: optional(signed), temperature: optional(signed),
+  highlights: optional(signed), shadows: optional(signed), contrast: optional(signed),
+  saturate: optional(signed), tint: optional(signed),
+};
+const regionStyleFields: Record<string, FieldRule> = {
+  font_family: optional(isStudioFontFamilyName), font_size: optional(boundedNumber(8, 100)),
+  font_weight: optional(value => value === 300 || value === 400 || value === 700),
+  line_height: optional(boundedNumber(1, 2.2)), text_color: optional(hexColor),
+  text_align: optional(value => ['left', 'center', 'right'].includes(value as string)),
+  readability_mode: optional(value => ['none', 'outline', 'halo', 'wash', 'panel'].includes(value as string)),
+  readability_strength: optional(boundedNumber(0, 100)),
+  max_width_percent: optional(boundedNumber(30, 96)),
+};
+const regionName = (value: unknown) => boundedText(120)(value) && Boolean((value as string).trim());
+export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
+  if (!readFields(value, {
+    id: required(isStudioRegionId),
+    kind: required(kind => kind === 'image' || kind === 'text'),
+    action: required(action => ['create', 'update', 'remove'].includes(action as string)),
+    name: optional(regionName), rect: optional(value => regionRectPatch(value)), language_rect: optional(value => regionRectPatch(value)),
+    clear_language_rect: optional(value => value === true),
+    scene: optional(isStudioSceneText), fit: optional(value => value === 'cover' || value === 'contain'),
+    adjustments: optional(value => readFields(value, adjustmentsFields) && Object.keys(value as object).length > 0),
+    text: optional(pageText), style: optional(value => readFields(value, regionStyleFields) && Object.keys(value as object).length > 0),
+    role: optional(value => value === 'author'), slot: optional(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0),
+  })) return false;
+  const edit = value as PageRegionEdit;
+  const keys = Object.keys(edit);
+  if (edit.action === 'remove') return keys.length === 3;
+  if (edit.action === 'create' && (!edit.name || !regionRectPatch(edit.rect, true))) return false;
+  if (edit.action === 'update' && (keys.length === 3 || edit.role !== undefined || edit.slot !== undefined)) return false;
+  if (edit.language_rect !== undefined && edit.clear_language_rect) return false;
+  if (edit.kind === 'image') return !keys.some(key => ['language_rect', 'clear_language_rect', 'text', 'style', 'role', 'slot'].includes(key));
+  return !keys.some(key => ['scene', 'fit', 'adjustments'].includes(key))
+    && (edit.role === 'author' ? edit.slot === undefined || edit.slot === 0 : edit.slot !== 0)
+    && (edit.style?.font_size === undefined || edit.role === 'author' || edit.action === 'update' || edit.style.font_size >= 12);
 }
 
 const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
@@ -364,9 +461,13 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
       && new Set(value.map(edit => edit.pageId)).size === value.length),
   },
   editCharacter: { characterId: required(isStoryboardPageId), description: required(boundedText(MAX_CHARACTER_DESCRIPTION_LENGTH)) },
+  layout: { pageId: required(isStoryboardPageId), preset: required(isPageLayoutPreset) },
+  regions: { pageId: required(isStoryboardPageId), edits: required(value => Array.isArray(value) && value.length > 0
+    && value.length <= 64 && Array.from(value).every(isStudioRegionEdit)) },
   illustrate: { pageId: required(isStoryboardPageId), instructions: required(boundedText(8_000)),
+    regionId: optional(isStudioRegionId), scene: optional(scene => isStudioSceneText(scene) && Boolean(scene.trim())),
     review: optional(value => typeof value === 'boolean'), candidateId: optional(isStoryboardPageId) },
-  select: { pageId: required(isStoryboardPageId) },
+  select: { pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId) },
   materials: {
     source: optional(boundedText(MAX_STUDIO_SOURCE_LENGTH)),
     references: optional(value => Array.isArray(value) && value.length <= MAX_STUDIO_REFERENCES
@@ -374,6 +475,8 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     characters: optional(isCharacterList),
   },
   artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename) },
+  regionArtwork: { pageId: required(isStoryboardPageId), regionId: required(isStudioRegionId),
+    filename: required(isStudioImageFilename), scene: optional(isStudioSceneText) },
 };
 
 function parseActions(value: unknown, local: boolean): StudioAction[] {
@@ -386,7 +489,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     }
     const { type, ...fields } = action;
-    if (!local && (type === 'materials' || type === 'artwork')) throw new Error('STUDIO_LOCAL_ACTION_ONLY');
+    if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork')) throw new Error('STUDIO_LOCAL_ACTION_ONLY');
     if (!readFields(fields, actionFields[type as StudioActionType])) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     if (type === 'edit' && !isStudioPageEditScopeAllowed(action as unknown as StudioPageEdit)) {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
@@ -394,6 +497,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
     if (type === 'editScript' && Array.isArray(fields.edits) && !fields.edits.length
         && fields.cover === undefined && fields.author === undefined) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     if (type === 'illustrate' && fields.candidateId !== undefined && fields.review !== true) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
+    if (type === 'illustrate' && fields.scene !== undefined && fields.regionId === undefined) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     return action as StudioAction;
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');

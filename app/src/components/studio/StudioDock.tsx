@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessageSquare, Palette, Plus, Settings2, Sparkles, Square, UsersRound, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { localizeAppError } from '../../i18n';
 import { getProjectLanguage } from '../../project/languages';
 import type { StoryCharacter } from '../../project/model';
 import { getStoryboard } from '../../project/storyboard';
-import { MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, type StudioAction, type StudioDockProps, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
+import { getStudioImageRegion, getStudioRegion, MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, studioTargetPageId,
+  type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import { buildStudioContext } from '../../storyboard/preview';
-import { PageIllustrations } from './IllustrationPanel';
+import { PageIllustrations, UnavailableIllustrations } from './IllustrationPanel';
 import { StudioCharactersPanel } from './StudioCharactersPanel';
 import { StudioClarification } from './StudioClarification';
 import { StudioComposerMaterials } from './StudioComposerMaterials';
@@ -28,14 +30,14 @@ import './studio.css';
 type Drawer = 'history' | 'script' | 'source' | 'style' | 'characters' | 'story' | 'proposal';
 type ManuscriptFocus = 'manuscript';
 type CandidateBase = { id: string; image: string; variant: number };
-type PageFeedbackBasis = { language: string; version: string; candidate?: CandidateBase };
+type PageFeedbackBasis = { language: string; version: string; candidate?: CandidateBase; draftScene?: StudioDirectionDraft };
 type SelectedTarget = Pick<StudioTargetOption, 'target' | 'label'> & { feedback?: PageFeedbackBasis; pagination?: 'new' | 'revise' };
 type Picker = { mention: StudioTargetMention | null; highlighted: number };
 type PendingReveal = { kind: 'page'; job?: IllustrationJob } | { kind: 'character'; id?: string; candidateId?: string }
   | { kind: 'style'; candidateId: string };
 type StudioSessionProps = StudioDockProps & {
   scriptPanel: ReactNode;
-  openRedrawRequest?: { id: number; pageId: string };
+  openRedrawRequest?: { id: number; pageId: string; regionId?: string };
   onRevealConversation: () => void;
 };
 const COMPOSER_LIMIT = 8000;
@@ -44,19 +46,21 @@ export function StudioDock(props: StudioSessionProps) {
   return <StudioSession key={props.workspaceId} {...props} />;
 }
 
-function feedbackVersion(page: StudioPageContext, artwork?: string) {
+function feedbackVersion(page: StudioPageContext, artwork?: string, region?: StudioImageRegionContext) {
+  if (region) return JSON.stringify([region.id, region.source, region.scene, region.rect.width / region.rect.height]);
   return JSON.stringify([artwork, page.scene, page.text]);
 }
 
 function StudioSession(props: StudioSessionProps) {
   const { t } = useTranslation();
-  const { project, workspaceId, language, selectedIndex, systemFonts } = props;
+  const { project, workspaceId, language, selectedIndex, selectedRegionId, systemFonts } = props;
   const { panelActive, focusRequest, openManuscriptRequest, openRedrawRequest, onActivityChange, selectPage, onRevealConversation } = props;
   const board = useMemo(() => getStoryboard(project), [project]);
   const context = useMemo(() => buildStudioContext({ workspace_id: workspaceId, state: project }, language,
-    selectedIndex === null ? null : board.page_ids[selectedIndex] ?? null, systemFonts),
-  [board, language, project, selectedIndex, systemFonts, workspaceId]);
+    selectedIndex === null ? null : board.page_ids[selectedIndex] ?? null, systemFonts, selectedRegionId),
+  [board, language, project, selectedIndex, selectedRegionId, systemFonts, workspaceId]);
   const currentPage = context.pages.find(page => page.id === context.selectedPageId);
+  const currentRegion = currentPage && getStudioRegion(context, currentPage.id, context.selectedRegionId ?? undefined);
   const artwork = currentPage?.hasImage ? project.visible_images[currentPage.index] : undefined;
   const connected = props.enabled && props.available;
   const studioId = useId();
@@ -91,7 +95,8 @@ function StudioSession(props: StudioSessionProps) {
   const { model } = models.selection;
   const queue = useIllustrationQueue(getProps, models.selection, connected, { project, context });
   const queueTools = useMemo(() => ({ prepareRequests: queue.prepareRequests, getPendingJobs: queue.getPendingJobs,
-    getJobOutcome: queue.getJobOutcome }), [queue.prepareRequests, queue.getPendingJobs, queue.getJobOutcome]);
+    getJobOutcome: queue.getJobOutcome, getJobOutcomes: queue.getJobOutcomes, refine: queue.refine }),
+  [queue.prepareRequests, queue.getPendingJobs, queue.getJobOutcome, queue.getJobOutcomes, queue.refine]);
   const chat = useStudioChat(getProps, models.selection, connected, queue.enqueue, queueTools);
   const materials = useStudioMaterials(getProps);
   const source = materials.draft?.text ?? board.source;
@@ -102,23 +107,31 @@ function StudioSession(props: StudioSessionProps) {
   const { importPaths, importFiles } = materials;
   const ready = connected && Boolean(model);
   const attachmentsFull = materials.attachments.length >= MAX_STUDIO_ATTACHMENTS;
-  const canAttachPageArt = Boolean(currentPage?.role === 'body' && currentPage.hasImage);
+  const canAttachPageArt = Boolean(currentPage?.role === 'body' && currentPage.hasImage && !currentPage.composed);
   const pageJobs = queue.jobs.filter(job => job.page.id === currentPage?.id && job.language === context.language);
-  const pageBusy = pageJobs.some(job => job.status === 'queued' || job.status === 'drawing' || job.status === 'applying');
+  const unavailableJobs = queue.jobs.filter(job => job.status !== 'applied' && job.status !== 'kept'
+    && (job.language !== context.language || !context.pages.some(item => item.id === job.page.id)
+      || job.region && !getStudioImageRegion(context, job.page.id, job.region.id)
+      || !job.region && Boolean(context.pages.find(item => item.id === job.page.id)?.composed)));
+  const regionBusy = (regionId?: string) => pageJobs.some(job => job.region?.id === regionId
+    && (job.status === 'queued' || job.status === 'drawing' || job.status === 'applying'));
   const page = currentPage;
   const options = useMemo(() => studioTargetOptions(t, context), [context, t]);
   const matches = useMemo(() => filterStudioTargets(options, picker?.mention?.query ?? ''), [options, picker?.mention?.query]);
   const highlighted = picker && matches.length ? Math.min(picker.highlighted, matches.length - 1) : -1;
   const targetLabel = (value: StudioTarget) => options.find(option => studioTargetKey(option.target) === studioTargetKey(value))?.label;
   const liveTargetLabel = target ? targetLabel(target.target) : undefined;
-  const pinnedPageId = target?.target.kind === 'page' ? target.target.id : undefined;
+  const pinnedPageId = studioTargetPageId(target?.target);
+  const pinnedRegionId = target?.target.kind === 'region' ? target.target.id : undefined;
   const pinnedPage = context.pages.find(item => item.id === pinnedPageId);
+  const pinnedRegion = pinnedPage && getStudioImageRegion(context, pinnedPage.id, pinnedRegionId);
   const feedback = target?.feedback;
   const candidate = feedback?.candidate;
   const baseJob = candidate ? queue.jobs.find(job => job.id === candidate.id && job.language === context.language
-    && job.page.id === pinnedPageId && job.status === 'review' && !job.stale && job.candidate === candidate.image) : undefined;
+    && job.page.id === pinnedPageId && job.region?.id === pinnedRegionId
+    && job.status === 'review' && !job.stale && job.candidate === candidate.image) : undefined;
   const basisChanged = Boolean(feedback && pinnedPage && (context.language !== feedback.language
-    || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index])));
+    || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined)));
   const revision = target?.pagination === 'revise' ? chat.proposal : null;
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
@@ -126,7 +139,8 @@ function StudioSession(props: StudioSessionProps) {
   const composerPlaceholder = t(feedback ? 'studio.refinePagePrompt' : revision ? 'studio.reviseProposal' : 'studio.emptyPrompt');
   const sendLabel = t('studio.send');
   const targetWarning = target && !liveTargetLabel ? t('studio.targetUnavailable')
-    : candidate && !baseJob ? t('studio.feedbackCandidateUnavailable')
+    : feedback && feedback.language !== context.language ? t('studio.feedbackLanguageChanged', { language: feedback.language })
+      : candidate && !baseJob ? t('studio.feedbackCandidateUnavailable')
       : basisChanged ? t('studio.feedbackBaseChanged')
         : target?.pagination === 'revise' && !revision ? t('studio.paginationProposalUnavailable')
           : target?.pagination === 'new' && !attachedSource ? t('studio.paginationNeedsManuscript')
@@ -368,6 +382,20 @@ function StudioSession(props: StudioSessionProps) {
     }
   };
 
+  const saveRegion = (pageId: string, regionId: string, field: 'text' | 'scene', value: string, base: string) => {
+    try {
+      const current = getProps().context();
+      const region = getStudioRegion(current, pageId, regionId);
+      if (current.language !== context.language || !region || (field === 'text' ? region.kind !== 'text' || region.text !== base
+        : region.kind !== 'image' || region.scene !== base)) return false;
+      return applyLocal({ type: 'regions', pageId, edits: [{ id: region.id, kind: region.kind, action: 'update', [field]: value }] },
+        current.lastModified);
+    } catch (error) {
+      setError(localizeAppError(error));
+      return false;
+    }
+  };
+
   const openCharacters = (id?: string, candidateId?: string) => {
     pendingReveal.current = { kind: 'character', id, candidateId };
     setRevealRequest(request => request + 1);
@@ -388,12 +416,16 @@ function StudioSession(props: StudioSessionProps) {
       try {
         const live = getProps();
         const edition = live.context();
-        const page = edition.pages.find(item => item.id === value.id);
-        if (!page || edition.language !== targetLanguage) return;
-        const reviews = showIllustration ? queue.jobs.filter(job => job.page.id === value.id && job.language === targetLanguage
+        const pageId = studioTargetPageId(value);
+        const regionId = value.kind === 'region' ? value.id : undefined;
+        const page = edition.pages.find(item => item.id === pageId);
+        if (!page || edition.language !== targetLanguage || (regionId && !getStudioRegion(edition, page.id, regionId))) return;
+        const reviews = showIllustration ? queue.jobs.filter(job => job.page.id === pageId && job.language === targetLanguage
+          && (regionId === undefined || job.region?.id === regionId)
           && job.status !== 'applied' && job.status !== 'kept') : [];
         pendingReveal.current = { kind: 'page', job: reviews[reviews.length - 1] };
         live.selectPage(page.index);
+        if (regionId) live.onSelectRegion?.(page.id, regionId);
         setRevealRequest(request => request + 1);
         openDrawer('story');
       } catch (error) {
@@ -423,21 +455,27 @@ function StudioSession(props: StudioSessionProps) {
     textarea.current?.focus({ preventScroll: true });
   };
 
-  const choosePageBasis = useCallback((item: StudioPageContext, base?: IllustrationJob) => {
+  const choosePageBasis = useCallback((item: StudioPageContext, base?: IllustrationJob, region?: StudioImageRegionContext, draft?: StudioDirectionDraft) => {
     if (base && (!base.candidate || base.stale)) return;
+    if (region && draft) {
+      if (draft.base !== region.scene) { setError(t('studio.sceneChanged')); return; }
+      if (!draft.text.trim()) { setError(t('studio.emptySceneDraftForDrawing')); return; }
+    }
+    if (region) getProps().onSelectRegion?.(item.id, region.id);
     setTarget({
-      target: { kind: 'page', id: item.id },
-      label: describeStudioPage(t, item),
+      target: region ? { kind: 'region', pageId: item.id, id: region.id } : { kind: 'page', id: item.id },
+      label: region ? `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` : describeStudioPage(t, item),
       feedback: {
         language: context.language,
-        version: feedbackVersion(item, project.visible_images[item.index]),
+        version: feedbackVersion(item, project.visible_images[item.index], region),
         candidate: base?.candidate ? { id: base.id, image: base.candidate, variant: base.variant } : undefined,
+        draftScene: region ? draft : undefined,
       },
     });
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [context.language, project.visible_images, t]);
+  }, [context.language, getProps, project.visible_images, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -452,9 +490,17 @@ function StudioSession(props: StudioSessionProps) {
     handledRedraw.current = openRedrawRequest.id;
     openDrawer('story');
     if (context.selectedPageId !== item.id) selectPage(item.index);
-    choosePageBasis(item, pinnedPageId === item.id ? baseJob : undefined);
-  }, [baseJob, choosePageBasis, context.pages, context.selectedPageId, context.workspaceId, getProps,
-    openDrawer, openRedrawRequest, panelActive, pinnedPageId, selectPage]);
+    const region = getStudioRegion(context, item.id, openRedrawRequest.regionId);
+    if (openRedrawRequest.regionId && !region) { setError(t('studio.targetUnavailable')); return; }
+    if (region) getProps().onSelectRegion?.(item.id, region.id);
+    if (region?.kind === 'text') {
+      setTarget({ target: { kind: 'region', pageId: item.id, id: region.id }, label: `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` });
+      textarea.current?.focus({ preventScroll: true });
+    } else if (item.composed && !region) {
+      setTarget({ target: { kind: 'page', id: item.id }, label: describeStudioPage(t, item) });
+      textarea.current?.focus({ preventScroll: true });
+    } else choosePageBasis(item, pinnedPageId === item.id && pinnedRegionId === region?.id ? baseJob : undefined, region);
+  }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, panelActive, pinnedPageId, pinnedRegionId, selectPage, t]);
 
   const focusPrompt = (value: StudioTarget | null, prompt: string, pagination?: SelectedTarget['pagination']) => {
     const label = value && targetLabel(value);
@@ -473,8 +519,8 @@ function StudioSession(props: StudioSessionProps) {
       character ? t('studio.designCharacterPrompt', { name: character.name }) : t('studio.designNewCharacterPrompt'));
   };
 
-  const drawPage = (base?: IllustrationJob) => {
-    if (!ready || pageBusy || !page) return;
+  const drawPage = (base?: IllustrationJob, regionId?: string, regionDraft?: StudioDirectionDraft) => {
+    if (!ready || regionBusy(regionId) || !page) return;
     try {
       const current = getProps().context();
       const drawingPage = current.pages.find(item => item.id === page.id);
@@ -482,8 +528,13 @@ function StudioSession(props: StudioSessionProps) {
         setError(t('studio.staleChat'));
         return;
       }
-      const pendingScene = sceneDraft.current?.();
-      if (pendingScene && pendingScene.base !== drawingPage.scene) {
+      const drawingRegion = getStudioImageRegion(current, page.id, regionId);
+      if (regionId !== undefined && !drawingRegion || regionId === undefined && drawingPage.composed) {
+        setError(t('studio.regionIllustrationRequired'));
+        return;
+      }
+      const pendingScene = regionId === undefined ? sceneDraft.current?.() : regionDraft;
+      if (pendingScene && pendingScene.base !== (drawingRegion?.scene ?? drawingPage.scene)) {
         setError(t('studio.sceneChanged'));
         return;
       }
@@ -492,20 +543,24 @@ function StudioSession(props: StudioSessionProps) {
         return;
       }
       setError('');
-      queue.refine(page.id, '', base, pendingScene?.text);
+      queue.refine(page.id, '', base, pendingScene?.text, undefined,
+        { regionId, preparedSceneIsDraft: Boolean(pendingScene) });
     } catch (error) {
       setError(localizeAppError(error));
     }
   };
 
   const pageFeedbackHint = (instruction: string, pageId?: string, base?: IllustrationJob,
-    attachments?: string[]): NonNullable<StudioIntent['pageFeedback']> => ({
+    attachments?: string[], regionId?: string, draftScene?: StudioDirectionDraft): NonNullable<StudioIntent['pageFeedback']> => ({
     mode: 'auto',
     pageId,
-    illustrationScene: base?.proposedScene ?? base?.page.scene,
+    regionId,
+    illustrationScene: draftScene?.text ?? base?.proposedScene ?? base?.region?.scene ?? base?.page.scene,
+    draftScene,
     ...(base?.candidate && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => queue.isReviewCandidate(base) }),
     stageIllustration: (scene, pageId, references, instructionOverride, originRequestId) => queue.refine(pageId, instructionOverride ?? instruction,
-      base?.page.id === pageId ? base : undefined, scene, references ?? attachments, { originRequestId }),
+        base?.page.id === pageId ? base : undefined, scene ?? draftScene?.text, references ?? attachments,
+        { originRequestId, regionId, ...(draftScene && { preparedSceneIsDraft: true }) }),
   });
 
   useLayoutEffect(() => {
@@ -517,14 +572,15 @@ function StudioSession(props: StudioSessionProps) {
         let base: IllustrationJob | undefined;
         if (basis?.candidateId || basis?.candidateImage) {
           if (!basis.pageId) throw new Error(t('studio.feedbackCandidateUnavailable'));
-          if (basis.candidateId) base = queue.getReviewCandidate(basis.pageId, basis.candidateId);
+          if (basis.candidateId) base = queue.getReviewCandidate(basis.pageId, basis.candidateId, basis.regionId);
           else {
-            const candidates = queue.getPendingJobs().filter(job => job.status === 'review' && job.page.id === basis.pageId && job.candidate === basis.candidateImage);
+            const candidates = queue.getPendingJobs().filter(job => job.status === 'review' && job.page.id === basis.pageId
+              && job.region?.id === basis.regionId && job.candidate === basis.candidateImage);
             if (candidates.length === 1) base = candidates[0];
           }
           if (!base || (basis.candidateImage && basis.candidateImage !== base.candidate)) throw new Error(t('studio.feedbackCandidateUnavailable'));
         }
-        const feedback = { ...pageFeedbackHint(request.message ?? '', basis?.pageId, base, request.attachments), mode: basis?.mode ?? 'auto' };
+        const feedback = { ...pageFeedbackHint(request.message ?? '', basis?.pageId, base, request.attachments, basis?.regionId), mode: basis?.mode ?? 'auto' };
         const receipt = await chat.executeExternal(request, signal, feedback);
         if (receipt.revealTarget || receipt.status === 'review' || receipt.status === 'queued' || receipt.status === 'clarify') {
           getProps().onRevealConversation();
@@ -532,7 +588,7 @@ function StudioSession(props: StudioSessionProps) {
           else if (receipt.status === 'review' && receipt.review?.kind === 'character') openCharacters(undefined, receipt.review.id);
           else if (receipt.status === 'review' && receipt.review?.kind === 'style') openStyleCandidate(receipt.review.id);
           else if (receipt.revealTarget) revealTarget(receipt.revealTarget, receipt.language);
-          else if (receipt.status === 'queued' && receipt.target?.kind === 'page') revealTarget(receipt.target, receipt.language, true);
+          else if (receipt.status === 'queued' && receipt.target && studioTargetPageId(receipt.target)) revealTarget(receipt.target, receipt.language, true);
           else if (receipt.status === 'clarify') openDrawer('history');
         }
         return { ...receipt, selectedPageId: getProps().context().selectedPageId };
@@ -550,7 +606,8 @@ function StudioSession(props: StudioSessionProps) {
       ? { ...buildPaginationIntent(t, revision?.source ?? attachedSource, instruction, revision?.action), target: target?.target, attachments }
       : { message: instruction, source: attachedSource ?? chat.proposal?.source, proposal: chat.proposal?.action,
         target: target?.target, attachments,
-        pageFeedback: pageFeedbackHint(instruction, feedback ? pinnedPageId : undefined, baseJob, attachments) };
+        pageFeedback: pageFeedbackHint(instruction, feedback ? pinnedPageId : undefined, baseJob, attachments,
+          feedback ? pinnedRegionId : undefined, feedback?.draftScene) };
     void runChat(intent, undefined, () => {
       if (attachments) materials.consumeAttachments(attachments);
       setMessage('');
@@ -630,7 +687,7 @@ function StudioSession(props: StudioSessionProps) {
     const resultTarget = turn.revealTarget ?? turn.target ?? (turn.illustrationPageId
       ? { kind: 'page' as const, id: turn.illustrationPageId } : undefined);
     const label = resultTarget && targetLabel(resultTarget);
-    if (!resultTarget || !label || (resultTarget.kind === 'page' && context.language !== turn.language)) return;
+    if (!resultTarget || !label || (studioTargetPageId(resultTarget) && context.language !== turn.language)) return;
     return {
       label: t('studio.viewTarget', { name: label }),
       kind: 'target', target: resultTarget,
@@ -653,6 +710,12 @@ function StudioSession(props: StudioSessionProps) {
         if (document.activeElement?.closest('[data-studio-clarification-dialog]')) textarea.current?.focus({ preventScroll: true });
       }));
   };
+
+  const needsLatestFeedback = (turn: StudioTurn) => turn.language === context.language
+    && (Boolean(studioTargetPageId(turn.intent.target)) || (!turn.intent.target && Boolean(turn.intent.pageFeedback?.pageId ?? turn.requestPageId)))
+    && (turn.requestRevision !== undefined && turn.requestRevision !== context.lastModified
+      || Boolean(turn.intent.pageFeedback?.candidateImage && !turn.intent.pageFeedback.isCandidateCurrent?.()));
+  const retryLabel = (turn: StudioTurn) => needsLatestFeedback(turn) ? t('studio.retryLatestPage') : undefined;
 
   const reopenClarification = (turn: StudioTurn) => {
     if (!canAnswerClarification || turn.id !== latestClarification?.id) return;
@@ -777,17 +840,28 @@ function StudioSession(props: StudioSessionProps) {
               save={next => applyLocal({ type: 'materials', characters: next }, project.last_modified)} />
           </div>
           <div data-studio-page-panel hidden={activeDrawer !== 'story'}>
-            <StudioStoryboardPanel context={context} page={currentPage} selectPage={props.selectPage}
+            <StudioStoryboardPanel context={context} page={currentPage}
+              pageSource={currentPage && project.visible_images[currentPage.index]} selectPage={props.selectPage}
+              selectRegion={props.onSelectRegion} saveRegion={saveRegion}
               sceneDraftRef={sceneDraft}
               save={(pageId, field, value, base) => getProps().context().pages.find(page => page.id === pageId)?.[field] === base
                 && applyLocal({ type: 'edit', pageId, [field]: value })}>
-              {page && <PageIllustrations page={page} artwork={artwork} jobs={pageJobs}
-                queue={queue} ready={ready} busy={pageBusy} selectedBaseId={baseJob?.id}
-                focusFeedback={base => choosePageBasis(page, base)} draw={drawPage} />}
+              {page && (page.composed || pageJobs.some(job => job.region) ? page.regions?.filter(region => region.kind === 'image').map(region =>
+                <PageIllustrations key={region.id} page={page} region={region} artwork={region.source}
+                  jobs={pageJobs.filter(job => job.region?.id === region.id)}
+                  queue={queue} ready={ready} busy={regionBusy(region.id)} selectedBaseId={baseJob?.id}
+                  focusFeedback={(base, draft) => choosePageBasis(page, base, region, draft)}
+                  draw={(base, draft) => drawPage(base, region.id, draft)}
+                  saveScene={(value, base) => saveRegion(page.id, region.id, 'scene', value, base)}
+                  selectRegion={() => props.onSelectRegion?.(page.id, region.id)} />)
+              : <PageIllustrations page={page} artwork={artwork} jobs={pageJobs}
+                queue={queue} ready={ready} busy={regionBusy()} selectedBaseId={baseJob?.id}
+                focusFeedback={base => choosePageBasis(page, base)} draw={base => drawPage(base)} />)}
             </StudioStoryboardPanel>
+            <UnavailableIllustrations jobs={unavailableJobs} queue={queue} language={context.language} />
           </div>
           {activeDrawer === 'history' && <StudioHistory turns={chat.turns} phase={chat.phase} canRespond={ready && !chat.phase && !materials.loading}
-            retry={turn => { void runChat(turn.intent, turn); }} action={resultAction} targetLabel={targetLabel}
+            retry={turn => { void runChat(turn.intent, turn); }} retryLabel={retryLabel} action={resultAction} targetLabel={targetLabel}
             attachmentNames={materials.referenceNames} reuseAttachment={materials.reuseAttachment}
             open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
             clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
@@ -818,7 +892,7 @@ function StudioSession(props: StudioSessionProps) {
             {!models.loading && !models.error && !models.catalog.length && <div className="studio-passive"><p>{t('studio.unavailable')}</p>
               <button data-studio-connect type="button" className="studio-button" onClick={props.onSettings}><Settings2 size={15} />{t('studio.settings')}</button></div>}
             {activeDrawer !== 'history' && !chat.phase && lastTurn && <StudioRecentResult turn={lastTurn} action={resultAction(lastTurn)}
-              canRespond={ready && !materials.loading} retry={turn => { void runChat(turn.intent, turn); }} targetLabel={targetLabel}
+              canRespond={ready && !materials.loading} retry={turn => { void runChat(turn.intent, turn); }} retryLabel={retryLabel} targetLabel={targetLabel}
               open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
               clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
               language={context.language} />}
@@ -842,17 +916,18 @@ function StudioSession(props: StudioSessionProps) {
                 </div>
                 {feedback ? <span className="studio-context" id={`${studioId}-composer-context`}>
                   {t('studio.imageFeedbackBase', { version: candidate ? t('studio.candidateVersion', { number: candidate.variant })
-                    : t(pinnedPage?.hasImage ? 'studio.before' : 'studio.scene') })}
+                    : t((pinnedRegion ? pinnedRegion.hasImage : pinnedPage?.hasImage) ? 'studio.before' : 'studio.scene') })}
                 </span> : !target && currentPage && <span className="studio-context" data-studio-selected-page-context
                   id={`${studioId}-composer-context`} title={t('studio.selectedPageContext', { name: describeStudioPage(t, currentPage) })}>
                   <span className="sr-only">{t('studio.selectedPageContext', { name: describeStudioPage(t, currentPage) })}</span>
-                  <span aria-hidden="true">{describeStudioPage(t, currentPage)}<span className="studio-context-language"> · {context.language}</span></span>
+                  <span aria-hidden="true">{describeStudioPage(t, currentPage)}{currentRegion && <span data-studio-selected-region-context={currentRegion.id}> · {regionLabel(currentRegion, t)}</span>}
+                    <span className="studio-context-language"> · {context.language}</span></span>
                 </span>}
               </div>
               {targetWarning && <div className="studio-target-warning" id={`${studioId}-target-warning`} role="status">
                 <p className="studio-error-text">{targetWarning}</p>
-                {(basisChanged || (candidate && !baseJob)) && pinnedPage && liveTargetLabel && feedback && <button type="button"
-                  className="studio-turn-action" onClick={() => choosePageBasis(pinnedPage)}>{t('studio.useLatestPageBasis')}</button>}
+                {(basisChanged || (candidate && !baseJob)) && pinnedPage && liveTargetLabel && feedback?.language === context.language && <button type="button"
+                  className="studio-turn-action" onClick={() => choosePageBasis(pinnedPage, undefined, pinnedRegion || undefined)}>{t('studio.useLatestPageBasis')}</button>}
               </div>}
               <div className="studio-composer-main">
                 <textarea ref={textarea} rows={1} value={message} onChange={event => {
@@ -926,6 +1001,7 @@ function StudioSession(props: StudioSessionProps) {
       </div>
       {latestClarification && <StudioClarification key={latestClarification.id} id={clarificationId}
         turn={latestClarification} targetLabel={targetLabel} visible={clarificationVisible} canRespond={canAnswerClarification}
+        recovering={needsLatestFeedback(latestClarification)}
         focusRequest={clarificationFocus?.id === latestClarification.id ? clarificationFocus.request : 0}
         choose={choice => chooseClarification(latestClarification, choice)} dismiss={() => {
           setDismissedClarification(latestClarification.id);

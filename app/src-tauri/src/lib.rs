@@ -56,6 +56,7 @@ pub fn run() {
             project_manager::save_project,
             project_manager::close_project,
             project_manager::update_project_state,
+            project_manager::get_active_project_state,
             local_image_import::import_local_images,
             local_image_import::import_clipboard_image,
             mcp_server::get_mcp_connection_info,

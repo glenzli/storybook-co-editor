@@ -12,7 +12,8 @@ import type { NewStorybookOptions } from './project/newStorybook';
 import { migrateProjectState } from './project/migrate';
 import { ProjectHistory, sameProjectContent, sameProjectValue } from './project/history';
 import { dispatchExternalProjectUpdate, type ExternalProjectUpdate } from './project/externalUpdates';
-import { nextProjectRevision, reconcileExternalProject } from './project/reconcile';
+import { nextProjectRevision } from './project/reconcile';
+import { needsNativeMigration, reconcileNativeSnapshot, synchronizeProject, type ActiveProject } from './project/nativeSync';
 import {
     loadRecentProjects,
     rememberRecentProject,
@@ -26,15 +27,6 @@ interface ProjectGuard {
 }
 
 type ProjectUpdate = Partial<ProjectState> | ((state: ProjectState) => Partial<ProjectState>);
-
-interface ActiveProject {
-    workspaceId: string;
-    path: string | null;
-    state: ProjectState;
-    nativeState: ProjectState;
-    needsMigration: boolean;
-    publishing?: ProjectState;
-}
 
 interface ProjectContextType {
     activeWorkspaceId: string | null;
@@ -61,10 +53,6 @@ interface ProjectContextType {
 }
 
 const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
-
-function isEarlierRevision(incoming: string, current: string): boolean {
-    return Date.parse(incoming) < Date.parse(current);
-}
 
 export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const { t } = useTranslation();
@@ -95,7 +83,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             path,
             state,
             nativeState: state,
-            needsMigration: !sameProjectValue(state, info.state),
+            needsMigration: needsNativeMigration(info.state, state),
         } : null;
         history.current.reset(state ?? undefined);
         setActiveWorkspaceId(info?.workspace_id ?? null);
@@ -130,27 +118,31 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         return state;
     }, [refreshHistoryAvailability]);
 
+    const acceptNativeUpdate = useCallback((project: ActiveProject, update: ExternalProjectUpdate) => {
+        if (active.current !== project) return;
+        const result = reconcileNativeSnapshot(project, update);
+        if (!result) return;
+        const { state, conflict } = result;
+        history.current.push(state);
+        setProjectState(state);
+        setIsDirty(true);
+        refreshHistoryAvailability();
+        dispatchExternalProjectUpdate({ ...update, state });
+        if (conflict) alert(t('project.concurrentEditConflict', {
+            defaultValue: 'An external update overlapped with your edits. Your edits were kept.',
+        }));
+    }, [refreshHistoryAvailability, t]);
+
     const synchronize = useCallback((workspaceId: string): Promise<ProjectState> => {
         const task = syncTail.current.then(async () => {
             const project = active.current;
             if (project?.workspaceId !== workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
-            const state = project.state;
-            const nativeState = project.nativeState;
-            if (!project.needsMigration && sameProjectValue(state, nativeState)) return nativeState;
-            project.publishing = state;
-            try {
-                await invoke('update_project_state', { state, workspaceId, expectedLastModified: nativeState.last_modified });
-                if (active.current !== project) throw new Error('PROJECT_WORKSPACE_CHANGED');
-                if (project.nativeState === nativeState) project.nativeState = state;
-                project.needsMigration = false;
-                return state;
-            } finally {
-                project.publishing = undefined;
-            }
+            return synchronizeProject(project, () => active.current === project,
+                update => acceptNativeUpdate(project, update));
         });
         syncTail.current = task.catch(() => undefined);
         return task;
-    }, []);
+    }, [acceptNativeUpdate]);
 
     const prepareGeneration = useCallback(async (workspaceId: string, expectedLastModified: string) => {
         const verifySnapshot = () => {
@@ -179,37 +171,14 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             listen<ExternalProjectUpdate>('external-project-update', event => {
                 const project = active.current;
                 if (disposed || !project || event.payload.workspace_id !== project.workspaceId) return;
-                const update = { ...event.payload, state: migrateProjectState(event.payload.state) };
-                const incoming = update.state;
-                if (isEarlierRevision(incoming.last_modified, project.nativeState.last_modified)) return;
-                const publishing = project.publishing;
-                const base = publishing && publishing.last_modified === update.base_last_modified
-                    ? publishing : project.nativeState;
-                const { state: merged, conflict } = reconcileExternalProject(base, project.state, incoming);
-                const state = sameProjectValue(merged, incoming) ? incoming : {
-                    ...merged, last_modified: nextProjectRevision(
-                        isEarlierRevision(project.state.last_modified, incoming.last_modified)
-                            ? incoming.last_modified : project.state.last_modified,
-                    ),
-                };
-                project.nativeState = incoming;
-                project.needsMigration = false;
-                project.state = state;
-                history.current.push(state);
-                setProjectState(state);
-                setIsDirty(true);
-                refreshHistoryAvailability();
-                dispatchExternalProjectUpdate({ ...update, state });
-                if (conflict) alert(t('project.concurrentEditConflict', {
-                    defaultValue: 'An external update overlapped with your edits. Your edits were kept.',
-                }));
+                acceptNativeUpdate(project, event.payload);
             }),
         ];
         return () => {
             disposed = true;
             for (const stop of unlisten) void stop.then(unsubscribe => unsubscribe()).catch(console.error);
         };
-    }, [refreshHistoryAvailability, t]);
+    }, [acceptNativeUpdate]);
 
     useEffect(() => {
         if (!activeWorkspaceId || !projectState) return;

@@ -172,7 +172,8 @@ async function waitForTextFont(layer: StoryTextLayer, signal?: AbortSignal) {
 export async function sampleNaturalBackdropTint(page: StoryPage, layerId: StoryTextLayer['id'], signal?: AbortSignal): Promise<string | undefined> {
   signal?.throwIfAborted();
   const layer = page.textLayers.find(item => item.id === layerId);
-  if (!layer?.text.trim() || !parseColor(layer.color) || !page.image.source || page.image.source.startsWith('blank://')) return undefined;
+  if (!layer?.text.trim() || !parseColor(layer.color)
+      || !(page.imageLayers ?? [page.image]).some(image => image.source && !image.source.startsWith('blank://'))) return undefined;
 
   let canvas: HTMLCanvasElement | undefined;
   try {

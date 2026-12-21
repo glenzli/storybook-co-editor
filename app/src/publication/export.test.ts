@@ -148,6 +148,27 @@ describe('web publication export', () => {
     ]);
   });
 
+  it('preserves the clip and every language-specific text layer while sharing the composed raster', async () => {
+    const composedPage = { ...storyPage(0), imageLayers: [storyPage(0).image, { ...storyPage(0).image, source: 'second.png' }] };
+    mocks.buildStoryPages.mockReturnValue([composedPage, storyPage(1), storyPage(2)]);
+    // Publish from the layout measurement rather than the page image projection.
+    mocks.layoutStoryPageText.mockImplementation((_context, page: StoryPage) => page.index === 0
+      ? [washTextLayout(), { ...washTextLayout(), id: 'text-2', region: { x: 10, y: 20, width: 60, height: 70 } }]
+      : []);
+    const resolver = (source: string) => `asset:${source}`;
+    await exportWebPublication({ projectState, imageSources: projectState.visible_images, resolveImageSource: resolver, targetPath: '/tmp/book.scpub' });
+    expect(mocks.renderStoryPageArtworkToCanvas).toHaveBeenNthCalledWith(1, composedPage);
+    expect(mocks.buildStoryPages.mock.calls.every(call => call[2] === resolver)).toBe(true);
+    const manifest = JSON.parse(mocks.invoke.mock.calls[mocks.invoke.mock.calls.length - 1][1].manifestJson);
+    expect(manifest.formatVersion).toBe('20261222.01');
+    for (const language of manifest.languages) {
+      expect(language.pages[0].textLayers.map((layer: { id: string }) => layer.id)).toEqual(['main', 'text-2']);
+      expect(language.pages[0].textLayers[1].clip).toEqual({ x: 10, y: 20, width: 60, height: 70 });
+    }
+    mocks.layoutStoryPageText.mockReturnValue([{ ...washTextLayout(), regionOverflow: true }]);
+    expect(() => buildPublishedTextLayers(composedPage)).toThrow('PUBLICATION_TEXT_REGION_TOO_SMALL');
+  });
+
   it('omits print-only pages and writes contiguous output order and paths', async () => {
     const progress = vi.fn();
     mocks.layoutStoryPageText.mockReturnValue([washTextLayout()]);

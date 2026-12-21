@@ -1,0 +1,276 @@
+import { describe, expect, it } from 'vitest';
+import type { ProjectState, RegionRect } from './model';
+import { createProjectLanguage, resolveProjectLanguageState } from './languages';
+import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
+import {
+  adoptPageRegionArtwork, applyPageRegionEdits, getActiveArtworkSources, getPageComposition, getPageRegionText,
+  getPageRegionTextStyle, hasPageComposition, requiresPageComposition, setPageLayout,
+} from './pageComposition';
+import { deletePage, insertBlankPage, movePage, setStoryPageBlank } from '../editor/pageCollection';
+import { ProjectHistory, sameProjectContent } from './history';
+import { parseStoryScript } from '../story/script';
+import { getStoryboard } from './storyboard';
+
+function book(): ProjectState {
+  return migrateProjectState({
+    schema_version: PROJECT_SCHEMA_VERSION,
+    project_name: 'Composition fixture', last_modified: '2026-12-22T00:00:00Z',
+    visible_images: ['cover.png', 'title.png', 'body.png', 'last.png'], trashed_images: [],
+    storyboard: { page_ids: ['cover', 'title', 'first', 'last'], scenes: { first: 'An old scene' }, source: '', style: '', references: [] },
+    canvas_width: 800, canvas_height: 600, default_language: 'en-US',
+    languages: {
+      'en-US': { ...createProjectLanguage('en-US', '[Cover]\nBook\n[Author]\nLin\n[Title]\nTitle\n[1]\nFirst\n[2]\nLast'),
+        page_text_overrides: { '2': { font_size: 31, offset_x: 17 } } },
+      'zh-CN': createProjectLanguage('zh-CN', '[封面]\n绘本\n[作者]\n林\n[扉页]\n扉页\n[1]\n第一段\n[2]\n最后'),
+    },
+    image_adjustments: { '2': { scale: 1.24, offset_x: 13, bg_color: '#daccbb', brightness: 11 } },
+    page_settings: { '2': { print_only: true } },
+  });
+}
+
+describe('canonical page compositions', () => {
+  it.each(['diagonal-down', 'diagonal-up'] as const)('projects %s as two mirrored rectangular illustrations and opposite captions', preset => {
+    const original = book();
+    const state = { ...original, ...setPageLayout(original, 'first', preset) };
+    const composition = getPageComposition(state, 'first')!;
+    const left = preset === 'diagonal-down';
+    const assertRect = (actual: RegionRect, expected: RegionRect) => {
+      (['x', 'y', 'width', 'height'] as const).forEach(key => expect(actual[key]).toBeCloseTo(expected[key], 12));
+    };
+    expect(composition.preset).toBe(preset);
+    expect(composition.image_regions.map(region => region.id)).toEqual(['image-1', 'image-2']);
+    expect(composition.text_regions.map(region => region.id)).toEqual(['text-1', 'text-2']);
+    assertRect(composition.image_regions[0].rect, { x: left ? 0.035 : 0.405, y: 0.035, width: 0.56, height: 0.459 });
+    assertRect(composition.image_regions[1].rect, { x: left ? 0.405 : 0.035, y: 0.506, width: 0.56, height: 0.459 });
+    assertRect(composition.text_regions[0].rect, { x: left ? 0.63 : 0.035, y: 0.09008, width: 0.335, height: 0.34884 });
+    assertRect(composition.text_regions[1].rect, { x: left ? 0.035 : 0.63, y: 0.56108, width: 0.335, height: 0.34884 });
+    expect(composition.image_regions[0]).toMatchObject({ source: 'body.png', scene: 'An old scene', adjustments: original.image_adjustments!['2'] });
+    expect(state.visible_images).toEqual(original.visible_images);
+  });
+
+  it('mirrors existing diagonal layouts while retaining region identity, artwork, scenes, scripts and language geometry', () => {
+    const initial = book();
+    let state = { ...initial, ...setPageLayout(initial, 'first', 'diagonal-down') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'second.png', 'Another scene') };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-2', kind: 'text', action: 'update', text: 'Second caption', style: { font_size: 24 },
+        language_rect: { x: 0.07, y: 0.64, width: 0.26, height: 0.2 } },
+    ]) };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'zh-CN', [
+      { id: 'text-2', kind: 'text', action: 'update', text: '第二段' },
+    ]) };
+    const before = state.page_compositions!.first;
+    const englishRect = getPageComposition(state, 'first', 'en-US')!.text_regions[1].rect;
+    const next = { ...state, ...setPageLayout(state, 'first', 'diagonal-up') };
+    const after = next.page_compositions!.first;
+    const withoutRect = <T extends { rect: RegionRect }>(regions: T[]) => regions.map(({ rect, ...content }) => {
+      void rect;
+      return content;
+    });
+    expect(withoutRect(after.image_regions)).toEqual(withoutRect(before.image_regions));
+    expect(withoutRect(after.text_regions)).toEqual(withoutRect(before.text_regions));
+    expect(next.visible_images).toEqual(state.visible_images);
+    expect(next.trashed_images).toEqual(state.trashed_images);
+    expect(next.languages).toBe(state.languages);
+    expect(getPageComposition(next, 'first', 'en-US')!.text_regions[1].rect).toEqual(englishRect);
+    expect(getPageComposition(next, 'first', 'zh-CN')!.text_regions[1].rect.x).toBe(0.63);
+    expect(getPageRegionText(next, 'first', after.text_regions[1], 'zh-CN')).toBe('第二段');
+  });
+
+  it('alternates all existing regions on diagonal covers, with shared row heights and clear byline space', () => {
+    const initial = book();
+    let state = { ...initial, ...setPageLayout(initial, 'cover', 'grid') };
+    state = { ...state, ...applyPageRegionEdits(state, 'cover', 'en-US', [
+      { id: 'image-4', kind: 'image', action: 'remove' },
+      { id: 'text-4', kind: 'text', action: 'update', text: 'Fourth chapter' },
+    ]) };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'cover', 'image-3', 'third.png') };
+    const before = state.page_compositions!.cover;
+    const next = { ...state, ...setPageLayout(state, 'cover', 'diagonal-down') };
+    const after = getPageComposition(next, 'cover')!;
+    const captions = after.text_regions.filter(region => region.role !== 'author');
+    const author = after.text_regions.find(region => region.role === 'author')!;
+    expect(after.image_regions.map(region => region.id)).toEqual(before.image_regions.map(region => region.id));
+    expect(after.text_regions.map(region => region.id)).toEqual(before.text_regions.map(region => region.id));
+    expect(after.image_regions.map(region => region.rect.x)).toEqual([0.035, 0.405, 0.035]);
+    expect(captions.map(region => region.rect.x)).toEqual([0.63, 0.035, 0.63, 0.035]);
+    after.image_regions.forEach((region, index) => {
+      expect(region.rect.height).toBeCloseTo(0.20475, 12);
+      expect(captions[index].rect.y).toBeCloseTo(region.rect.y + region.rect.height * 0.12, 12);
+    });
+    expect(captions[3].rect.y + captions[3].rect.height).toBeLessThan(0.89);
+    expect(author.rect.y).toBeGreaterThan(0.89);
+    expect(after.image_regions[2].source).toBe('third.png');
+    expect(getPageRegionText(next, 'cover', author, 'en-US')).toBe('Lin');
+    expect(getPageRegionText(next, 'cover', captions[3], 'en-US')).toBe('Fourth chapter');
+    const rects = [...after.image_regions, ...after.text_regions].map(region => region.rect);
+    for (const [index, a] of rects.entries()) {
+      expect(a.x).toBeGreaterThanOrEqual(0);
+      expect(a.y).toBeGreaterThanOrEqual(0);
+      expect(a.x + a.width).toBeLessThanOrEqual(1);
+      expect(a.y + a.height).toBeLessThanOrEqual(1);
+      expect(a.width).toBeGreaterThanOrEqual(0.01);
+      expect(a.height).toBeGreaterThanOrEqual(0.01);
+      for (const b of rects.slice(index + 1)) {
+        const overlap = a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+        expect(overlap).toBe(false);
+      }
+    }
+  });
+
+  it('materializes legacy illustration, caption, author and indexed settings without losing them', () => {
+    const state = book();
+    const cover = getPageComposition(state, 'cover')!;
+    expect(hasPageComposition(state, 'cover')).toBe(false);
+    expect(cover.image_regions[0]).toMatchObject({ id: 'image-1', source: 'cover.png', fit: 'contain' });
+    expect(cover.text_regions.map(region => [region.id, region.legacy_layout])).toEqual([['text-1', true], ['author', true]]);
+    expect(getPageRegionText(state, 'cover', cover.text_regions[1], 'zh-CN')).toBe('林');
+    const first = getPageComposition(state, 'first')!;
+    expect(first.image_regions[0]).toMatchObject({
+      source: 'body.png', scene: 'An old scene', adjustments: state.image_adjustments!['2'],
+    });
+    const next = { ...state, ...setPageLayout(state, 'first', 'free') };
+    expect(hasPageComposition(next, 'first')).toBe(true);
+    expect(next.page_compositions?.first.image_regions[0].adjustments).toEqual(state.image_adjustments!['2']);
+    expect(next.image_adjustments?.['2']).toBeUndefined();
+    expect(next.visible_images).toEqual(state.visible_images);
+    expect(next.page_settings).toBe(state.page_settings);
+    expect(next.languages).toBe(state.languages);
+    expect(getPageRegionTextStyle(next, 'first', first.text_regions[0], 'en-US').overrides).toMatchObject({ font_size: 31, offset_x: 17 });
+  });
+
+  it('keeps explicit image regions independent and languages address the same caption slots', () => {
+    const initial = book();
+    let state = { ...initial, ...setPageLayout(initial, 'first', 'columns') };
+    const split = getPageComposition(state, 'first')!;
+    expect(split.image_regions.map(region => region.id)).toEqual(['image-1', 'image-2']);
+    expect(split.text_regions.map(region => region.id)).toEqual(['text-1', 'text-2']);
+    expect(split.image_regions[0].rect).toEqual({ x: 0, y: 0, width: 0.495, height: 1 });
+    expect(split.image_regions[1].rect).toEqual({ x: 0.505, y: 0, width: 0.495, height: 1 });
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-2', kind: 'image', action: 'update', scene: 'A second scene', fit: 'contain' },
+      { id: 'text-2', kind: 'text', action: 'update', text: 'Second caption', style: { font_size: 22 },
+        language_rect: { x: 0.52, width: 0.4 } },
+    ]) };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'zh-CN', [
+      { id: 'text-2', kind: 'text', action: 'update', text: '另一段文字', style: { text_color: '#ffccaa' } },
+    ]) };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png', 'Adopted second scene') };
+    expect(state.visible_images[2]).toBe('body.png');
+    expect(state.page_compositions?.first.image_regions[0]).toEqual(split.image_regions[0]);
+    expect(state.page_compositions?.first.image_regions[1]).toMatchObject({ source: 'right.png', scene: 'Adopted second scene' });
+    expect(getActiveArtworkSources(state)).toContain('right.png');
+    const englishRegion = getPageComposition(state, 'first', 'en-US')!.text_regions[1];
+    const chineseRegion = getPageComposition(state, 'first', 'zh-CN')!.text_regions[1];
+    expect(englishRegion.rect.x).toBe(0.52);
+    expect(chineseRegion.rect).toEqual(split.text_regions[1].rect);
+    expect(getPageRegionText(state, 'first', englishRegion, 'en-US')).toBe('Second caption');
+    expect(getPageRegionText(resolveProjectLanguageState(state, 'zh-CN'), 'first', chineseRegion)).toBe('另一段文字');
+    expect(getPageRegionTextStyle(state, 'first', englishRegion, 'en-US').overrides?.font_size).toBe(22);
+    expect(getPageRegionTextStyle(state, 'first', chineseRegion, 'zh-CN').overrides?.text_color).toBe('#ffccaa');
+    const cleared = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-2', kind: 'text', action: 'update', clear_language_rect: true },
+    ]) };
+    expect(getPageComposition(cleared, 'first', 'en-US')!.text_regions[1].rect).toEqual(split.text_regions[1].rect);
+    expect(getPageRegionTextStyle(cleared, 'first', englishRegion, 'en-US').overrides?.font_size).toBe(22);
+    const smaller = { ...cleared, ...setPageLayout(cleared, 'first', 'single') };
+    expect(smaller.page_compositions?.first.preset).toBe('free');
+    expect(smaller.page_compositions?.first.image_regions).toEqual(state.page_compositions?.first.image_regions);
+  });
+
+  it('retires deleted identities and trashes shared artwork only after its final region is removed', () => {
+    const initial = book();
+    let state = { ...initial, ...setPageLayout(initial, 'first', 'rows') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'body.png') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-1', 'replacement.png') };
+    expect(state.trashed_images).not.toContain('body.png');
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-2', kind: 'image', action: 'remove' },
+    ]) };
+    expect(state.trashed_images).toContain('body.png');
+    expect(state.page_compositions?.first.retired_region_ids).toEqual(['image-2']);
+    const next = { ...state, ...setPageLayout(state, 'first', 'columns') };
+    expect(next.page_compositions?.first.image_regions.map(region => region.id)).toEqual(['image-1', 'image-3']);
+    expect(() => adoptPageRegionArtwork(next, 'first', 'image-2', 'stale.png')).toThrow('REGION_NOT_FOUND');
+  });
+
+  it('projects manually authored secondary tags without requiring stored geometry', () => {
+    const initial = book();
+    initial.languages!['en-US'].script += '\n[1.8]\nEighth box';
+    initial.languages!['zh-CN'].script += '\n[封面.3]\n封面补充\n[1.2]\n第二框';
+    expect(requiresPageComposition(initial, 'first')).toBe(true);
+    const first = getPageComposition(initial, 'first', 'en-US')!;
+    expect(first.text_regions.map(region => region.slot)).toEqual([1, 2, 8]);
+    expect(getPageComposition(initial, 'first', 'zh-CN')).toEqual(first);
+    expect(getPageRegionText(initial, 'first', first.text_regions[2], 'en-US')).toBe('Eighth box');
+    expect(getPageRegionText(initial, 'first', first.text_regions[1], 'zh-CN')).toBe('第二框');
+    expect(getPageComposition(initial, 'cover')!.text_regions.some(region => region.slot === 3)).toBe(true);
+  });
+
+  it('removes only the selected text slot from every edition in one undoable edit', () => {
+    const original = book();
+    let state = { ...original, ...setPageLayout(original, 'first', 'columns') };
+    for (const language of ['en-US', 'zh-CN']) {
+      state = { ...state, ...applyPageRegionEdits(state, 'first', language, [
+        { id: 'text-2', kind: 'text', action: 'update', text: language + ' caption', style: { font_size: 30 } },
+      ]) };
+    }
+    const history = new ProjectHistory<ProjectState>(snapshot => structuredClone(snapshot), 10, sameProjectContent);
+    history.reset(state);
+    const removed = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [{ id: 'text-2', kind: 'text', action: 'remove' }]) };
+    history.push(removed);
+    for (const language of ['en-US', 'zh-CN']) {
+      expect(parseStoryScript(removed.languages![language].script).pageRegions.get(2)?.has(2)).toBe(false);
+      expect(removed.languages![language].region_text_overrides?.['first/text-2']).toBeUndefined();
+    }
+    expect(getPageComposition(removed, 'first')!.text_regions.map(region => region.id)).toEqual(['text-1']);
+    expect(history.undo()).toEqual(state);
+    expect(history.redo()).toEqual(removed);
+    expect(() => applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-1', kind: 'image', action: 'update', scene: 'Should roll back' },
+      { id: 'image-2', kind: 'image', action: 'update', rect: { x: 0.99 } },
+    ])).toThrow('INVALID_REGION_RECT');
+    expect(state.page_compositions?.first.image_regions[0].scene).toBe('An old scene');
+    expect(() => applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'constructor', kind: 'image', action: 'create' },
+    ])).toThrow('INVALID_REGION_EDIT');
+  });
+
+  it('reorders and inserts physical pages with multi-caption content, and releases all assets on deletion', () => {
+    const initial = book();
+    let state = { ...initial, ...setPageLayout(initial, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png') };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'zh-CN', [
+      { id: 'text-2', kind: 'text', action: 'update', text: '第二文字框', style: { font_size: 24 } },
+    ]) };
+    state = { ...state, ...movePage(state, 2, 3) };
+    expect(getStoryboard(state).page_ids[3]).toBe('first');
+    expect(parseStoryScript(state.languages!['zh-CN'].script).pageRegions.get(3)?.get(2)).toBe('第二文字框');
+    state = { ...state, ...insertBlankPage(state, 2, 'before').updates };
+    const index = getStoryboard(state).page_ids.indexOf('first');
+    expect(getPageRegionText(state, 'first', getPageComposition(state, 'first')!.text_regions[1], 'zh-CN')).toBe('第二文字框');
+    state = { ...state, ...deletePage(state, index) };
+    expect(state.page_compositions?.first).toBeUndefined();
+    expect(state.languages!['zh-CN'].region_text_overrides?.['first/text-2']).toBeUndefined();
+    expect(state.trashed_images).toEqual(expect.arrayContaining(['body.png', 'right.png']));
+    expect(parseStoryScript(state.languages!['zh-CN'].script).pageRegions.get(index)?.has(2)).not.toBe(true);
+  });
+
+  it('converts an unillustrated composed draft to an intentional blank page and retires its geometry', () => {
+    const initial = book();
+    initial.visible_images[2] = 'blank://story-first';
+    let state = { ...initial, ...setPageLayout(initial, 'first', 'columns') };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-2', kind: 'text', action: 'update', text: 'Second caption' },
+    ]) };
+    const next = { ...state, ...setStoryPageBlank(state, 2) };
+    expect(next.visible_images[2]).toBe('blank://empty-first');
+    expect(next.page_compositions?.first).toMatchObject({ image_regions: [], text_regions: [],
+      retired_region_ids: ['image-1', 'image-2', 'text-1', 'text-2'] });
+    expect(next.storyboard?.scenes.first).toBeUndefined();
+    expect(parseStoryScript(next.languages!['en-US'].script).pageRegions.get(2)?.get(1)).toBe('');
+    expect(parseStoryScript(next.languages!['en-US'].script).pageRegions.get(2)?.get(2)).toBeUndefined();
+    expect(getPageComposition(next, 'first')!.text_regions).toEqual([]);
+    expect(() => adoptPageRegionArtwork(next, 'first', 'image-1', 'stale.png')).toThrow('REGION_NOT_FOUND');
+  });
+});

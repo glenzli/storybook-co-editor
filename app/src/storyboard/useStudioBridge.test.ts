@@ -234,6 +234,35 @@ describe('Storybook MCP editor event bridge', () => {
     expect(history.undo()).toEqual(original);
   });
 
+  it('retries an unscoped context read when native synchronization delivers a newer revision', async () => {
+    const { send, page, host, commit, original } = setup();
+    vi.mocked(host.prepareGeneration).mockImplementationOnce(async () => {
+      const state = applyStudioBatch(original, 'en-US', [{ type: 'edit', pageId: page, scene: 'Recovered native direction' }]).state;
+      commit(state, { workspaceId, expectedLastModified: original.last_modified });
+      throw new Error('STALE_PROJECT_STATE');
+    });
+    const read = (await send('context')).result as StudioContext;
+    expect(read.lastModified).not.toBe(original.last_modified);
+    expect(read.pages.find(item => item.id === page)?.scene).toBe('Recovered native direction');
+    expect(host.prepareGeneration).toHaveBeenCalledTimes(2);
+    expect(host.prepareGeneration).toHaveBeenLastCalledWith(workspaceId, read.lastModified);
+    expect((await send('context', { expectedLastModified: original.last_modified })).error).toBe('STALE_PROJECT_STATE');
+  });
+
+  it('does not silently switch a stale active language to the default after that language is removed', async () => {
+    const { send, sendTool, page, host, commit, original, execute } = setup();
+    host.language = 'zh-CN';
+    const remaining = { ...original, languages: { 'en-US': original.languages!['en-US'] } };
+    commit(remaining, { workspaceId, expectedLastModified: original.last_modified });
+    const revision = host.getProjectSnapshot()!.state.last_modified;
+    expect((await send('context')).error).toBe('STUDIO_LANGUAGE_CHANGED');
+    expect((await sendTool([{ type: 'edit', pageId: page, text: 'Must not edit default edition' }],
+      { expectedLastModified: revision, language: 'zh-CN' })).error).toBe('STUDIO_LANGUAGE_CHANGED');
+    expect(execute).not.toHaveBeenCalled();
+    host.language = 'en-US';
+    expect((await send('context')).result).toMatchObject({ language: 'en-US', lastModified: revision });
+  });
+
   it('rejects old revisions, wrong languages and expired requests before the shared executor', async () => {
     const { send, sendTool, page, host, commit, original, execute } = setup();
     const action = { type: 'edit', pageId: page, text: 'Changed' };

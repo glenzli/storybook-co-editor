@@ -3,13 +3,52 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
+import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
+import { PageIllustrations } from './IllustrationPanel';
+import type { useIllustrationQueue } from './useIllustrationQueue';
 import { StudioPaginationPanel, StudioStoryboardPanel, type StudioDirectionDraft } from './StudioPanels';
 
 vi.mock('../../i18n', () => ({ localizeAppError: String }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 describe('selected-page inspector identity', () => {
+  it('shows every composed caption and the independent scene beside each image panel', () => {
+    const pageId = 'p1';
+    let project: ProjectState = {
+      project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
+      visible_images: ['cover.png', 'first.png'], trashed_images: [], default_language: 'en-US',
+      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nBook\n[1]\nCaption one') },
+      storyboard: { page_ids: ['cover', pageId], scenes: { [pageId]: 'Old overall direction' }, source: '', style: '', references: [] },
+    };
+    project = applyStudioBatch(project, 'en-US', [
+      { type: 'layout', pageId, preset: 'columns' },
+      { type: 'regions', pageId, edits: [
+        { id: 'image-1', kind: 'image', action: 'update', name: 'Forest', scene: 'Trees in daylight.' },
+        { id: 'image-2', kind: 'image', action: 'update', name: 'Cottage', scene: 'A roof at night.' },
+        { id: 'text-2', kind: 'text', action: 'update', name: 'Second caption', text: 'Caption two' },
+        { id: 'text-3', kind: 'text', action: 'create', name: 'Final caption', rect: { x: 0.3, y: 0.7, width: 0.4, height: 0.2 }, text: 'Caption three' },
+      ] },
+    ]).state;
+    const context = buildStudioContext({ workspace_id: 'book', state: project }, 'en-US', pageId);
+    const page = context.pages[1];
+    const queue = { notice: '' } as ReturnType<typeof useIllustrationQueue>;
+    const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
+      selectPage={vi.fn()} save={vi.fn()} saveRegion={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>
+      {page.regions?.filter(region => region.kind === 'image').map(region => <PageIllustrations
+        key={region.id} page={page} region={region} artwork={region.source} jobs={[]} queue={queue} ready busy={false}
+        saveScene={vi.fn()} draw={vi.fn()} focusFeedback={vi.fn()} />)}
+    </StudioStoryboardPanel>);
+    expect(markup.match(/<textarea\b/g)).toHaveLength(5);
+    for (const content of ['Caption one', 'Caption two', 'Caption three', 'Trees in daylight.', 'A roof at night.', 'Forest', 'Cottage']) {
+      expect(markup).toContain(content);
+    }
+    expect(markup).not.toContain('Old overall direction');
+    expect(markup).toContain('data-studio-region-field="text-3"');
+    expect(markup).toContain('data-studio-region-art="image-1"');
+    expect(markup).toContain('data-studio-region-art="image-2"');
+    expect(markup).toContain('layout.textNumber');
+  });
   it('shows caption and scene fields on all print-only pages', () => {
     const project: ProjectState = {
       project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,

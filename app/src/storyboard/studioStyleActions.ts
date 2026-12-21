@@ -90,7 +90,7 @@ export function prepareStudioStyleActions(project: ProjectState, language: strin
   const predicted = applyStudioBatch(project, language, actions, options.allowRepagination, options.systemFonts).state;
   const state = resolveProjectLanguageState(predicted, language);
   const board = getStoryboard(predicted);
-  const pages = buildStoryPages(state, predicted.visible_images.map(workspaceImageUrl));
+  const pages = buildStoryPages(state, predicted.visible_images.map(workspaceImageUrl), workspaceImageUrl);
   const requests: TintRequest[] = [];
   for (const { index, action } of candidates) {
     const page = pages[board.page_ids.indexOf(action.pageId)];

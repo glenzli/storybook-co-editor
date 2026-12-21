@@ -1,9 +1,21 @@
 import type { ImageAdjustments, PageSettings, ProjectLanguage, ProjectState } from '../project/model';
-import { getProjectLanguage, updateProjectLanguage } from '../project/languages';
+import { getDefaultProjectLanguage, getProjectLanguage, updateProjectLanguage } from '../project/languages';
+import { blankPageSource, isBackCoverPage, isStoryDraftPlaceholder, setPagePrintOnly } from '../project/pageSettings';
 import { getStoryboard, isStoryPlaceholder, newStoryPageId, storyPlaceholder } from '../project/storyboard';
-import { hasStoryTitle, remapStoryBodyPages, replaceStoryPageText } from '../story/script';
+import {
+  adoptPageRegionArtwork, applyPageRegionEdits, getArtworkTrashAfterChange, getPageComposition, getProjectAssetSources,
+  requiresPageComposition, synchronizePageCompositionSources,
+} from '../project/pageComposition';
+import { clearStoryAuthorText, clearStoryPageText, getStoryPageRole, hasStoryTitle, parseStoryScript, remapStoryBodyPages, replaceStoryPageText } from '../story/script';
 
 export type PageIndexMapping = (oldIndex: number) => number | null;
+export type PageInsertionDirection = 'before' | 'after';
+export type PageInsertionKind = 'story' | 'blank';
+
+export interface PageInsertionRange {
+  first: number;
+  last: number;
+}
 
 export function remapMovedIndex(index: number, from: number, to: number): number {
   if (index === from) return to;
@@ -73,9 +85,47 @@ export function getFrontMatterPageCount(state: ProjectState): number {
   return scripts.concat(state.global_script || '').some(hasStoryTitle) ? 2 : 1;
 }
 
+/** Insertion slots are the indexes between existing pages, including the end. */
+export function getPageInsertionRange(state: ProjectState): PageInsertionRange {
+  const count = state.visible_images.length;
+  const first = Math.min(getFrontMatterPageCount(state), count);
+  // A configured back cover is protected when it has its own page after front matter.
+  const last = count - 1 >= first && isBackCoverPage(state, count - 1) ? count - 1 : count;
+  return { first, last };
+}
+
+export function getPageInsertionIndex(
+  state: ProjectState,
+  anchorIndex: number | null,
+  direction: PageInsertionDirection = 'after',
+): number {
+  const { first, last } = getPageInsertionRange(state);
+  const requested = anchorIndex === null ? state.visible_images.length : anchorIndex + (direction === 'after' ? 1 : 0);
+  return Math.max(first, Math.min(last, requested));
+}
+
 export function hasPlannedPages(state: ProjectState): boolean {
   return state.storyboard?.page_ids.some(id => id.startsWith('draft-')) === true
-    || state.visible_images.some(isStoryPlaceholder);
+    || state.visible_images.some(isStoryPlaceholder)
+    || Object.keys(state.page_compositions || {}).length > 0
+    || [...Object.values(state.languages || {}).map(content => content.script), state.global_script || ''].some(script =>
+      [...parseStoryScript(script).pageRegions.values()].some(slots => [...slots.keys()].some(slot => slot > 1)));
+}
+
+function mapScripts(
+  state: ProjectState,
+  transform: (script: string) => string,
+): Partial<Pick<ProjectState, 'languages' | 'global_script'>> {
+  const updates: Partial<Pick<ProjectState, 'languages' | 'global_script'>> = {};
+  if (state.languages) {
+    updates.languages = Object.fromEntries(Object.entries(state.languages).map(([tag, content]) => [
+      tag, { ...content, script: transform(content.script) },
+    ]));
+  }
+  if (typeof state.global_script === 'string') {
+    updates.global_script = transform(state.global_script);
+  }
+  return updates;
 }
 
 /** Apply one index mapping to the visible collection and every page-owned field. */
@@ -96,19 +146,25 @@ export function changePageCollection(
   const moved = board.page_ids.some((_id, index) => mapping(index) !== index);
   const remapped = remapPageIndexedState(state, previousCount, mapping);
   const updates: Partial<ProjectState> = { visible_images: visibleImages, storyboard: remappedStoryboard(board, ids) };
+  const retained = new Set(ids);
+  if (state.page_compositions) {
+    updates.page_compositions = Object.fromEntries(Object.entries(state.page_compositions).filter(([id]) => retained.has(id)));
+  }
+  const keepRegionOverrides = (overrides: ProjectLanguage['region_text_overrides']) => overrides
+    && Object.fromEntries(Object.entries(overrides).filter(([key]) => retained.has(key.split('/')[0])));
+  if (remapped.languages) {
+    remapped.languages = Object.fromEntries(Object.entries(remapped.languages).map(([tag, content]) => [
+      tag, { ...content, ...(content.region_text_overrides && { region_text_overrides: keepRegionOverrides(content.region_text_overrides) }) },
+    ]));
+  }
+  if (state.region_text_overrides) updates.region_text_overrides = keepRegionOverrides(state.region_text_overrides);
   if (moved && mapping(0) === 0) {
     const moveScript = (script: string) => (!hasStoryTitle(script) || mapping(1) === 1)
       ? remapStoryBodyPages(script, previousCount, visibleImages.length, mapping) : script;
-    if (remapped.languages) {
-      remapped.languages = Object.fromEntries(Object.entries(remapped.languages).map(([tag, content]) => [
-        tag, { ...content, script: moveScript(content.script) },
-      ]));
-    }
-    if (typeof state.global_script === 'string') {
-      updates.global_script = moveScript(state.global_script);
-    }
+    Object.assign(updates, mapScripts({ ...state, ...remapped }, moveScript));
   }
-  return { ...remapped, ...updates };
+  const next = { ...state, ...remapped, ...updates };
+  return { ...remapped, ...updates, ...(state.page_compositions && synchronizePageCompositionSources(next)) };
 }
 
 function remappedStoryboard(board: ReturnType<typeof getStoryboard>, ids: string[]) {
@@ -124,12 +180,27 @@ export function insertPages(
   state: ProjectState,
   index: number,
   incoming: { filename: string; id?: string }[],
+  shiftUnplacedText = false,
 ): Partial<ProjectState> {
   const start = Math.max(0, Math.min(index, state.visible_images.length));
   const images = [...state.visible_images];
   images.splice(start, 0, ...incoming.map(page => page.filename));
   const insertedIds = Object.fromEntries(incoming.flatMap((page, i) => page.id ? [[start + i, page.id]] : []));
-  return changePageCollection(state, images, old => old < start ? old : old + incoming.length, insertedIds);
+  const updates = changePageCollection(state, images, old => old < start ? old : old + incoming.length, insertedIds);
+  if (shiftUnplacedText && start === state.visible_images.length) {
+    // At the end, ordinary artwork imports can materialize captions that already exist.
+    // An explicit new page instead opens a new body slot, even in the unplaced manuscript.
+    const bodyStart = Math.max(start, getFrontMatterPageCount(state));
+    const bodyCount = Math.max(0, images.length - bodyStart);
+    if (bodyCount > 0) {
+      Object.assign(updates, mapScripts({ ...state, ...updates }, script => (
+        remapStoryBodyPages(script, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, old => (
+          old < bodyStart ? old : old + bodyCount
+        ))
+      )));
+    }
+  }
+  return updates;
 }
 
 export function movePage(state: ProjectState, from: number, to: number): Partial<ProjectState> {
@@ -155,9 +226,9 @@ export function deletePage(state: ProjectState, index: number): Partial<ProjectS
   }
   const images = state.visible_images.filter((_filename, i) => i !== index);
   const updates = changePageCollection(state, images, old => old === index ? null : old < index ? old : old - 1);
-  const inUse = images.includes(target) || state.storyboard?.references.includes(target);
-  if (!target.startsWith('blank://') && !inUse && !state.trashed_images.includes(target)) {
-    updates.trashed_images = [...state.trashed_images, target];
+  const trash = getArtworkTrashAfterChange(state, { ...state, ...updates });
+  if (trash.length !== state.trashed_images.length || trash.some((source, i) => source !== state.trashed_images[i])) {
+    updates.trashed_images = trash;
   }
   return updates;
 }
@@ -165,17 +236,35 @@ export function deletePage(state: ProjectState, index: number): Partial<ProjectS
 export function replacePageArtwork(state: ProjectState, index: number, filename: string): Partial<ProjectState> {
   const previous = state.visible_images[index];
   if (previous === undefined || previous === filename) return {};
+  const id = getStoryboard(state).page_ids[index];
+  if (requiresPageComposition(state, id)) {
+    const composition = getPageComposition(state, id);
+    if (composition?.image_regions.length !== 1) throw new Error('PAGE_REGION_TARGET_REQUIRED');
+    return adoptPageRegionArtwork(state, id, composition.image_regions[0].id, filename);
+  }
   const visibleImages = [...state.visible_images];
   visibleImages[index] = filename;
   const trash = state.trashed_images.filter(image => image !== filename);
-  if (!previous.startsWith('blank://') && !visibleImages.includes(previous)
-      && !state.storyboard?.references.includes(previous) && !trash.includes(previous)) {
+  if (!previous.startsWith('blank://') && !getProjectAssetSources({ ...state, visible_images: visibleImages }).has(previous)
+      && !trash.includes(previous)) {
     trash.push(previous);
   }
   return { visible_images: visibleImages, trashed_images: trash };
 }
 
-export function insertStoryPage(state: ProjectState, afterIndex: number | null, language: string) {
+export function insertBlankPage(state: ProjectState, anchorIndex: number | null, direction: PageInsertionDirection = 'after') {
+  const id = newStoryPageId();
+  const index = getPageInsertionIndex(state, anchorIndex, direction);
+  const updates = insertPages(state, index, [{ id, filename: blankPageSource(id) }], true);
+  return { id, updates: { ...updates, page_settings: setPagePrintOnly(updates.page_settings, index, true) } };
+}
+
+export function insertStoryPage(
+  state: ProjectState,
+  anchorIndex: number | null,
+  language: string,
+  direction: PageInsertionDirection = 'after',
+) {
   const front = getFrontMatterPageCount(state);
   const id = newStoryPageId(true);
   const requiredPages = Math.max(front - state.visible_images.length, 0) + 1;
@@ -183,15 +272,49 @@ export function insertStoryPage(state: ProjectState, afterIndex: number | null, 
     const pageId = i === requiredPages - 1 ? id : newStoryPageId(true);
     return { id: pageId, filename: storyPlaceholder(pageId) };
   });
-  const target = Math.max(front, afterIndex === null ? state.visible_images.length : afterIndex + 1);
-  const updates = insertPages(state, target, pages);
+  const start = getPageInsertionIndex(state, anchorIndex, direction);
+  const target = start + pages.length - 1;
+  const updates = insertPages(state, start, pages, true);
   const next = { ...state, ...updates };
-  let script = getProjectLanguage(next, language).script;
-  if (target >= state.visible_images.length) {
-    script = remapStoryBodyPages(script, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, index => (
-      index < target ? index : index + 1
-    ));
+  const script = replaceStoryPageText(getProjectLanguage(next, language).script, target, '', true);
+  if (!Object.keys(next.languages || {}).length) {
+    return { id, updates: { ...updates, global_script: script } };
   }
-  script = replaceStoryPageText(script, target, '', true);
   return { id, updates: { ...updates, ...updateProjectLanguage(next, language, { script }) } };
+}
+
+/** Make a draft an ordinary blank page and remove its content in every edition. */
+export function setStoryPageBlank(state: ProjectState, index: number): Partial<ProjectState> {
+  const source = state.visible_images[index];
+  if (!source || !isStoryDraftPlaceholder(source, getStoryPageRole(index, getFrontMatterPageCount(state) === 2))) {
+    return {};
+  }
+  const board = getStoryboard(state);
+  const id = board.page_ids[index];
+  let regionUpdates: Partial<ProjectState> = {};
+  if (requiresPageComposition(state, id)) {
+    const composition = getPageComposition(state, id);
+    if (!composition || composition.image_regions.some(region => region.source)) return {};
+    regionUpdates = applyPageRegionEdits(state, id, getDefaultProjectLanguage(state), [
+      ...composition.image_regions.map(region => ({ id: region.id, kind: 'image' as const, action: 'remove' as const })),
+      ...composition.text_regions.map(region => ({ id: region.id, kind: 'text' as const, action: 'remove' as const })),
+    ]);
+    // Keep retired IDs on the empty page so a pending candidate cannot attach to a future region.
+    const empty = regionUpdates.page_compositions?.[id];
+    if (empty) delete empty.background_color;
+  }
+  const visibleImages = [...state.visible_images];
+  visibleImages[index] = blankPageSource(id);
+  const scenes = { ...board.scenes };
+  delete scenes[id];
+  return {
+    ...regionUpdates,
+    visible_images: visibleImages,
+    storyboard: { ...board, scenes },
+    ...mapScripts({ ...state, ...regionUpdates }, script => {
+      const cleared = clearStoryPageText(script, index);
+      return index === 0 ? clearStoryAuthorText(cleared) : cleared;
+    }),
+    ...(index === 0 && state.author_name && { author_name: '' }),
+  };
 }

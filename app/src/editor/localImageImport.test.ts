@@ -4,7 +4,10 @@ import { migrateProjectState } from '../project/migrate';
 import { createProjectLanguage } from '../project/languages';
 import { ProjectHistory, sameProjectContent } from '../project/history';
 import { getStoryboard } from '../project/storyboard';
-import { planImageImport, type ImportedImage } from './localImageImport';
+import { getPageComposition, setPageLayout } from '../project/pageComposition';
+import { parseStoryScript } from '../story/script';
+import { movePage, setStoryPageBlank } from './pageCollection';
+import { planAnchoredImageImport, planImageImport, type ImportedImage } from './localImageImport';
 
 const image = (filename: string, status: ImportedImage['status'] = 'new'): ImportedImage => (
   { filename, status, width: 1600, height: 900 }
@@ -30,6 +33,23 @@ function project(): ProjectState {
 }
 
 describe('local image import projection', () => {
+  it('imports into the precise selected region, supports intentional asset reuse and rejects stale or multiple targets', () => {
+    const original = project();
+    const pageId = getStoryboard(original).page_ids[1];
+    const state = { ...original, ...setPageLayout(original, pageId, 'columns') };
+    const anchor = { pageId, regionId: 'image-2' };
+    const plan = planAnchoredImageImport(state, [image('cover.png', 'duplicate')], anchor, 'region');
+    const next = { ...state, ...plan.updates };
+    expect(plan.added).toBe(1);
+    expect(next.visible_images).toEqual(state.visible_images);
+    expect(getPageComposition(next, pageId)?.image_regions[1].source).toBe('cover.png');
+    expect(() => planAnchoredImageImport(next, [image('other.png')], anchor, 'region')).toThrow('REGION_IMAGE_SOURCE_CHANGED');
+    expect(() => planAnchoredImageImport(state, [image('one.png'), image('two.png')], anchor, 'fill-or-insert'))
+      .toThrow('IMAGE_IMPORT_REGION_SINGLE');
+    const inserted = planAnchoredImageImport(next, [image('new.png')], { ...anchor, source: 'cover.png' }, 'new-pages');
+    expect(inserted.updates.visible_images).toContain('new.png');
+    expect(planAnchoredImageImport(next, [image('cover.png', 'duplicate')], { ...anchor, source: 'cover.png' }, 'region').duplicates).toBe(1);
+  });
   it('inserts an ordered batch and keeps existing page styles attached in every language', () => {
     const original = project();
     const baseline = structuredClone(original);
@@ -102,6 +122,69 @@ describe('local image import projection', () => {
     expect(next.languages).toEqual(original.languages);
     expect(next.page_settings).toEqual(original.page_settings);
     expect(next.image_adjustments).toEqual(original.image_adjustments);
+  });
+
+  it('creates new image pages after a draft without filling its artwork or captions', () => {
+    const original: ProjectState = {
+      ...project(), visible_images: ['cover.png', 'blank://story-draft-first', 'next.png'],
+      storyboard: { page_ids: ['cover', 'draft-first', 'next'], scenes: { 'draft-first': 'First scene' }, source: '', style: '', references: [] },
+      languages: {
+        'zh-CN': { script: '[Cover]\n封面\n[1]\n正文一\n[2]\n正文二' },
+        'en-US': { script: '[Cover]\nCover\n[1]\nFirst\n[2]\nSecond' },
+      },
+    };
+    const plan = planImageImport(original, [image('new.png')], 1, 'new-pages');
+    const next = { ...original, ...plan.updates };
+    expect(next.visible_images).toEqual(['cover.png', 'blank://story-draft-first', 'new.png', 'next.png']);
+    expect(getStoryboard(next).page_ids.slice(0, 2)).toEqual(['cover', 'draft-first']);
+    expect(getStoryboard(next).page_ids[3]).toBe('next');
+    expect(next.storyboard?.scenes).toEqual(original.storyboard?.scenes);
+    expect(parseStoryScript(next.languages!['en-US'].script).pageText.get(1)).toBe('First');
+    expect(parseStoryScript(next.languages!['en-US'].script).pageText.get(2)).toBeUndefined();
+    expect(parseStoryScript(next.languages!['en-US'].script).pageText.get(3)).toBe('Second');
+    expect(parseStoryScript(next.languages!['zh-CN'].script).pageText.get(3)).toBe('正文二');
+    expect(plan.selectedIndex).toBe(2);
+  });
+
+  it('resolves a delayed import by its original stable page ID and avoids filling a changed source', () => {
+    const original: ProjectState = {
+      ...project(), visible_images: ['cover.png', 'blank://story-draft-first', 'blank://story-draft-next'],
+      storyboard: { page_ids: ['cover', 'draft-first', 'draft-next'], scenes: {}, source: '', style: '', references: [] },
+    };
+    const anchor = { pageId: 'draft-first', source: 'blank://story-draft-first' };
+    const moved = { ...original, ...movePage(original, 1, 2) };
+    const imported = planAnchoredImageImport(moved, [image('art.png')], anchor, 'fill-or-insert');
+    expect(imported.updates.visible_images).toEqual(['cover.png', 'blank://story-draft-next', 'art.png']);
+    expect(imported.selectedIndex).toBe(2);
+
+    const converted = { ...original, ...setStoryPageBlank(original, 1) };
+    const later = planAnchoredImageImport(converted, [image('art.png')], anchor, 'fill-or-insert');
+    expect(later.updates.visible_images).toEqual(['cover.png', 'blank://empty-draft-first', 'art.png', 'blank://story-draft-next']);
+    expect(later.selectedIndex).toBe(2);
+  });
+
+  it('fills or inserts before a configured final back cover without changing which page is the back cover', () => {
+    const original: ProjectState = {
+      ...project(), visible_images: ['cover.png', 'first.png', 'blank://last'],
+      storyboard: { page_ids: ['cover', 'first', 'back'], scenes: {}, source: '', style: '', references: [] },
+      page_settings: { '2': { print_only: true } },
+      print_settings: { has_back_cover: true, paper_size: 'A4', paper_orientation: 'portrait', book_size: 'A5',
+        layout_mode: '2-up', binding_method: 'saddle', spine_mm: 5, binding_margin_mm: 10, hardware_margin_mm: 0,
+        crop_marks: true, offset_x: 0, offset_y: 0, paper_alignment: 'left', auto_snap_content: true, double_sided: true },
+    };
+    const added = planImageImport(original, [image('back.png'), image('second.png')], 2);
+    const filled = { ...original, ...added.updates };
+    expect(filled.visible_images).toEqual(['cover.png', 'first.png', 'second.png', 'back.png']);
+    expect(getStoryboard(filled).page_ids[3]).toBe('back');
+    expect(filled.page_settings).toEqual({ '3': { print_only: true } });
+    expect(added.selectedIndex).toBe(3);
+
+    for (const anchor of [2, null]) {
+      const created = planImageImport(original, [image('second.png')], anchor, 'new-pages');
+      expect(created.updates.visible_images).toEqual(['cover.png', 'first.png', 'second.png', 'blank://last']);
+      expect(created.selectedIndex).toBe(2);
+      expect(created.updates.storyboard?.page_ids[3]).toBe('back');
+    }
   });
 
   it('undoes and redoes the whole batch including multilingual page settings', () => {

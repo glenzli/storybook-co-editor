@@ -41,6 +41,20 @@ pub fn write(
     storyboard: Option<&Storyboard>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<(), String> {
+    let state = crate::project_storage::load_state(workspace_dir)?;
+    for composition in state.page_compositions.values() {
+        for filename in composition
+            .image_regions
+            .iter()
+            .filter_map(|region| region.source.as_deref())
+        {
+            if !std::fs::symlink_metadata(workspace_dir.join(filename))
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+            {
+                return Err("PAGE_REGION_ARTWORK_MISSING".into());
+            }
+        }
+    }
     let mut references = HashSet::new();
     if let Some(storyboard) = storyboard {
         storyboard_assets::validate_characters(&storyboard.characters)?;
@@ -192,6 +206,72 @@ mod tests {
         assert!(!extracted.join("codex-candidates").exists());
         assert!(final_progress.is_some_and(|(current, total)| current == total));
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_archive_round_trips_all_image_regions_and_independent_caption_slots() {
+        use crate::project_model::{PageLayoutPreset, ProjectState};
+        let root =
+            std::env::temp_dir().join(format!("storybook-composed-archive-{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let extracted = root.join("extracted");
+        let archive = root.join("project.scproj");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&extracted).unwrap();
+        let mut state = ProjectState::new_storybook(None).unwrap();
+        let page_id = state.storyboard.as_ref().unwrap().page_ids[0].clone();
+        state
+            .set_page_layout(&page_id, PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork(&page_id, "image-1", "left.png", Some("First scene"))
+            .unwrap();
+        state
+            .adopt_page_region_artwork(&page_id, "image-2", "right.png", Some("Second scene"))
+            .unwrap();
+        state.apply_page_region_edits(&page_id, None, &serde_json::from_value::<Vec<_>>(serde_json::json!([
+            {"id":"text-2","kind":"text","action":"update","text":"Independent caption","style":{"font_size":28}}
+        ])).unwrap()).unwrap();
+        crate::project_storage::save_state(&source, &state).unwrap();
+        fs::write(source.join("left.png"), b"left-artwork").unwrap();
+        let missing = write(
+            &source,
+            archive.to_str().unwrap(),
+            state.storyboard.as_ref(),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(missing, "PAGE_REGION_ARTWORK_MISSING");
+        fs::write(source.join("right.png"), b"right-artwork").unwrap();
+        write(
+            &source,
+            archive.to_str().unwrap(),
+            state.storyboard.as_ref(),
+            |_, _| {},
+        )
+        .unwrap();
+        extract(archive.to_str().unwrap(), &extracted).unwrap();
+        let restored = crate::project_storage::load_state(&extracted).unwrap();
+        assert_eq!(restored.visible_images[0], "left.png");
+        let composition = restored.page_composition(&page_id, None).unwrap();
+        assert_eq!(
+            composition.image_regions[1].source.as_deref(),
+            Some("right.png")
+        );
+        let text = composition
+            .text_regions
+            .iter()
+            .find(|region| region.slot == 2)
+            .unwrap();
+        assert_eq!(
+            restored.page_region_text(&page_id, text, None).unwrap(),
+            "Independent caption"
+        );
+        assert_eq!(
+            fs::read(extracted.join("right.png")).unwrap(),
+            b"right-artwork"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

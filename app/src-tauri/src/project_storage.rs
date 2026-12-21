@@ -30,6 +30,15 @@ pub fn save_state(workspace_dir: &Path, state: &ProjectState) -> Result<(), Stri
     if let Some(storyboard) = &state.storyboard {
         storyboard_assets::validate_characters(&storyboard.characters)?;
     }
+    state.validate_page_compositions()?;
+    let mut projected;
+    let state = if state.page_compositions.is_empty() {
+        state
+    } else {
+        projected = state.clone();
+        projected.synchronize_composition_sources();
+        &projected
+    };
     let state_file = workspace_dir.join(PROJECT_STATE_FILENAME);
     let content = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
     let temporary = workspace_dir.join(format!(".project-state-{}", Uuid::new_v4()));
@@ -48,7 +57,9 @@ pub fn load_state(workspace_dir: &Path) -> Result<ProjectState, String> {
         return Ok(ProjectState::default());
     }
     let content = std::fs::read_to_string(state_file).map_err(|error| error.to_string())?;
-    serde_json::from_str(&content).map_err(|error| error.to_string())
+    let state: ProjectState = serde_json::from_str(&content).map_err(|error| error.to_string())?;
+    state.validate_page_compositions()?;
+    Ok(state)
 }
 
 #[cfg(test)]

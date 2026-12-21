@@ -172,6 +172,27 @@ describe('publication format 20260908.02', () => {
     }
   });
 
+  it('emits 20261222.01 for independently clipped regions or more than two captions', async () => {
+    const primary = languagePages[0].textLayers[0];
+    const region = { ...primary, id: 'text-2', text: 'Second', clip: { x: 500, y: 20, width: 500, height: 300 } };
+    const forLayers = (textLayers: typeof languagePages[number]['textLayers']) => buildPublicationManifest({
+      projectState, createdAt: '2026-12-21T00:00:00Z', defaultLanguage: 'en-US',
+      languages: [{ language: 'en-US', projectState, pages: [{ ...languagePages[0], textLayers }] }],
+      pages, resources,
+    });
+    const clipped = await forLayers([primary, region]);
+    expect(clipped.formatVersion).toBe('20261222.01');
+    expect(clipped.languages[0].pages[0].textLayers[1].clip).toEqual(region.clip);
+    const unclipped = { ...region, clip: undefined };
+    expect((await forLayers([primary, unclipped])).formatVersion).toBe('20260908.02');
+    const third = { ...primary, id: 'text-3' };
+    expect((await forLayers([primary, unclipped, third])).formatVersion).toBe('20261222.01');
+    await expect(forLayers(Array.from({ length: 17 }, (_, index) => ({ ...primary, id: `text-${index}` }))))
+      .rejects.toThrow('PUBLICATION_TOO_MANY_TEXT_LAYERS');
+    await expect(forLayers([primary, { ...region, clip: { ...region.clip, width: 999 } }]))
+      .rejects.toThrow('PUBLICATION_INVALID_TEXT_LAYER_CLIP');
+  });
+
   it('uses stable content-derived page ids and logical font ids', async () => {
     expect(await createPublishedPageId('cover.png')).toBe(await createPublishedPageId('cover.png'));
     expect(await createPublishedPageId('cover.png', 1)).not.toBe(await createPublishedPageId('cover.png'));

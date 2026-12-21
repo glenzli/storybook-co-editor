@@ -3,15 +3,17 @@ import { getProjectLanguageTags } from '../../project/languages';
 import { isProjectRecord } from '../../project/history';
 import type { ProjectState } from '../../project/model';
 import { canRepaginatePlaceholder } from '../../project/pageSettings';
+import { getPageComposition, requiresPageComposition } from '../../project/pageComposition';
 import { getStoryboard, isStoryboardPageId } from '../../project/storyboard';
 import { getStoryPageIndexAtOffset, getStoryTags, parseStoryScript, validateStoryScript } from '../../story/script';
 import { getStudioFontOptions } from '../../utils/fonts';
 import {
-  isStudioAttachments, isStudioFontEditAllowed, isStudioImageFilename, isStudioPageEditScopeAllowed, isStudioSceneText, isStudioTarget, MAX_STUDIO_PAGES, MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH,
+  getStudioImageRegion, isStudioAttachments, isStudioFontEditAllowed, isStudioImageFilename, isStudioPageEditScopeAllowed, isStudioSceneText, isStudioTarget, MAX_STUDIO_PAGES, MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH,
   parseStudioActions, type StudioAction, type StudioContext, type StudioPageContext, type StudioTarget,
 } from '../../storyboard/contract';
 
-export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & { proposedScene?: string; attachments?: string[]; originRequestId?: string };
+export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & { proposedScene?: string; preparedSceneIsDraft?: boolean;
+  attachments?: string[]; originRequestId?: string };
 export type Pagination = Extract<StudioAction, { type: 'paginate' }>;
 export interface StudioStyleReferences {
   attachmentFilenames: string[];
@@ -74,14 +76,31 @@ export function readPageFeedbackPlan(value: unknown): PageFeedbackPlan | null {
 }
 
 function sameTarget(left: StudioTarget, right: StudioTarget) {
-  return left.kind === right.kind && (!('id' in left) || ('id' in right && right.id === left.id));
+  return left.kind === right.kind && (!('id' in left) || ('id' in right && right.id === left.id))
+    && (left.kind !== 'region' || (right.kind === 'region' && left.pageId === right.pageId));
+}
+
+function targetWithinScope(scope: StudioTarget, target: StudioTarget) {
+  return sameTarget(scope, target) || (scope.kind === 'page' && target.kind === 'region' && target.pageId === scope.id);
 }
 
 function isScriptContentEdit(action: StudioAction) {
+  if (action.type === 'regions') return action.edits.every(edit => edit.action === 'update'
+    && Object.keys(edit).every(key => ['id', 'kind', 'action', 'scene', 'text'].includes(key))
+    && (edit.scene !== undefined || edit.text !== undefined));
   return action.type === 'edit' && (action.text !== undefined || action.scene !== undefined)
     && (action.textLayer === undefined || action.textLayer === 'main')
     && (action.typographyScope === undefined || action.typographyScope === 'page')
     && Object.keys(action).every(field => ['type', 'pageId', 'text', 'scene', 'textLayer', 'typographyScope'].includes(field));
+}
+
+function pageActionWithinScope(action: StudioAction, target: StudioTarget) {
+  if (!('pageId' in action)) return true;
+  if (target.kind === 'script') return isScriptContentEdit(action);
+  if (target.kind === 'page') return action.pageId === target.id;
+  return target.kind === 'region' && action.pageId === target.pageId
+    && (action.type === 'regions' && action.edits.every(edit => edit.id === target.id && edit.action !== 'create')
+      || (action.type === 'illustrate' || action.type === 'select') && action.regionId === target.id);
 }
 
 function clarificationText(value: unknown, limit: number): value is string {
@@ -148,9 +167,9 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
   if (!isProjectRecord(value)) return null;
   const { threadId, reply, target, revealTarget, targetChoices, characterExtraction, characterDesign } = value;
   if (typeof threadId !== 'string' || !threadId.trim() || typeof reply !== 'string' || !Array.isArray(value.actions)) return null;
-  if (target != null && (!isStudioTarget(target, context) || (explicitTarget && !sameTarget(target, explicitTarget)))) return null;
+  if (target != null && (!isStudioTarget(target, context) || (explicitTarget && !targetWithinScope(explicitTarget, target)))) return null;
   if (revealTarget != null && (!isStudioTarget(revealTarget, context)
-      || (target && !sameTarget(revealTarget, target)) || (explicitTarget && !sameTarget(revealTarget, explicitTarget)))) return null;
+      || (target && !targetWithinScope(target, revealTarget)) || (explicitTarget && !targetWithinScope(explicitTarget, revealTarget)))) return null;
 
   let actions: StudioAction[];
   try {
@@ -160,7 +179,8 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
   }
   if (actions.some(action => 'pageId' in action && !isStudioTarget({ kind: 'page', id: action.pageId }, context))) return null;
   if (actions.some(action => action.type === 'illustrate' && action.review === false
-      && context.pages.some(page => page.id === action.pageId && page.hasImage))) return null;
+      && (action.regionId === undefined ? context.pages.some(page => page.id === action.pageId && page.hasImage)
+        : getStudioImageRegion(context, action.pageId, action.regionId)?.hasImage))) return null;
   const fontOptions = context.fontOptions ?? getStudioFontOptions();
   let earlierFontChange = false;
   for (const action of actions) {
@@ -179,12 +199,12 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
       || (target?.kind === 'style' && actions.some(action => action.type !== 'style'))
       || (target?.kind === 'script' && actions.some(action => action.type !== 'editScript' && action.type !== 'editScenes'
         && action.type !== 'paginate' && !isScriptContentEdit(action)))
-      || (target?.kind === 'page' && actions.some(action => 'pageId' in action && action.pageId !== target.id))) return null;
+      || ((target?.kind === 'page' || target?.kind === 'region') && actions.some(action => !pageActionWithinScope(action, target)))) return null;
   if (explicitTarget && actions.some(action => (
     (action.type === 'style' && explicitTarget.kind !== 'style')
-    || ('pageId' in action && (explicitTarget.kind === 'script' ? !isScriptContentEdit(action)
-      : explicitTarget.kind !== 'page' || action.pageId !== explicitTarget.id))
+    || !pageActionWithinScope(action, explicitTarget)
     || (action.type === 'paginate' && explicitTarget.kind !== 'script')
+    || (explicitTarget.kind === 'region' && action.type !== 'regions' && action.type !== 'illustrate' && action.type !== 'select')
   ))) return null;
   const scriptEdit = actions.find(action => action.type === 'editScript');
   if (scriptEdit) {
@@ -237,9 +257,10 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
   let choices: StudioTarget[] | undefined;
   if (targetChoices != null) {
     if (!Array.isArray(targetChoices) || !Array.from(targetChoices).every(choice => isStudioTarget(choice, context)
-        && (!explicitTarget || sameTarget(choice, explicitTarget)))) return null;
+        && (!explicitTarget || targetWithinScope(explicitTarget, choice)))) return null;
     choices = targetChoices.length ? targetChoices : undefined;
-    if (choices && new Set(choices.map(choice => 'id' in choice ? `${choice.kind}:${choice.id}` : choice.kind)).size !== choices.length) return null;
+    if (choices && new Set(choices.map(choice => choice.kind === 'region' ? `${choice.kind}:${choice.pageId}:${choice.id}`
+      : 'id' in choice ? `${choice.kind}:${choice.id}` : choice.kind)).size !== choices.length) return null;
     if (choices && (actions.length || revealTarget || characterExtraction != null || characterDesign != null || styleReferences || styleDesign
         || (pageFeedback && pageFeedback.plan.action !== 'clarify') || !(pageFeedback?.plan.reply ?? reply).trim())) return null;
   }
@@ -267,7 +288,8 @@ export function sameStudioRevision(start: StudioContext, current: StudioContext)
 export function canPaginateStudio(project: ProjectState, context: StudioContext) {
   return getProjectLanguageTags(project).length === 1
     && context.pages.length === project.visible_images.length
-    && context.pages.every(page => canRepaginatePlaceholder(project.visible_images[page.index] ?? '', page.role, page.printOnly));
+    && context.pages.every(page => canRepaginatePlaceholder(project.visible_images[page.index] ?? '', page.role, page.printOnly)
+      && !requiresPageComposition(project, page.id, context.language));
 }
 
 export function buildPaginationIntent(t: TFunction, source: string | undefined, requirements: string, proposal?: Pagination) {
@@ -280,24 +302,44 @@ export function buildPaginationIntent(t: TFunction, source: string | undefined, 
   };
 }
 
-export function storyIllustrationReferences(project: ProjectState, pageIndex: number, original?: string) {
+export function storyIllustrationReferences(project: ProjectState, pageIndex: number, original?: string, regionId?: string) {
   const { references: styleReferences, characters } = getStoryboard(project);
   const usable = (filename: string) => filename !== original && isStudioImageFilename(filename);
   const precedingImage = project.visible_images.slice(0, pageIndex).reverse().find(usable);
   const styles = [...new Set(styleReferences.filter(usable))].slice(0, MAX_STUDIO_REFERENCES);
-  const references = precedingImage && !styles.includes(precedingImage) ? [...styles, precedingImage] : styles;
+  const references = [...styles];
+  if (regionId) {
+    const pageId = getStoryboard(project).page_ids[pageIndex];
+    const images = getPageComposition(project, pageId)?.image_regions ?? [];
+    const target = images.find(region => region.id === regionId);
+    if (target) {
+      const distance = (region: typeof target) => {
+        const dx = region.rect.x + region.rect.width / 2 - target.rect.x - target.rect.width / 2;
+        const dy = region.rect.y + region.rect.height / 2 - target.rect.y - target.rect.height / 2;
+        return dx * dx + dy * dy;
+      };
+      const neighbors = images.filter(region => region.id !== regionId && region.source && usable(region.source))
+        .sort((a, b) => distance(a) - distance(b));
+      for (const neighbor of neighbors.slice(0, 2)) {
+        if (references.length <= MAX_STUDIO_REFERENCES && !references.includes(neighbor.source!)) references.push(neighbor.source!);
+      }
+    }
+  }
+  if (precedingImage && !references.includes(precedingImage) && references.length <= MAX_STUDIO_REFERENCES) references.push(precedingImage);
   return { references, characters };
 }
 
 export function splitStudioChatActions(actions: StudioAction[], attachments?: string[]) {
   const requests: IllustrationRequest[] = actions.filter(action => action.type === 'illustrate')
-    .map(action => ({ ...action, review: action.review ?? true, ...(attachments?.length && { attachments: [...attachments] }) }));
-  if (requests.length > 1) return null;
+    .map(action => ({ ...action, review: action.review ?? true, ...(action.regionId && { proposedScene: action.scene }),
+      ...(attachments?.length && { attachments: [...attachments] }) }));
+  if (requests.length > 1 && (requests.some(request => request.pageId !== requests[0].pageId || !request.regionId)
+      || new Set(requests.map(request => request.regionId)).size !== requests.length)) return null;
   const request = requests[0];
   const edits: StudioAction[] = [];
   for (const action of actions) {
     if (action.type === 'illustrate') continue;
-    if (request && action.type === 'edit' && action.pageId === request.pageId && action.scene !== undefined) {
+    if (request && !request.regionId && action.type === 'edit' && action.pageId === request.pageId && action.scene !== undefined) {
       const { scene, type, pageId, ...fields } = action;
       request.proposedScene = scene;
       if (Object.keys(fields).length > 0) edits.push({ type, pageId, ...fields });

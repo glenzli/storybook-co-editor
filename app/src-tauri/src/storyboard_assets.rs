@@ -350,6 +350,47 @@ pub(crate) fn chat_page_sources(
     resolve_page_sources(workspace, expected_last_modified, language, page_ids, false)
 }
 
+/// Resolve one independent original artwork from the actual synchronized page
+/// composition. A caller cannot select a filename outside the requested region.
+pub(crate) fn chat_region_source(
+    workspace: &Path,
+    expected_last_modified: &str,
+    language: &str,
+    page_id: &str,
+    region_id: &str,
+) -> Result<String, String> {
+    if !valid_storyboard_id(page_id)
+        || !crate::project_model::valid_page_region_id(region_id)
+        || !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err("STORYBOARD_REFERENCE_INVALID".into());
+    }
+    let state = project_storage::load_state(workspace)?;
+    if state.last_modified != expected_last_modified {
+        return Err("STALE_PROJECT_STATE".into());
+    }
+    state.story_script(Some(language))?;
+    let region = state
+        .page_composition(page_id, Some(language))
+        .and_then(|composition| {
+            composition
+                .image_regions
+                .into_iter()
+                .find(|region| region.id == region_id)
+        })
+        .ok_or("REGION_NOT_FOUND")?;
+    let filename = region
+        .source
+        .filter(|source| valid_image_filename(source))
+        .ok_or("STORYBOARD_REFERENCE_MISSING")?;
+    if !fs::symlink_metadata(workspace.join(&filename))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_FILE_BYTES)
+    {
+        return Err("STORYBOARD_REFERENCE_MISSING".into());
+    }
+    Ok(filename)
+}
+
 fn resolve_page_sources(
     workspace: &Path,
     expected_last_modified: &str,
@@ -386,6 +427,9 @@ fn resolve_page_sources(
                 .iter()
                 .position(|stored| stored == id)
                 .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+            if !body_only && state.requires_page_composition(id) {
+                return Err("REGION_IMAGE_REQUIRED".to_owned());
+            }
             let filename = state
                 .visible_images
                 .get(index)

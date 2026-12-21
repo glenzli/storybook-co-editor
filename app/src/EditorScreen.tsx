@@ -6,11 +6,11 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { writeImage } from '@tauri-apps/plugin-clipboard-manager';
 import { Image as TauriImage } from '@tauri-apps/api/image';
-import { Image as ImageIcon, BookOpen, Info, Type, XOctagon, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, Info, LayoutTemplate, Type, XOctagon, Trash2, ArchiveRestore, ZoomIn } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
-import type { ElectronicPdfSettings, ProjectState } from './project/model';
+import type { ElectronicPdfSettings, PageLayoutPreset, PageRegionEdit, PageRegionKind, ProjectState, RegionRect } from './project/model';
 import {
   addProjectLanguage,
   DEFAULT_PROJECT_LANGUAGE,
@@ -32,6 +32,8 @@ import { EditorHeader } from './components/EditorHeader';
 import { LeftSidebar } from './components/LeftSidebar';
 import { RightSidebar } from './components/RightSidebar';
 import { CanvasTools, type CanvasTool } from './components/CanvasTools';
+import { CompositionCanvas } from './components/CompositionCanvas';
+import { compositionRegions, sameRegionRect, type CompositionRegion } from './components/canvas-tools/compositionGeometry';
 import { ProjectConfigurationDialog } from './components/ProjectConfigurationDialog';
 import { ScriptPanel } from './components/right-sidebar/ScriptPanel';
 import './components/canvasWorkspace.css';
@@ -43,6 +45,7 @@ import { StoryTextOverlay } from './components/StoryTextOverlay';
 import {
   buildStoryPages,
   getDefaultExportFilename,
+  renderStoryPageToCanvas,
 } from './utils/storyPageRenderer';
 import { hasStoryTitle, parseStoryScript } from './story/script';
 import {
@@ -62,14 +65,21 @@ import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n'
 import {
   deletePage,
   getFrontMatterPageCount,
+  getPageInsertionIndex,
+  getPageInsertionRange,
   hasPlannedPages,
+  insertBlankPage,
   insertPages,
   insertStoryPage,
   movePage,
+  setStoryPageBlank,
+  type PageInsertionDirection,
+  type PageInsertionKind,
 } from './editor/pageCollection';
-import { planImageImport, type ImportedImage } from './editor/localImageImport';
+import { planAnchoredImageImport, type ImageImportAnchor, type ImageImportMode, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport } from './editor/useLocalImageImport';
-import { getStoryboard, newStoryPageId } from './project/storyboard';
+import { getStoryboard } from './project/storyboard';
+import { applyPageRegionEdits, getPageComposition, getPageRegionText, newPageRegionId, regionTextKey, requiresPageComposition, setPageLayout } from './project/pageComposition';
 import { reconcileExternalProject } from './project/reconcile';
 import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
@@ -92,7 +102,7 @@ interface ConversationRequests {
   workspaceId: string | null;
   composer: number;
   manuscript: number;
-  redraw?: { id: number; pageId: string };
+  redraw?: { id: number; pageId: string; regionId?: string };
 }
 
 export default function EditorScreen() {
@@ -114,8 +124,15 @@ export default function EditorScreen() {
   const images = useMemo(() => projectState?.visible_images.map(workspaceImageUrl) || [], [projectState?.visible_images]);
   const trashedImages = useMemo(() => projectState?.trashed_images.map(workspaceImageUrl) || [], [projectState?.trashed_images]);
   const pageIds = useMemo(() => projectState ? getStoryboard(projectState).page_ids : [], [projectState]);
+  const insertionRange = useMemo(() => projectState ? getPageInsertionRange(projectState) : undefined, [projectState]);
   const [selection, setSelection] = useState<{ workspaceId: string; pageId: string | null } | null>(null);
   const selectionRef = useRef<typeof selection>(null);
+  const [regionSelection, setRegionSelection] = useState<{ workspaceId: string; pageId: string; regionId: string } | null>(null);
+  const regionSelectionRef = useRef<typeof regionSelection>(null);
+  const clearRegionSelection = useCallback(() => {
+    regionSelectionRef.current = null;
+    setRegionSelection(null);
+  }, []);
   const selectedPageId = selection?.workspaceId === activeWorkspaceId && (selection.pageId === null || pageIds.includes(selection.pageId))
     ? selection.pageId : pageIds[0] ?? null;
   const selectedIdx = selectedPageId === null ? null : pageIds.indexOf(selectedPageId);
@@ -132,7 +149,25 @@ export default function EditorScreen() {
     const next = { workspaceId: snapshot.workspace_id, pageId };
     selectionRef.current = next;
     setSelection(next);
-  }, [getProjectSnapshot]);
+    if (regionSelectionRef.current && (regionSelectionRef.current.pageId !== pageId
+        || regionSelectionRef.current.workspaceId !== snapshot.workspace_id)) clearRegionSelection();
+  }, [getProjectSnapshot, clearRegionSelection]);
+  const getSelectedRegionId = useCallback((state: ProjectState) => {
+    const current = regionSelectionRef.current;
+    if (!current || current.workspaceId !== getProjectSnapshot()?.workspace_id || getSelectedPageId(state) !== current.pageId) return null;
+    const composition = getPageComposition(state, current.pageId);
+    return composition && compositionRegions(composition).some(region => region.id === current.regionId) ? current.regionId : null;
+  }, [getProjectSnapshot, getSelectedPageId]);
+  const selectRegionId = useCallback((pageId: string, regionId: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return;
+    const composition = getPageComposition(snapshot.state, pageId);
+    if (!composition || !compositionRegions(composition).some(region => region.id === regionId)) return;
+    selectPageId(pageId);
+    const next = { workspaceId: snapshot.workspace_id, pageId, regionId };
+    regionSelectionRef.current = next;
+    setRegionSelection(next);
+  }, [getProjectSnapshot, selectPageId]);
   const setSelectedIdx = useCallback((update: SetStateAction<number | null>) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot) return;
@@ -186,10 +221,10 @@ export default function EditorScreen() {
     showConversation();
     setConversationRequests(previous => ({ ...previous, [target]: previous[target] + 1 }));
   }, [showConversation]);
-  const openIllustrationConversation = useCallback((pageId: string) => {
+  const openIllustrationConversation = useCallback((pageId: string, regionId?: string) => {
     showConversation();
     setConversationRequests(previous => ({
-      ...previous, redraw: { id: (previous.redraw?.id ?? 0) + 1, pageId },
+      ...previous, redraw: { id: (previous.redraw?.id ?? 0) + 1, pageId, ...(regionId && { regionId }) },
     }));
   }, [showConversation]);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
@@ -200,6 +235,9 @@ export default function EditorScreen() {
   const [isProjectConfigurationOpen, setIsProjectConfigurationOpen] = useState(false);
   const [isAiIntegrationOpen, setIsAiIntegrationOpen] = useState(false);
   const [canvasContextMenu, setCanvasContextMenu] = useState<PageImageMenuTarget | null>(null);
+  const canvasMenuIndex = canvasContextMenu?.pageId ? pageIds.indexOf(canvasContextMenu.pageId) : canvasContextMenu?.index ?? -1;
+  const canvasMenuTarget = canvasContextMenu && images[canvasMenuIndex] === canvasContextMenu.id
+    ? { ...canvasContextMenu, index: canvasMenuIndex } : null;
   const pendingPublicationExportRef = useRef<(() => void) | null>(null);
 
 
@@ -235,6 +273,11 @@ export default function EditorScreen() {
     [projectState, resolvedContentLanguage],
   );
   const globalScript = activeProjectState?.global_script || '';
+  const selectedComposition = useMemo(() => activeProjectState && selectedPageId
+    ? getPageComposition(activeProjectState, selectedPageId) : undefined, [activeProjectState, selectedPageId]);
+  const selectedRegionId = regionSelection && regionSelection.workspaceId === activeWorkspaceId && regionSelection.pageId === selectedPageId
+    && selectedComposition && compositionRegions(selectedComposition).some(region => region.id === regionSelection.regionId)
+    ? regionSelection.regionId : null;
 
   const updateActiveProjectState = useCallback((updates: Partial<ProjectState>) => {
     if (!activeWorkspaceId || !projectState || getProjectSnapshot()?.workspace_id !== activeWorkspaceId) return;
@@ -285,7 +328,9 @@ export default function EditorScreen() {
     systemFonts,
     getProjectSnapshot,
     getSelectedPageId,
+    getSelectedRegionId,
     selectPageId,
+    selectRegionId,
     updateProjectState,
     prepareGeneration,
   });
@@ -338,7 +383,11 @@ export default function EditorScreen() {
     }
   }, [activeWorkspaceId, getProjectSnapshot, updateProjectState]);
 
-  const selectedImageUrl = selectedIdx === null ? null : images[selectedIdx] || null;
+  const selectedPageImageUrl = selectedIdx === null ? null : images[selectedIdx] || null;
+  const selectedImageRegion = selectedComposition?.image_regions.find(region => region.id === selectedRegionId);
+  const selectedImageUrl = selectedImageRegion
+    ? selectedImageRegion.source ? workspaceImageUrl(selectedImageRegion.source) : null
+    : selectedPageImageUrl;
   const imgMeta = loadedImgMeta?.source === selectedImageUrl ? loadedImgMeta : null;
   useEffect(() => {
     setImgMeta(null);
@@ -375,7 +424,7 @@ export default function EditorScreen() {
   const parsedAuthor = parsedStory.author;
   const storyPages = useMemo(() => {
     if (!activeProjectState) return [];
-    return buildStoryPages(activeProjectState, images);
+    return buildStoryPages(activeProjectState, images, workspaceImageUrl);
   }, [activeProjectState, images]);
 
   // Compute text overlay info for thumbnails — Cover/Title only
@@ -391,6 +440,7 @@ export default function EditorScreen() {
   }, [storyPages]);
 
   const selectedPage = selectedIdx !== null ? storyPages[selectedIdx] : undefined;
+  const composed = Boolean(selectedPage?.imageLayers);
   const storyPlaceholders = useMemo(() => {
     const result: Record<number, StudioBlankPageProps> = {};
     if (!projectState) return result;
@@ -408,8 +458,90 @@ export default function EditorScreen() {
   const canvasTool = images.length ? rightWorkspace.tool : null;
   const canvasToolActive = canvasTool !== null && rightWorkspace.active === 'tool';
   const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
-  const previewTextLayout = Boolean(selectedPlaceholder && activeCanvasTool === 'text');
-  const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main')?.text || '';
+  const previewTextLayout = Boolean(selectedPlaceholder && !composed && activeCanvasTool === 'text');
+  const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main' || layer.slot === 1)?.text || '';
+
+  const editRegions = (edits: PageRegionEdit[], expectedText?: { regionId: string; text: string }): boolean => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || !selectedPageId || getSelectedPageId(snapshot.state) !== selectedPageId) return false;
+    const state = snapshot.state;
+    if (expectedText) {
+      const region = getPageComposition(state, selectedPageId, resolvedContentLanguage)?.text_regions.find(item => item.id === expectedText.regionId);
+      if (!region || getPageRegionText(state, selectedPageId, region, resolvedContentLanguage) !== expectedText.text) return false;
+    }
+    try {
+      const updated = updateProjectState(applyPageRegionEdits(state, selectedPageId, resolvedContentLanguage, edits), {
+        workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified,
+      });
+      if (!updated) return false;
+      if (edits.some(edit => edit.action === 'remove' && edit.id === selectedRegionId)) clearRegionSelection();
+      return true;
+    } catch (error) {
+      alert(localizeAppError(error));
+      return false;
+    }
+  };
+  const chooseLayout = (preset: PageLayoutPreset): boolean => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || !selectedPageId || getSelectedPageId(snapshot.state) !== selectedPageId) return false;
+    try {
+      const updated = updateProjectState(setPageLayout(snapshot.state, selectedPageId, preset), {
+        workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+      });
+      return Boolean(updated);
+    } catch (error) {
+      alert(localizeAppError(error));
+      return false;
+    }
+  };
+  const selectCanvasRegion = (region: CompositionRegion) => {
+    if (!selectedPageId) return;
+    selectRegionId(selectedPageId, region.id);
+    if (activeCanvasTool && activeCanvasTool !== 'layout' && activeCanvasTool !== region.kind) {
+      setRightWorkspace({ tool: region.kind, active: 'tool' });
+    }
+  };
+  const openRegionTool = (region: CompositionRegion) => {
+    if (!selectedPageId || (!composed && !chooseLayout('free'))) return;
+    selectRegionId(selectedPageId, region.id);
+    setIsRightOpen(true);
+    setRightWorkspace({ tool: region.kind, active: 'tool' });
+  };
+  const openCanvasTool = (tool: CanvasTool) => {
+    if (!selectedPageId) return;
+    const regions = selectedComposition ? compositionRegions(selectedComposition) : [];
+    if (tool === 'layout' || composed) {
+      const eligible = tool === 'layout' ? regions : regions.filter(region => region.kind === tool);
+      if (!eligible.some(region => region.id === selectedRegionId)) {
+        if (eligible[0]) selectRegionId(selectedPageId, eligible[0].id);
+        else clearRegionSelection();
+      }
+    } else clearRegionSelection();
+    setIsRightOpen(true);
+    setRightWorkspace({ tool, active: 'tool' });
+  };
+  const addRegion = (kind: PageRegionKind) => {
+    if (!selectedPageId || !selectedComposition) return;
+    const id = newPageRegionId(kind);
+    const count = kind === 'image' ? selectedComposition.image_regions.length : selectedComposition.text_regions.length;
+    const rect = kind === 'image' ? { x: .12 + (count % 4) * .08, y: .12 + (count % 3) * .08, width: .48, height: .46 }
+      : { x: .08 + (count % 3) * .12, y: .48 + (count % 3) * .08, width: .6, height: .25 };
+    if (editRegions([{ id, kind, action: 'create', rect }])) selectRegionId(selectedPageId, id);
+  };
+  const commitRegionRect = (region: CompositionRegion, rect: RegionRect) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || !selectedPageId || snapshot.workspace_id !== activeWorkspaceId || getSelectedPageId(snapshot.state) !== selectedPageId) return;
+    const currentComposition = getPageComposition(snapshot.state, selectedPageId, resolvedContentLanguage);
+    const current = currentComposition && compositionRegions(currentComposition).find(item => item.id === region.id);
+    if (!current || !sameRegionRect(current.rect, region.rect)) return;
+    const local = region.kind === 'text' && getProjectLanguage(snapshot.state, resolvedContentLanguage).region_text_overrides?.[regionTextKey(selectedPageId, region.id)]?.rect;
+    editRegions([{ id: region.id, kind: region.kind, action: 'update', ...(local ? { language_rect: rect } : { rect }) }]);
+  };
+  const askAiRegion = (region: CompositionRegion) => {
+    if (!selectedPageId || !isAiAvailable) return;
+    selectRegionId(selectedPageId, region.id);
+    openIllustrationConversation(selectedPageId, region.id);
+  };
 
   // Measure viewport and compute canvas scale
   const canvasW = projectState?.canvas_width || DEFAULT_CANVAS_SIZE;
@@ -565,6 +697,7 @@ export default function EditorScreen() {
           const result = await exportWebPublication({
             projectState: exportState,
             imageSources: images,
+            resolveImageSource: workspaceImageUrl,
             targetPath: filePath,
             onProgress: setWebPublicationProgress,
           });
@@ -579,67 +712,98 @@ export default function EditorScreen() {
     });
   }, [electronicPdfProgress, images, isElectronicPdfExportOpen, projectState, requestPublicationExport, t, webPublicationProgress]);
 
-  const handleExportImage = useCallback(async (id: string, idx: number) => {
-      if (id.startsWith('blank://')) {
-          alert(t('export.blankPageExport'));
-          return;
-      }
-      try {
-          const ext = id.split('.').pop()?.toLowerCase() || 'jpg';
-          const defaultPath = `page_${idx}.${ext}`;
-          const filePath = await save({
-              filters: [{ name: t('common.imageFile'), extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
-              defaultPath
-          });
-          if (filePath) {
-              const res = await fetch(id.startsWith('http') ? id : `http://127.0.0.1:14320/images/${id}`);
-              const blob = await res.blob();
-              const arrayBuffer = await blob.arrayBuffer();
-              await writeFile(filePath, new Uint8Array(arrayBuffer));
-          }
-      } catch(e) {
-          console.error("Failed to export image", e);
-          alert(t('export.imageFailure', { error: localizeAppError(e) }));
-      }
-  }, [t]);
+  const getMenuStoryPage = useCallback((id: string, index: number, pageId?: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return undefined;
+    const at = pageId ? getStoryboard(snapshot.state).page_ids.indexOf(pageId) : index;
+    const source = snapshot.state.visible_images[at];
+    if (!source || workspaceImageUrl(source) !== id) return undefined;
+    const state = resolveProjectLanguageState(snapshot.state, resolvedContentLanguage);
+    return { snapshot, state, page: buildStoryPages(state, state.visible_images.map(workspaceImageUrl), workspaceImageUrl)[at] };
+  }, [activeWorkspaceId, getProjectSnapshot, resolvedContentLanguage]);
 
-  const handleCopyToClipboard = useCallback(async (id: string) => {
-      if (id.startsWith('blank://')) {
-          alert(t('export.blankPageCopy'));
-          return;
+  const handleExportImage = useCallback(async (id: string, idx: number, pageId?: string) => {
+    const target = getMenuStoryPage(id, idx, pageId);
+    if (!target) return;
+    const composedPage = Boolean(target.page.imageLayers);
+    if (!composedPage && id.startsWith('blank://')) {
+      alert(t('export.blankPageExport'));
+      return;
+    }
+    let canvas: HTMLCanvasElement | undefined;
+    try {
+      const ext = composedPage ? 'png' : id.split('.').pop()?.toLowerCase() || 'jpg';
+      const filePath = await save({
+        filters: [{ name: t('common.imageFile'), extensions: composedPage ? ['png'] : ['jpg', 'jpeg', 'png', 'webp'] }],
+        defaultPath: `page_${idx}.${ext}`,
+      });
+      if (!filePath) return;
+      const current = getProjectSnapshot();
+      if (current?.workspace_id !== target.snapshot.workspace_id || current.state.last_modified !== target.snapshot.state.last_modified) throw new Error('STALE_PROJECT_STATE');
+      let blob: Blob;
+      if (composedPage) {
+        await waitForProjectFonts(target.state);
+        canvas = await renderStoryPageToCanvas(target.page, undefined, undefined, true);
+        const output = await new Promise<Blob | null>(resolve => canvas!.toBlob(resolve, 'image/png'));
+        if (!output) throw new Error(t('errors.canvasUnavailable'));
+        blob = output;
+      } else {
+        const response = await fetch(id);
+        if (!response.ok) throw new Error(`Could not read image (${response.status})`);
+        blob = await response.blob();
       }
+      if (getProjectSnapshot()?.workspace_id !== target.snapshot.workspace_id) throw new Error('PROJECT_WORKSPACE_CHANGED');
+      await writeFile(filePath, new Uint8Array(await blob.arrayBuffer()));
+    } catch (error) {
+      logger.error('Image export failed', error);
+      alert(t('export.imageFailure', { error: localizeAppError(error) }));
+    } finally {
+      if (canvas) canvas.width = canvas.height = 0;
+    }
+  }, [getMenuStoryPage, getProjectSnapshot, t]);
+
+  const handleCopyToClipboard = useCallback(async (id: string, idx: number, pageId?: string) => {
+    const target = getMenuStoryPage(id, idx, pageId);
+    if (!target) return;
+    const composedPage = Boolean(target.page.imageLayers);
+    if (!composedPage && id.startsWith('blank://')) {
+      alert(t('export.blankPageCopy'));
+      return;
+    }
+    let canvas: HTMLCanvasElement | undefined;
+    try {
+      if (composedPage) {
+        await waitForProjectFonts(target.state);
+        canvas = await renderStoryPageToCanvas(target.page, undefined, undefined, true);
+      } else {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = id; });
+        canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error(t('errors.canvasUnavailable'));
+        context.drawImage(img, 0, 0);
+      }
+      if (getProjectSnapshot()?.workspace_id !== target.snapshot.workspace_id) throw new Error('PROJECT_WORKSPACE_CHANGED');
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error(t('errors.canvasUnavailable'));
+      const rgba = new Uint8Array(context.getImageData(0, 0, canvas.width, canvas.height).data.buffer);
       try {
-          const imgUrl = id.startsWith('http') ? id : `http://127.0.0.1:14320/images/${id}`;
-          const img = new Image();
-          img.crossOrigin = 'anonymous';
-          img.src = imgUrl;
-          await new Promise((resolve, reject) => {
-              img.onload = resolve;
-              img.onerror = reject;
-          });
-          const canvas = document.createElement('canvas');
-          canvas.width = img.naturalWidth;
-          canvas.height = img.naturalHeight;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) throw new Error(t('errors.canvasUnavailable'));
-          ctx.drawImage(img, 0, 0);
-          
-          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          // Convert Uint8ClampedArray to Uint8Array for Tauri API compatibility
-          const rgba = new Uint8Array(imgData.data.buffer);
-          
-          try {
-              const tauriImg = await TauriImage.new(rgba, canvas.width, canvas.height);
-              await writeImage(tauriImg);
-          } catch (err) {
-              console.error("Tauri clipboard write failed:", err);
-              alert(t('export.clipboardPermissionFailure'));
-          }
-      } catch(e) {
-          console.error("Failed to copy image", e);
-          alert(t('export.copyFailure', { error: localizeAppError(e) }));
+        const tauriImg = await TauriImage.new(rgba, canvas.width, canvas.height);
+        await writeImage(tauriImg);
+      } catch (error) {
+        logger.error('Clipboard write failed', error);
+        alert(t('export.clipboardPermissionFailure'));
       }
-  }, [t]);
+    } catch (error) {
+      logger.error('Image copy failed', error);
+      alert(t('export.copyFailure', { error: localizeAppError(error) }));
+    } finally {
+      if (canvas) canvas.width = canvas.height = 0;
+    }
+  }, [getMenuStoryPage, getProjectSnapshot, t]);
 
   const handleDelete = useCallback((url: string, originalIndex?: number) => {
     const snapshot = getProjectSnapshot();
@@ -668,25 +832,39 @@ export default function EditorScreen() {
     const state = snapshot.state;
     const filename = state.trashed_images.find(source => workspaceImageUrl(source) === url);
     if (!filename) return;
-    const restored = state.visible_images.includes(filename) ? {} : insertPages(state, state.visible_images.length, [{ filename }]);
+    const restored = state.visible_images.includes(filename) ? {} : insertPages(state, getPageInsertionIndex(state, null), [{ filename }]);
     updateProjectState({ ...restored, trashed_images: state.trashed_images.filter(source => source !== filename) }, {
       workspaceId: snapshot.workspace_id,
     });
   };
 
-  const handleImportedImages = useCallback((imported: ImportedImage[]) => {
+  const getLocalImageImportAnchor = useCallback((): ImageImportAnchor => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot) return { pageId: null };
+    const pageId = getSelectedPageId(snapshot.state);
+    const regionId = getSelectedRegionId(snapshot.state);
+    const region = pageId && regionId ? getPageComposition(snapshot.state, pageId)?.image_regions.find(item => item.id === regionId) : undefined;
+    if (pageId && region) return { pageId, regionId: region.id, source: region.source };
+    const index = pageId === null ? -1 : getStoryboard(snapshot.state).page_ids.indexOf(pageId);
+    return { pageId, source: snapshot.state.visible_images[index] };
+  }, [getProjectSnapshot, getSelectedPageId, getSelectedRegionId]);
+
+  const handleImportedImages = useCallback((imported: ImportedImage[], anchor: ImageImportAnchor, mode: ImageImportMode) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot) return { added: 0, duplicates: 0, trashed: 0 };
     const state = snapshot.state;
-    const id = getSelectedPageId(state);
-    const index = id === null ? null : getStoryboard(state).page_ids.indexOf(id);
-    const plan = planImageImport(state, imported, index);
+    const plan = planAnchoredImageImport(state, imported, anchor, mode);
     if (plan.added > 0) {
       const updated = updateProjectState(plan.updates, { workspaceId: snapshot.workspace_id });
-      if (updated && plan.selectedIndex !== null) selectPageId(getStoryboard(updated).page_ids[plan.selectedIndex]);
+      if (updated && plan.selectedIndex !== null) {
+        const pageId = getStoryboard(updated).page_ids[plan.selectedIndex];
+        if (anchor.regionId && mode !== 'new-pages') {
+          if (getSelectedPageId(updated) === pageId) selectRegionId(pageId, anchor.regionId);
+        } else selectPageId(pageId);
+      }
     }
     return { added: plan.added, duplicates: plan.duplicates, trashed: plan.trashed };
-  }, [getProjectSnapshot, getSelectedPageId, selectPageId, updateProjectState]);
+  }, [getProjectSnapshot, getSelectedPageId, selectPageId, selectRegionId, updateProjectState]);
 
   const localImport = useLocalImageImport({
     workspaceId: activeWorkspaceId,
@@ -695,6 +873,7 @@ export default function EditorScreen() {
       && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
       && !isProjectConfigurationOpen,
     dialogTitle: t('imageImport.chooseFiles'),
+    getAnchor: getLocalImageImportAnchor,
     onImported: handleImportedImages,
   });
 
@@ -724,7 +903,7 @@ export default function EditorScreen() {
         return;
       }
       if (editingText || inside('[data-storybook-studio]')) return;
-      if (e.key.startsWith('Arrow') && inside('[role="tablist"], [role="separator"], [role="menu"], [role="listbox"], header, [data-canvas-tools], [data-canvas-tool-panel]')) return;
+      if (e.key.startsWith('Arrow') && inside('[role="tablist"], [role="separator"], [role="menu"], [role="listbox"], header, [data-canvas-tools], [data-canvas-tool-panel], [data-composition-region][data-guides="true"]')) return;
 
       if (shortcut && e.shiftKey && key === 'z') {
         e.preventDefault();
@@ -756,26 +935,18 @@ export default function EditorScreen() {
     return () => window.removeEventListener('keydown', handler, { capture: true });
   }, [images.length, isDirty, isSaving, openConversation, saveProject, setSelectedIdx, undo, redo]);
 
-  const handleInsertBlankPage = () => {
+  const insertPage = (kind: PageInsertionKind, target?: PageImageMenuTarget, direction: PageInsertionDirection = 'after') => {
     const snapshot = getProjectSnapshot();
     if (!snapshot) return;
     const state = snapshot.state;
-    const id = newStoryPageId();
-    const index = state.visible_images.length;
-    const updates = insertPages(state, index, [{ id, filename: `blank://${id}` }]);
-    updateProjectState({ ...updates, page_settings: setPagePrintOnly(updates.page_settings, index, true) }, {
-      workspaceId: snapshot.workspace_id,
-    });
-    selectPageId(id);
-  };
-
-  const handleInsertStoryPage = () => {
-    const snapshot = getProjectSnapshot();
-    if (!snapshot) return;
-    const state = snapshot.state;
-    const id = getSelectedPageId(state);
+    const id = target ? target.pageId ?? getStoryboard(state).page_ids[target.index] : getSelectedPageId(state);
     const index = id === null ? null : getStoryboard(state).page_ids.indexOf(id);
-    const created = insertStoryPage(state, index, resolvedContentLanguage);
+    if (target) {
+      if (index === null || index < 0 || workspaceImageUrl(state.visible_images[index]) !== target.id) return;
+      if (getPageInsertionIndex(state, index, direction) !== index + (direction === 'after' ? 1 : 0)) return;
+    }
+    const created = kind === 'blank' ? insertBlankPage(state, index, direction)
+      : insertStoryPage(state, index, resolvedContentLanguage, direction);
     updateProjectState(created.updates, { workspaceId: snapshot.workspace_id });
     selectPageId(created.id);
     return created.id;
@@ -783,8 +954,30 @@ export default function EditorScreen() {
 
   const openCodexCreate = () => {
     if (!isAiAvailable) return;
-    const pageId = handleInsertStoryPage();
+    const pageId = insertPage('story');
     if (pageId) openIllustrationConversation(pageId);
+  };
+
+  const insertRelativePage = (target: PageImageMenuTarget, direction: PageInsertionDirection, kind: PageInsertionKind) => {
+    insertPage(kind, target, direction);
+  };
+
+  const setPageBlank = (target: PageImageMenuTarget) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
+    const ids = getStoryboard(snapshot.state).page_ids;
+    const index = target.pageId ? ids.indexOf(target.pageId) : target.index;
+    const source = snapshot.state.visible_images[index];
+    if (!source || workspaceImageUrl(source) !== target.id) return;
+    const updates = setStoryPageBlank(snapshot.state, index);
+    if (!updates.visible_images) return;
+    if (!window.confirm(t(index === 0 ? 'sidebar.setCoverBlankConfirm' : 'sidebar.setBlankConfirm'))) return;
+    try {
+      updateProjectState(updates, { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
+      selectPageId(ids[index]);
+    } catch (error) {
+      alert(localizeAppError(error));
+    }
   };
 
   const openCodexRedraw = useCallback((imageUrl: string, index: number, expectedPageId?: string) => {
@@ -795,9 +988,25 @@ export default function EditorScreen() {
     const sourceImage = snapshot.state.visible_images[currentIndex];
     const pageId = ids[currentIndex];
     if (!sourceImage || !pageId || workspaceImageUrl(sourceImage) !== imageUrl) return;
+    if (requiresPageComposition(snapshot.state, pageId)) {
+      const regions = getPageComposition(snapshot.state, pageId)?.image_regions ?? [];
+      const selected = getSelectedPageId(snapshot.state) === pageId ? getSelectedRegionId(snapshot.state) : null;
+      const region = regions.find(item => item.id === selected) ?? (regions.length === 1 ? regions[0] : undefined);
+      if (region) {
+        selectRegionId(pageId, region.id);
+        openIllustrationConversation(pageId, region.id);
+      } else {
+        // Keep a multi-region redraw explicit. The image inspector lets the author pick the target.
+        selectPageId(pageId);
+        clearRegionSelection();
+        setIsRightOpen(true);
+        setRightWorkspace({ tool: 'image', active: 'tool' });
+      }
+      return;
+    }
     selectPageId(pageId);
     openIllustrationConversation(pageId);
-  }, [activeWorkspaceId, getProjectSnapshot, isAiAvailable, openIllustrationConversation, selectPageId]);
+  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId, isAiAvailable, openIllustrationConversation, selectPageId, selectRegionId, clearRegionSelection]);
 
   const togglePagePrintOnly = useCallback((target: PageImageMenuTarget) => {
     const snapshot = getProjectSnapshot();
@@ -868,11 +1077,15 @@ export default function EditorScreen() {
             handleCopyToClipboard={handleCopyToClipboard}
             handleOpenTrash={handleOpenTrash}
             handleDragEnd={handleDragEnd}
-            handleInsertBlank={handleInsertBlankPage}
-            handleInsertStoryPage={handleInsertStoryPage}
+            handleInsertBlank={() => insertPage('blank')}
+            handleInsertStoryPage={() => insertPage('story')}
             handleInsertCodex={openCodexCreate}
+            insertionRange={insertionRange}
+            handleInsertRelative={insertRelativePage}
+            handleSetBlank={setPageBlank}
             handleImportImages={() => { void localImport.chooseFiles(); }}
-            handlePasteImage={() => { void localImport.pasteImage(); }}
+            handleCreateImagePages={() => { void localImport.chooseFiles('new-pages'); }}
+            handlePasteImage={() => { void localImport.pasteImage(false, 'new-pages'); }}
             isImporting={localImport.busy || isSaving || !isLoaded}
             handleRedraw={openCodexRedraw}
             pageSettings={projectState?.page_settings}
@@ -881,6 +1094,7 @@ export default function EditorScreen() {
             backCoverIndex={projectState && isBackCoverPage(projectState, images.length - 1) ? images.length - 1 : undefined}
             imageAdjustments={projectState?.image_adjustments}
             textOverlays={textOverlays}
+            storyPages={storyPages}
             storyPlaceholders={storyPlaceholders}
             canvasSize={canvasW}
             canvasHeight={canvasH}
@@ -892,15 +1106,13 @@ export default function EditorScreen() {
               {([
                 { tool: 'text', label: 'rightSidebar.canvasTextTool', Icon: Type },
                 { tool: 'image', label: 'rightSidebar.canvasImageTool', Icon: ImageIcon },
+                { tool: 'layout', label: 'layout.title', Icon: LayoutTemplate },
               ] as const).map(({ tool, label, Icon }) => (
                 <button key={tool} type="button" data-canvas-tool={tool}
                   aria-pressed={activeCanvasTool === tool}
                   aria-controls="canvas-tool-panel"
                   disabled={!selectedPage}
-                  onClick={() => {
-                    setIsRightOpen(true);
-                    setRightWorkspace({ tool, active: 'tool' });
-                  }}
+                  onClick={() => openCanvasTool(tool)}
                   className={`flex min-w-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 ${activeCanvasTool === tool ? 'border-border bg-muted !text-foreground' : ''}`}>
                   <Icon size={15} className="shrink-0" aria-hidden="true" />
                   <span className="truncate">{t(label)}</span>
@@ -925,10 +1137,21 @@ export default function EditorScreen() {
                         transformOrigin: 'top left',
                       }}
                     >
-                      {selectedPlaceholder && !previewTextLayout ? (
+                      {selectedPage && selectedComposition && selectedPageId && (composed || activeCanvasTool === 'layout') ? (
+                        <CompositionCanvas key={`${selectedPageId}/${resolvedContentLanguage}`} page={selectedPage} composition={selectedComposition}
+                          scale={canvasScale} tool={activeCanvasTool} selectedRegionId={selectedRegionId}
+                          onSelect={selectCanvasRegion} onOpenTool={openRegionTool} onRectCommit={commitRegionRect}
+                          onContextMenu={event => {
+                            event.preventDefault();
+                            const regionId = (event.target as Element).closest<HTMLElement>('[data-composition-region]')?.dataset.compositionRegion;
+                            const region = compositionRegions(selectedComposition).find(item => item.id === regionId);
+                            if (region) selectCanvasRegion(region);
+                            if (selectedIdx !== null && selectedPageImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedPageImageUrl, index: selectedIdx, pageId: selectedPageId });
+                          }} />
+                      ) : selectedPlaceholder && !previewTextLayout ? (
                         <div className="absolute inset-0" onContextMenu={event => {
                           event.preventDefault();
-                          if (selectedIdx !== null && selectedImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedImageUrl, index: selectedIdx, pageId: pageIds[selectedIdx] });
+                          if (selectedIdx !== null && selectedPageImageUrl) setCanvasContextMenu({ x: event.clientX, y: event.clientY, id: selectedPageImageUrl, index: selectedIdx, pageId: pageIds[selectedIdx] });
                         }}>
                           <StudioBlankPage {...selectedPlaceholder} />
                         </div>
@@ -937,6 +1160,7 @@ export default function EditorScreen() {
                         {selectedPage && (() => {
                           const imageLayer = selectedPage.image;
                           const isTransparent = imageLayer.backgroundColor === 'transparent';
+                          const isBlank = imageLayer.source.startsWith('blank://');
                           const transparentBgStyle = {
                             backgroundImage: 'linear-gradient(45deg, #e5e5e5 25%, transparent 25%), linear-gradient(-45deg, #e5e5e5 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e5e5e5 75%), linear-gradient(-45deg, transparent 75%, #e5e5e5 75%)',
                             backgroundSize: '20px 20px',
@@ -948,7 +1172,8 @@ export default function EditorScreen() {
                               className="absolute inset-0 flex items-center justify-center transition-colors"
                               data-text-layout-placeholder-preview={previewTextLayout || undefined}
                               style={previewTextLayout ? { backgroundColor: '#7b7b7b' }
-                                : isTransparent ? transparentBgStyle : { backgroundColor: imageLayer.backgroundColor }}
+                                : isTransparent && !isBlank ? transparentBgStyle
+                                  : { backgroundColor: isTransparent ? '#ffffff' : imageLayer.backgroundColor }}
                               onContextMenu={event => {
                                 event.preventDefault();
                                 const source = selectedIdx === null ? null : images[selectedIdx];
@@ -962,10 +1187,10 @@ export default function EditorScreen() {
                                 });
                               }}
                             >
-                              {!previewTextLayout && <div className="relative w-full h-full" style={{ transform: `translate(${imageLayer.offsetX}%, ${imageLayer.offsetY}%) scale(${imageLayer.scale})` }}>
+                              {!previewTextLayout && !isBlank && <div className="relative w-full h-full" style={{ transform: `translate(${imageLayer.offsetX}%, ${imageLayer.offsetY}%) scale(${imageLayer.scale})` }}>
                                 <ProImage
                                   src={imageLayer.source}
-                                  className={`w-full h-full object-contain ${imageLayer.source.startsWith('blank://') ? 'bg-white' : ''}`}
+                                  className="w-full h-full object-contain"
                                   adjustments={imageLayer.adjustments}
                                 />
                               </div>}
@@ -1011,18 +1236,22 @@ export default function EditorScreen() {
             </div>
           </main>
 
-          {canvasContextMenu && (
+          {canvasMenuTarget && (
             <PageImageContextMenu
-              target={canvasContextMenu}
+              target={canvasMenuTarget}
               pageCount={images.length}
               isAiAvailable={isAiAvailable}
-              printOnly={Boolean(projectState && isPagePrintOnly(projectState, canvasContextMenu.pageId ? pageIds.indexOf(canvasContextMenu.pageId) : canvasContextMenu.index))}
+              composed={Boolean(storyPages[canvasMenuTarget.index]?.imageLayers)}
+              printOnly={Boolean(projectState && isPagePrintOnly(projectState, canvasMenuTarget.index))}
+              insertionRange={insertionRange}
+              onInsert={insertRelativePage}
+              onSetBlank={storyPlaceholders[canvasMenuTarget.index] ? setPageBlank : undefined}
               onTogglePrintOnly={togglePagePrintOnly}
               onDismiss={() => setCanvasContextMenu(null)}
               onRedraw={openCodexRedraw}
               onCopy={handleCopyToClipboard}
               onExport={handleExportImage}
-              onDelete={id => handleDelete(id, canvasContextMenu.index)}
+              onDelete={id => handleDelete(id, canvasMenuTarget.index)}
             />
           )}
 
@@ -1035,7 +1264,10 @@ export default function EditorScreen() {
             onTabChange={tab => setRightWorkspace(previous => ({
               ...previous, active: tab === 'tool' && previous.tool ? 'tool' : 'conversation',
             }))}
-            onCloseTool={() => setRightWorkspace({ tool: null, active: 'conversation' })}
+            onCloseTool={() => {
+              setRightWorkspace({ tool: null, active: 'conversation' });
+              if (!composed) clearRegionSelection();
+            }}
             toolPanel={<CanvasTools key={activeWorkspaceId}
               tool={canvasTool}
               projectState={activeProjectState}
@@ -1044,17 +1276,31 @@ export default function EditorScreen() {
               contentLanguage={resolvedContentLanguage}
               selectedIdx={selectedIdx}
               selectedImage={selectedImageUrl}
+              selectedRegionId={selectedRegionId}
               getSelectedPageId={getSelectedPageId}
+              getSelectedRegionId={getSelectedRegionId}
               imageMeta={imgMeta}
               isAiAvailable={isAiAvailable}
               onAskAiText={() => openConversation('composer')}
               onRedrawImage={() => {
-                if (selectedIdx !== null && selectedImageUrl) openCodexRedraw(selectedImageUrl, selectedIdx, selectedPageId ?? undefined);
+                if (selectedIdx !== null && selectedPageImageUrl) openCodexRedraw(selectedPageImageUrl, selectedIdx, selectedPageId ?? undefined);
               }}
               systemFonts={systemFonts}
               extractedColors={extractedColors}
               xyBounds={xyBounds}
               authorBounds={authorBounds}
+              composition={selectedComposition}
+              composed={composed}
+              onSelectRegion={selectCanvasRegion}
+              onOpenRegionTool={openRegionTool}
+              onEditRegions={editRegions}
+              onSetLayout={chooseLayout}
+              onAddRegion={addRegion}
+              onAskAiRegion={askAiRegion}
+              onAskAiLayout={() => openConversation('composer')}
+              onImportRegion={() => { void localImport.chooseFiles('region'); }}
+              onPasteRegion={() => { void localImport.pasteImage(false, 'region'); }}
+              isImporting={localImport.busy || isSaving}
             />}
             conversation={projectState && activeWorkspaceId && (
               <StudioDock
@@ -1062,6 +1308,8 @@ export default function EditorScreen() {
                 project={projectState}
                 language={resolvedContentLanguage}
                 selectedIndex={selectedIdx}
+                selectedRegionId={selectedRegionId}
+                onSelectRegion={selectRegionId}
                 systemFonts={systemFonts}
                 enabled={studioEnabled}
                 available={isAiAvailable}
@@ -1095,7 +1343,7 @@ export default function EditorScreen() {
 
       {localImport.dragging && (
         <div className="fixed inset-0 z-50 m-3 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-background/90 pointer-events-none">
-          <p className="text-lg font-medium">{t('imageImport.dropHere')}</p>
+          <p className="text-lg font-medium">{t(selectedImageRegion ? 'layout.dropArtwork' : 'imageImport.dropHere')}</p>
         </div>
       )}
       {(localImport.busy || localImport.feedback) && (

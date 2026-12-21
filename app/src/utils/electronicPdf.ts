@@ -24,10 +24,10 @@ export async function generateElectronicPdf(
   projectState: ProjectState,
   onProgress?: (progress: ElectronicPdfProgress) => void,
 ): Promise<Uint8Array> {
-  const imageSources = projectState.visible_images.map(source => (
-    source.startsWith('blank://') ? source : `http://127.0.0.1:14320/images/${source}`
-  ));
-  const pages = buildExportPages(projectState, imageSources, 'electronic');
+  const resolveImageSource = (source: string) => source.startsWith('blank://')
+    ? source : `http://127.0.0.1:14320/images/${encodeURIComponent(source)}`;
+  const imageSources = projectState.visible_images.map(resolveImageSource);
+  const pages = buildExportPages(projectState, imageSources, 'electronic', resolveImageSource);
   if (pages.length === 0) throw new Error(i18n.t('export.noPages'));
 
   let pdf: jsPDF | null = null;

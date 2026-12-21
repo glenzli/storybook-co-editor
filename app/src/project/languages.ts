@@ -15,6 +15,7 @@ const LANGUAGE_STATE_KEYS = [
   'inner_text_settings',
   'author_text_settings',
   'page_text_overrides',
+  'region_text_overrides',
   'publication_metadata',
 ] as const;
 
@@ -92,6 +93,7 @@ function legacyProjectLanguage(projectState: ProjectState): ProjectLanguage {
     inner_text_settings: projectState.inner_text_settings,
     author_text_settings: projectState.author_text_settings,
     page_text_overrides: projectState.page_text_overrides,
+    region_text_overrides: projectState.region_text_overrides,
     publication_metadata: projectState.publication_metadata,
   };
 }
@@ -138,6 +140,7 @@ export function resolveProjectLanguageState(projectState: ProjectState, language
     inner_text_settings: content.inner_text_settings,
     author_text_settings: content.author_text_settings,
     page_text_overrides: content.page_text_overrides,
+    region_text_overrides: content.region_text_overrides,
     publication_metadata: publicationMetadata,
   };
 }

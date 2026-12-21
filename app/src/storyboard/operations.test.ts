@@ -32,6 +32,27 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
+  it.each(['diagonal-down', 'diagonal-up'] as const)('admits and projects %s before subsequent region edits and independent illustration requests', preset => {
+    const original = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = original.storyboard!.page_ids[2];
+    const actions = parseStudioActions([
+      { type: 'layout', pageId, preset },
+      { type: 'regions', pageId, edits: [
+        { id: 'text-2', action: 'update', kind: 'text', text: 'Across the river.' },
+      ] },
+      { type: 'illustrate', pageId, regionId: 'image-2', instructions: 'Draw the far bank.' },
+    ]);
+    const result = applyStudioBatch(original, 'en-US', actions);
+    const context = buildStudioContext({ workspace_id: 'book', state: result.state }, 'en-US', pageId);
+    const page = context.pages.find(item => item.id === pageId)!;
+    expect(page.layoutPreset).toBe(preset);
+    expect(page.regions?.find(region => region.id === 'image-1')?.rect.x).toBe(preset === 'diagonal-down' ? 0.035 : 0.405);
+    expect(page.regions?.find(region => region.id === 'text-2')).toMatchObject({ text: 'Across the river.' });
+    expect(result.illustrations).toEqual([actions[2]]);
+    expect(original.page_compositions?.[pageId]).toBeUndefined();
+    expect(() => parseStudioActions([{ type: 'layout', pageId, preset: 'diagonal' }])).toThrow('STUDIO_INVALID_ACTION');
+  });
+
   it('admits a bounded, typed edit and rejects paths and material writes from a model', () => {
     expect(parseStudioActions([plan])).toEqual([plan]);
     expect(parseStudioActions([{ type: 'edit', pageId: 'legacy-12', color: '#223344', strength: 0, scale: 0.1 }])).toHaveLength(1);

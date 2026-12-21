@@ -1,12 +1,13 @@
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectInfo } from '../project/model';
 import { isBackCoverPage, isPagePrintOnly } from '../project/pageSettings';
+import { getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
 import { getStoryboard } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
 import { getStudioFontOptions, waitForProjectFonts } from '../utils/fonts';
 import { boundedRasterSize, buildStoryPages, loadImage, renderStoryPageArtworkToCanvas, renderStoryPageToCanvas,
   resolveStoryTextTypography, type StoryTextLayer } from '../utils/storyPageRenderer';
-import { STUDIO_CHARACTER_BOX_SCALE, type StudioCharacterBox, type StudioCharacterCropSource, type StudioContext } from './contract';
+import { STUDIO_CHARACTER_BOX_SCALE, type StudioCharacterBox, type StudioCharacterCropSource, type StudioContext, type StudioRegionContext } from './contract';
 
 const PREVIEW_MAX_DIMENSION = 640;
 const CHARACTER_ARTWORK_SCALE = 2;
@@ -34,15 +35,19 @@ function layerTextStyle(layer?: StoryTextLayer) {
 }
 
 export function buildStudioContext(snapshot: ProjectInfo, language: string, selectedPageId: string | null,
-  systemFonts?: readonly string[]): StudioContext {
+  systemFonts?: readonly string[], selectedRegionId?: string | null): StudioContext {
   const state = resolveProjectLanguageState(snapshot.state, language);
   const board = getStoryboard(state);
   const script = parseStoryScript(state.global_script || '');
+  const selection = selectedPageId ? getPageComposition(snapshot.state, selectedPageId, language) : undefined;
+  const validSelectedRegion = selectedRegionId && selection
+    && [...selection.image_regions, ...selection.text_regions].some(region => region.id === selectedRegionId);
   return {
     workspaceId: snapshot.workspace_id,
     lastModified: state.last_modified,
     language,
     selectedPageId,
+    selectedRegionId: validSelectedRegion ? selectedRegionId : null,
     canvasWidth: state.canvas_width,
     canvasHeight: state.canvas_height,
     author: script.author,
@@ -55,14 +60,23 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
     pages: buildStoryPages(state).map(page => {
       const id = board.page_ids[page.index];
       const { source, ...imageAdjustments } = page.image;
-      const main = page.textLayers.find(layer => layer.id === 'main');
-      const author = page.textLayers.find(layer => layer.id === 'author');
+      const main = page.textLayers.find(layer => layer.id === 'main' || layer.slot === 1);
+      const author = page.textLayers.find(layer => layer.id === 'author' || layer.role === 'author');
+      const composition = getPageComposition(snapshot.state, id, language);
+      const regions: StudioRegionContext[] = composition ? [
+        ...composition.image_regions.map(region => ({ ...region, kind: 'image' as const, hasImage: Boolean(region.source) })),
+        ...composition.text_regions.map(region => {
+          const { settings, overrides } = getPageRegionTextStyle(snapshot.state, id, region, language);
+          return { kind: 'text' as const, id: region.id, name: region.name, rect: region.rect, slot: region.slot,
+            role: region.role, text: getPageRegionText(snapshot.state, id, region, language), style: { ...settings, ...overrides } };
+        }),
+      ] : [];
       return {
         id,
         index: page.index,
         role: page.role,
         number: page.role === 'body' ? page.index - Number(script.hasTitle) : null,
-        text: main?.text || '',
+        text: script.pageText.get(page.index) ?? '',
         scene: board.scenes[id] || '',
         hasImage: !source.startsWith('blank://'),
         printOnly: isPagePrintOnly(state, page.index),
@@ -71,6 +85,10 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
         textStyle: layerTextStyle(main),
         ...(author ? { authorTextStyle: layerTextStyle(author) } : {}),
         imageAdjustments,
+        composed: requiresPageComposition(snapshot.state, id, language),
+        layoutPreset: composition?.preset,
+        regions,
+        retiredRegionIds: composition?.retired_region_ids,
       };
     }),
   };
@@ -80,7 +98,7 @@ function workspaceStoryPage(snapshot: ProjectInfo, language: string, pageId: str
   const state = resolveProjectLanguageState(snapshot.state, language);
   const index = getStoryboard(state).page_ids.indexOf(pageId);
   if (index === -1) throw new Error(`STUDIO_PAGE_MISSING: ${pageId}`);
-  const pages = buildStoryPages(state, state.visible_images.map(workspaceImageUrl));
+  const pages = buildStoryPages(state, state.visible_images.map(workspaceImageUrl), workspaceImageUrl);
   return { state, page: pages[index] };
 }
 
@@ -147,6 +165,7 @@ export async function* renderCharacterReferenceCrops(
     if (page.image.source.startsWith('blank://')) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
     try {
       if (cropSource === 'artwork') {
+        if (requiresPageComposition(snapshot.state, pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
         // Native artwork inspection uses the original file's aspect and no page transformations.
         artwork = await loadImage(page.image.source, signal);
       } else {

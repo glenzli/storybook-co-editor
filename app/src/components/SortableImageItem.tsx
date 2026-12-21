@@ -7,8 +7,9 @@ import { useThumbnail } from '../hooks/useThumbnail';
 import type { ProAdjustments } from '../utils/imageProcessor';
 import type { ImageAdjustments } from '../project/model';
 import { StoryTextOverlay } from './StoryTextOverlay';
-import type { StoryTextLayer } from '../utils/storyPageRenderer';
+import type { StoryPage, StoryTextLayer } from '../utils/storyPageRenderer';
 import type { StudioBlankPageProps } from './studio/StudioBlankPage';
+import { CompositionArtwork } from './CompositionCanvas';
 import './studio/studio.css';
 
 interface SortableImageItemProps {
@@ -23,6 +24,7 @@ interface SortableImageItemProps {
   isBackCover?: boolean;
   imageAdjustment?: ImageAdjustments;
   textOverlays?: StoryTextLayer[];
+  compositionPage?: StoryPage;
   storyPlaceholder?: StudioBlankPageProps;
   printOnly?: boolean;
   canvasHeight?: number;
@@ -30,7 +32,7 @@ interface SortableImageItemProps {
 }
 
 
-export const SortableImageItem = memo(function SortableImageItem({ id, sortableId, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, isBackCover, imageAdjustment, textOverlays, storyPlaceholder, printOnly, canvasSize, canvasHeight }: SortableImageItemProps) {
+export const SortableImageItem = memo(function SortableImageItem({ id, sortableId, idx, isSelected, onSelect, onDelete, onContextMenu, hasTitle, isBackCover, imageAdjustment, textOverlays, compositionPage, storyPlaceholder, printOnly, canvasSize, canvasHeight }: SortableImageItemProps) {
   const { t } = useTranslation();
   const pageRef = useRef<HTMLDivElement>(null);
   const [textScale, setTextScale] = useState(0.2);
@@ -80,10 +82,10 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
       (adjustments.selective_colors && adjustments.selective_colors.length > 0)
     ));
 
-  const rawSrc = id.startsWith('blank://') ? 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' : id;
+  const isBlank = id.startsWith('blank://');
 
   const thumb = useThumbnail(
-    !storyPlaceholder && hasAdj ? rawSrc : '',
+    !compositionPage && !storyPlaceholder && !isBlank && hasAdj ? id : '',
     adjustments,
     scale,
     offsetX,
@@ -91,9 +93,10 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
     bgColor,
   );
 
-  const displaySrc = hasAdj && thumb ? thumb : rawSrc;
+  const displaySrc = hasAdj && thumb ? thumb : id;
 
-  const isStoryPlaceholder = Boolean(storyPlaceholder);
+  const isStoryPlaceholder = Boolean(storyPlaceholder && !compositionPage);
+  const isComposed = Boolean(compositionPage);
   useEffect(() => {
     const element = pageRef.current;
     if (!element) return;
@@ -106,7 +109,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
     const observer = new ResizeObserver(update);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [canvasSize, isStoryPlaceholder]);
+  }, [canvasSize, isStoryPlaceholder, isComposed]);
 
   return (
     <div 
@@ -124,7 +127,7 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
         isSelected ? 'border-primary ring-2 ring-primary/20 shadow-md scale-[1.02]' : 'border-border/50 shadow-sm hover:border-border hover:shadow-md bg-card'
       }`}
     >
-      {storyPlaceholder ? (
+      {storyPlaceholder && !compositionPage ? (
         <div className={`studio-paper-thumbnail${printOnly ? ' studio-paper-thumbnail--print-only' : ''}`} style={{ aspectRatio: `${canvasSize || 1024} / ${canvasHeight || 1024}` }}>
           <div className="studio-paper-thumbnail-header">
             <span>{pageBadge}</span>
@@ -137,21 +140,24 @@ export const SortableImageItem = memo(function SortableImageItem({ id, sortableI
           <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded backdrop-blur-sm z-10">
             {pageBadge}
           </div>
-          <div ref={pageRef} className="relative w-full overflow-hidden" style={{ backgroundColor: bgColor !== 'transparent' ? bgColor : undefined }}>
-            <img
+          <div ref={pageRef} className="relative w-full overflow-hidden" style={{
+            backgroundColor: bgColor !== 'transparent' ? bgColor : isBlank ? '#ffffff' : undefined,
+            aspectRatio: isBlank || compositionPage ? `${canvasSize || 1024} / ${canvasHeight || 1024}` : undefined,
+          }}>
+            {compositionPage ? <CompositionArtwork page={compositionPage} thumbnail emptyRegions /> : !isBlank && <img
               src={displaySrc}
               alt={pageLabel}
-              className={`w-full h-auto object-contain rounded-md ${id.startsWith('blank://') ? 'bg-white' : ''}`}
+              className="w-full h-auto object-contain rounded-md"
               draggable={false}
-            />
-            {textOverlays?.map(layer => (
+            />}
+            {(compositionPage?.textLayers ?? textOverlays)?.map(layer => (
               <StoryTextOverlay key={layer.id} layer={layer} pageWidth={canvasSize || 1024} pageHeight={canvasHeight || 1024} scale={textScale} />
             ))}
           </div>
         </>
       )}
       
-      {printOnly && <span title={t('rightSidebar.printOnly')} className={`absolute bottom-1 ${storyPlaceholder ? 'right-1' : 'left-1'} z-10 rounded bg-black/60 p-1 text-white`}>
+      {printOnly && <span title={t('rightSidebar.printOnly')} className={`absolute bottom-1 ${isStoryPlaceholder ? 'right-1' : 'left-1'} z-10 rounded bg-black/60 p-1 text-white`}>
         <Printer size={12} aria-hidden="true" />
       </span>}
       {onContextMenu && <button type="button" data-page-options-button title={t('rightSidebar.pageOptions')} aria-label={t('rightSidebar.pageOptions')}

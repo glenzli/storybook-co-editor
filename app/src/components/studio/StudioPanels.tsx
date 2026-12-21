@@ -2,6 +2,7 @@ import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRe
 import type { TFunction } from 'i18next';
 import { BookOpen, Check, ChevronDown, ChevronRight, Clipboard, Ellipsis, FileText, ImagePlus, Plus, RefreshCw, Sparkles, Trash2, X, ZoomIn } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH, type StudioContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import type { CharacterExtractionSummary } from './studioCharacterExtraction';
 import { describeStudioPage, studioImageUrl, type Pagination } from './studioRequests';
@@ -19,11 +20,14 @@ interface DirectionFieldProps {
   maxLength: number;
   fitContents?: boolean;
   minRows?: number;
+  regionId?: string;
+  onFocus?: () => void;
   draftRef?: Ref<() => StudioDirectionDraft | null>;
   save: (value: string, base: string) => boolean;
 }
 
-function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLength, fitContents, minRows = 1, draftRef, save }: DirectionFieldProps) {
+export function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLength, fitContents, minRows = 1, draftRef, save,
+  regionId, onFocus }: DirectionFieldProps) {
   const id = useId();
   const { t } = useTranslation();
   const [storedDraft, setDraft] = useState<StudioDirectionDraft | null>(null);
@@ -35,6 +39,7 @@ function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLen
     if (storedDraft?.text === value) setDraft(current => current?.text === value ? null : current);
   }, [storedDraft, value]);
   const field = <textarea id={id} value={text} rows={fitContents ? minRows : 2} placeholder={placeholder} maxLength={maxLength}
+    data-studio-region-field={regionId} onFocus={onFocus}
     onChange={event => {
       const next = event.target.value;
       setDraft(next === value ? null : { base: draft?.base ?? value, text: next });
@@ -50,6 +55,7 @@ function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLen
       {conflicting ? (
         <div className="studio-passive">
           <p>{conflict}</p>
+          <button type="button" className="studio-button" onClick={() => setDraft({ base: value, text: draft.text })}>{t('studio.keepDraftOnLatest')}</button>
           <button type="button" className="studio-button" onClick={() => setDraft(null)}>{t('studio.reload')}</button>
         </div>
       ) : draft ? (
@@ -363,11 +369,14 @@ export function StudioStylePanel({ style, references, materials, save, ready, us
   );
 }
 
-export function StudioStoryboardPanel({ context, page, selectPage, save, sceneDraftRef, children }: {
+export function StudioStoryboardPanel({ context, page, pageSource, selectPage, selectRegion, save, saveRegion, sceneDraftRef, children }: {
   context: StudioContext;
   page?: StudioPageContext;
+  pageSource?: string;
   selectPage: (index: number) => void;
+  selectRegion?: (pageId: string, regionId: string) => void;
   save: (pageId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
+  saveRegion?: (pageId: string, regionId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
   sceneDraftRef: Ref<() => StudioDirectionDraft | null>;
   children: ReactNode;
 }) {
@@ -382,12 +391,19 @@ export function StudioStoryboardPanel({ context, page, selectPage, save, sceneDr
         ))}
       </div>
       {page && (
-        <div className="studio-page-fields" key={`fields/${context.language}/${page.id}`}>
-          <DirectionField value={page.text} label={t('studio.caption')} conflict={t('studio.captionChanged')}
-            saveLabel={t('studio.saveCaption')} save={(value, base) => save(page.id, 'text', value, base)} maxLength={8000} fitContents />
-          <DirectionField value={page.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
-            conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')}
-            save={(value, base) => save(page.id, 'scene', value, base)} maxLength={4000} fitContents draftRef={sceneDraftRef} />
+        <div className="studio-page-fields" key={`fields/${context.language}/${page.id}${pageSource?.startsWith('blank://empty-') ? '/empty' : ''}`}>
+          {page.composed ? page.regions?.filter(region => region.kind === 'text').map(region => (
+            <DirectionField key={region.id} regionId={region.id} value={region.text}
+              label={`${t('studio.caption')} · ${regionLabel(region, t)}`} conflict={t('studio.captionChanged')}
+              saveLabel={t('studio.saveCaption')} save={(value, base) => saveRegion?.(page.id, region.id, 'text', value, base) ?? false}
+              onFocus={() => selectRegion?.(page.id, region.id)} maxLength={8000} fitContents />
+          )) : <>
+            <DirectionField value={page.text} label={t('studio.caption')} conflict={t('studio.captionChanged')}
+              saveLabel={t('studio.saveCaption')} save={(value, base) => save(page.id, 'text', value, base)} maxLength={8000} fitContents />
+            <DirectionField value={page.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
+              conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')}
+              save={(value, base) => save(page.id, 'scene', value, base)} maxLength={4000} fitContents draftRef={sceneDraftRef} />
+          </>}
         </div>
       )}
       {page && <Fragment key={`art/${context.language}/${page.id}`}>{children}</Fragment>}
@@ -428,6 +444,7 @@ export type StudioResultAction = { label: string } & (
 interface StudioTurnControls {
   canRespond: boolean;
   retry: (turn: StudioTurn) => void;
+  retryLabel?: (turn: StudioTurn) => string | undefined;
   targetLabel: (target: StudioTarget) => string | undefined;
   open: (action: StudioResultAction, turn: StudioTurn) => void;
   latestClarificationId?: string;
@@ -455,7 +472,7 @@ function studioTurnStatus(t: TFunction, turn: StudioTurn) {
   return '';
 }
 
-function StudioTurnActions({ turn, action, canRespond, retry, open, language, latestClarificationId,
+function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, language, latestClarificationId,
   clarificationOpen, clarificationId, canAnswerClarification, reopenClarification }: StudioTurnControls & {
   turn: StudioTurn;
   action?: StudioResultAction;
@@ -483,7 +500,7 @@ function StudioTurnActions({ turn, action, canRespond, retry, open, language, la
       </p>}
     {awaitingClarification && turn.language !== language && <p className="studio-help">{t('studio.retryLanguage', { language: turn.language })}</p>}
     {canRetry && <button type="button" className="studio-turn-action" onClick={() => retry(turn)}>
-      <RefreshCw size={13} aria-hidden="true" />{t('studio.retry')}
+      <RefreshCw size={13} aria-hidden="true" />{retryLabel?.(turn) ?? t('studio.retry')}
     </button>}
   </>;
 }

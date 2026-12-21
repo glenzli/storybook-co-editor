@@ -3,6 +3,7 @@ import { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalize
 export { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, getStrokeColor, getBackdropColor } from '../text-design/effects';
 import type {
   ImageAdjustments,
+  RegionRect,
   TextEffects,
   PageTextOverride,
   ProjectState,
@@ -15,6 +16,8 @@ import { applyProAdjustments, type ProAdjustments } from './imageProcessor';
 import { getFontFamilyStack, normalizeFontWeight } from './fonts';
 import { getStoryPageRole, getStoryTags, parseStoryScript, type StoryPageRole } from '../story/script';
 import { normalizeStoryTextLineHeight, normalizeTextAlignment, STORY_TEXT_BOTTOM } from '../story/textLayout';
+import { getStoryboard } from '../project/storyboard';
+import { getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
 export { STORY_TEXT_BOTTOM, STORY_TEXT_LINE_HEIGHT } from '../story/textLayout';
 export const STORY_TEXT_DEFAULT_WIDTH_PERCENT = 90;
 export const STORY_TEXT_MIN_WIDTH_PERCENT = 30;
@@ -22,7 +25,10 @@ export const STORY_TEXT_MAX_WIDTH_PERCENT = 96;
 export const STORY_TEXT_DEFAULT_READABILITY_STRENGTH = 55;
 
 export interface StoryTextLayer {
-  id: 'main' | 'author';
+  id: string;
+  slot?: number;
+  role?: 'author';
+  rect?: RegionRect;
   effects?: TextEffects;
   text: string;
   fontFamily: string;
@@ -39,6 +45,9 @@ export interface StoryTextLayer {
 }
 
 export interface StoryImageLayer {
+  id?: string;
+  rect?: RegionRect;
+  fit?: 'cover' | 'contain';
   source: string;
   scale: number;
   offsetX: number;
@@ -53,6 +62,9 @@ export interface StoryPage {
   width: number;
   height: number;
   image: StoryImageLayer;
+  /** Present when the page is composited from independently placed image regions. */
+  imageLayers?: StoryImageLayer[];
+  backgroundColor?: string;
   textLayers: StoryTextLayer[];
 }
 
@@ -84,6 +96,8 @@ export interface StoryTextLayout {
   maxWidth: number;
   lines: StoryTextLineLayout[];
   bounds: StoryPageViewport;
+  region?: StoryPageViewport;
+  regionOverflow?: boolean;
   stroke: { color: string; width: number; lineJoin: 'round' } | null;
   shadow: { color: string; blur: number; spread: number } | null;
   backdrop: {
@@ -179,7 +193,22 @@ function buildTextLayer(
   };
 }
 
-export function buildStoryPages(projectState: ProjectState, imageSources?: string[]): StoryPage[] {
+function buildImageLayer(source: string, imageAdjustments?: ImageAdjustments): StoryImageLayer {
+  return {
+    source,
+    scale: imageAdjustments?.scale ?? 1,
+    offsetX: imageAdjustments?.offset_x ?? 0,
+    offsetY: imageAdjustments?.offset_y ?? 0,
+    backgroundColor: imageAdjustments?.bg_color || 'transparent',
+    adjustments: getProAdjustments(imageAdjustments),
+  };
+}
+
+export function buildStoryPages(
+  projectState: ProjectState,
+  imageSources?: string[],
+  resolveImageSource?: (source: string) => string,
+): StoryPage[] {
   const script = projectState.global_script || '';
   const parsed = parseStoryScript(script);
   // An explicit empty author block hides the byline, including legacy fallback values.
@@ -188,20 +217,53 @@ export function buildStoryPages(projectState: ProjectState, imageSources?: strin
   const sources = imageSources || projectState.visible_images;
   const width = projectState.canvas_width || 1024;
   const height = projectState.canvas_height || 1024;
+  const pageIds = getStoryboard(projectState).page_ids;
+  const resolvedSources = new Map(projectState.visible_images.map((source, index) => [source, sources[index]]));
+  const resolveSource = resolveImageSource ?? ((source: string) => resolvedSources.get(source) ?? source);
 
   return sources.map((source, index) => {
     const role = getStoryPageRole(index, parsed.hasTitle);
+    const pageId = pageIds[index];
+    const legacyImage = buildImageLayer(source, projectState.image_adjustments?.[String(index)]);
+    const defaultFontSize = role === 'cover' ? 40 : role === 'title' ? 32 : 20;
+    if (pageId && requiresPageComposition(projectState, pageId)) {
+      const composition = getPageComposition(projectState, pageId);
+      if (composition) {
+        const imageLayers = composition.image_regions.map(region => ({
+          ...buildImageLayer(region.source ? resolveSource(region.source) : `blank://${region.id}`, region.adjustments),
+          id: region.id,
+          rect: region.rect,
+          fit: region.fit,
+        }));
+        const textLayers = composition.text_regions.flatMap(region => {
+          const text = getPageRegionText(projectState, pageId, region);
+          if (!text) return [];
+          const { settings, overrides } = getPageRegionTextStyle(projectState, pageId, region);
+          return [{
+            ...buildTextLayer(region.id, text, settings, region.role === 'author' ? 16 : defaultFontSize, overrides),
+            slot: region.slot,
+            role: region.role,
+            ...(region.legacy_layout ? {} : { rect: region.rect, offsetX: 0, offsetY: 0 }),
+          }];
+        });
+        return {
+          index, role, width, height,
+          image: imageLayers.find(layer => !layer.source.startsWith('blank://')) ?? legacyImage,
+          imageLayers,
+          backgroundColor: composition.background_color || '#ffffff',
+          textLayers,
+        };
+      }
+    }
     const settings = role === 'cover'
       ? projectState.cover_text_settings
       : role === 'title'
         ? projectState.title_text_settings
         : projectState.inner_text_settings;
-    const imageAdjustments = projectState.image_adjustments?.[String(index)];
     const textLayers: StoryTextLayer[] = [];
     const mainText = parsed.pageText.get(index);
 
     if (mainText) {
-      const defaultFontSize = role === 'cover' ? 40 : role === 'title' ? 32 : 20;
       const pageOverride = role === 'body'
         ? projectState.page_text_overrides?.[String(index)]
         : undefined;
@@ -217,14 +279,7 @@ export function buildStoryPages(projectState: ProjectState, imageSources?: strin
       role,
       width,
       height,
-      image: {
-        source,
-        scale: imageAdjustments?.scale ?? 1,
-        offsetX: imageAdjustments?.offset_x ?? 0,
-        offsetY: imageAdjustments?.offset_y ?? 0,
-        backgroundColor: imageAdjustments?.bg_color || 'transparent',
-        adjustments: getProAdjustments(imageAdjustments),
-      },
+      image: legacyImage,
       textLayers,
     };
   });
@@ -318,6 +373,77 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
+export function storyRegionViewport(rect: RegionRect, viewport: StoryPageViewport): StoryPageViewport {
+  return {
+    x: viewport.x + rect.x * viewport.width,
+    y: viewport.y + rect.y * viewport.height,
+    width: rect.width * viewport.width,
+    height: rect.height * viewport.height,
+  };
+}
+
+/** Measure an explicit text box at the book's logical resolution so every output wraps it identically. */
+function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
+  fontFamilyStack: string, viewport: StoryPageViewport, scale: number) {
+  const region = storyRegionViewport(layer.rect!, viewport);
+  const logicalWidth = layer.rect!.width * page.width;
+  const logicalHeight = layer.rect!.height * page.height;
+  const lineHeightFactor = normalizeStoryTextLineHeight(layer.lineHeightFactor);
+  const alignment = normalizeTextAlignment(layer.alignment);
+  const measure = (fontSize: number) => {
+    ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
+    const paint = getStoryTextReadabilityPaint(layer.readabilityMode, layer.color, fontSize,
+      layer.readabilityStrength, layer.effects);
+    const edge = Math.max(fontSize * .08, (paint.stroke?.width || 0) / 2,
+      (paint.shadow?.spread || 0) + (paint.shadow?.blur || 0) * 2);
+    const feather = (paint.backdrop?.feather || 0) * 3;
+    const insetX = Math.max(edge, (paint.backdrop?.paddingX || 0) + feather);
+    const lineHeight = fontSize * lineHeightFactor;
+    // A wash extends a little below the text baseline in the shared readability geometry.
+    const insetY = Math.max(edge, paint.backdrop ? paint.backdrop.paddingY + feather + lineHeight / 4 : 0);
+    const maxWidth = Math.max(1, Math.min(logicalWidth * layer.maxWidthPercent / 100, logicalWidth - insetX * 2));
+    const frozenLines = wrapText(ctx, layer.text, maxWidth);
+    const widths = frozenLines.map(line => ctx.measureText(line).width);
+    const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
+    const fits = maxLineWidth <= maxWidth && maxLineWidth + insetX * 2 <= logicalWidth
+      && frozenLines.length * lineHeight + insetY * 2 <= logicalHeight;
+    return { fontSize, lineHeight, maxWidth, frozenLines, widths, maxLineWidth, insetX, insetY, fits };
+  };
+  let result = measure(Math.max(1, layer.fontSize));
+  if (!result.fits) {
+    // Preserve every script line; reduce to the largest size that fits the region.
+    let high = result.fontSize;
+    let low = 1;
+    result = measure(low);
+    for (let step = 0; step < 16; step++) {
+      const trial = measure((low + high) / 2);
+      if (trial.fits) {
+        low = trial.fontSize;
+        result = trial;
+      } else high = trial.fontSize;
+    }
+  }
+  const centeredX = region.x + region.width / 2;
+  const maxWidth = result.maxWidth * scale;
+  // Alignment refers to the allocated text area. As in a traditional page, the
+  // shorter lines share the anchor of the longest line.
+  const availableLeft = centeredX - maxWidth / 2;
+  const textWidth = result.maxLineWidth * scale;
+  const centerX = alignment === 'left' ? availableLeft + textWidth / 2
+    : alignment === 'right' ? availableLeft + maxWidth - textWidth / 2 : centeredX;
+  return {
+    region,
+    overflow: !result.fits,
+    fontSize: result.fontSize * scale,
+    lineHeight: result.lineHeight * scale,
+    maxWidth,
+    frozenLines: result.frozenLines,
+    widths: result.widths.map(width => width * scale),
+    centerX,
+    bottomY: region.y + region.height - result.insetY * scale,
+  };
+}
+
 export function layoutStoryPageText(
   ctx: CanvasRenderingContext2D,
   page: StoryPage,
@@ -329,19 +455,22 @@ export function layoutStoryPageText(
     if (!layer.text) return [];
 
     ctx.save();
-    const fontSize = layer.fontSize * scale;
     const fontFamilyStack = getFontFamilyStack(layer.fontFamily);
+    const measuredRegion = layer.rect
+      ? measureRegionText(ctx, layer, page, fontFamilyStack, viewport, scale)
+      : undefined;
+    const fontSize = measuredRegion?.fontSize ?? layer.fontSize * scale;
     ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
-    const centerX = viewport.x + viewport.width / 2 + layer.offsetX * scale;
-    const bottomY = viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale;
-    const maxWidth = Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
-    const frozenLines = wrapText(ctx, layer.text, maxWidth);
-    const widths = frozenLines.map(line => ctx.measureText(line).width);
+    const centerX = measuredRegion?.centerX ?? viewport.x + viewport.width / 2 + layer.offsetX * scale;
+    const bottomY = measuredRegion?.bottomY ?? viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale;
+    const maxWidth = measuredRegion?.maxWidth ?? Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
+    const frozenLines = measuredRegion?.frozenLines ?? wrapText(ctx, layer.text, maxWidth);
+    const widths = measuredRegion?.widths ?? frozenLines.map(line => ctx.measureText(line).width);
     const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
     const alignment = normalizeTextAlignment(layer.alignment);
     const anchorX = alignment === 'left' ? centerX - maxLineWidth / 2
       : alignment === 'right' ? centerX + maxLineWidth / 2 : centerX;
-    const lineHeight = fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
+    const lineHeight = measuredRegion?.lineHeight ?? fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
     const lines = frozenLines.map((text, lineIndex) => ({
       text,
       x: anchorX,
@@ -403,6 +532,7 @@ export function layoutStoryPageText(
       maxWidth,
       lines,
       bounds,
+      ...(measuredRegion ? { region: measuredRegion.region, ...(measuredRegion.overflow && { regionOverflow: true }) } : {}),
       stroke: readability.stroke,
       shadow: readability.shadow,
       backdrop,
@@ -414,9 +544,17 @@ export function drawStoryPageText(
   ctx: CanvasRenderingContext2D,
   page: StoryPage,
   viewport: StoryPageViewport = { x: 0, y: 0, width: page.width, height: page.height },
+  requireFit = false,
 ): void {
-  layoutStoryPageText(ctx, page, viewport).forEach(layout => {
+  const layouts = layoutStoryPageText(ctx, page, viewport);
+  if (requireFit && layouts.some(layout => layout.regionOverflow)) throw new Error('PUBLICATION_TEXT_REGION_TOO_SMALL');
+  layouts.forEach(layout => {
     ctx.save();
+    if (layout.region) {
+      ctx.beginPath();
+      ctx.rect(layout.region.x, layout.region.y, layout.region.width, layout.region.height);
+      ctx.clip();
+    }
     ctx.font = `${layout.fontWeight} ${layout.fontSize}px ${layout.fontFamilyStack}`;
     ctx.textAlign = layout.alignment;
     ctx.textBaseline = layout.baseline;
@@ -513,6 +651,22 @@ export function boundedRasterSize(width: number, height: number, maxDimension: n
   return [Math.max(1, Math.round(width * ratio)), Math.max(1, Math.round(height * ratio))];
 }
 
+/** Identical contain/cover, centered scale and local crop offsets for previews and export. */
+export function getStoryImageDrawRect(layer: StoryImageLayer, viewport: StoryPageViewport,
+  imageWidth: number, imageHeight: number): StoryPageViewport {
+  const region = layer.rect ? storyRegionViewport(layer.rect, viewport) : viewport;
+  const fit = layer.fit === 'cover' ? Math.max : Math.min;
+  const imageScale = fit(region.width / imageWidth, region.height / imageHeight) * layer.scale;
+  const width = imageWidth * imageScale;
+  const height = imageHeight * imageScale;
+  return {
+    x: region.x + (region.width - width) / 2 + region.width * layer.offsetX / 100,
+    y: region.y + (region.height - height) / 2 + region.height * layer.offsetY / 100,
+    width,
+    height,
+  };
+}
+
 export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimension?: number, signal?: AbortSignal): Promise<HTMLCanvasElement> {
   signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
@@ -523,47 +677,69 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimensi
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
 
-  ctx.fillStyle = page.image.backgroundColor === 'transparent' ? '#ffffff' : page.image.backgroundColor;
+  const background = page.imageLayers ? page.backgroundColor : page.image.backgroundColor;
+  ctx.fillStyle = !background || background === 'transparent' ? '#ffffff' : background;
   ctx.fillRect(0, 0, width, height);
 
-  if (!page.image.source.startsWith('blank://')) {
-    const image = await loadImage(page.image.source, signal);
-    const processed = document.createElement('canvas');
-    const [imageWidth, imageHeight] = maxDimension === undefined
-      ? [image.naturalWidth, image.naturalHeight] : boundedRasterSize(image.naturalWidth, image.naturalHeight, maxDimension);
-    processed.width = imageWidth;
-    processed.height = imageHeight;
-    const processedCtx = processed.getContext('2d', { willReadFrequently: true });
-    if (!processedCtx) throw new Error(i18n.t('errors.canvasUnavailable'));
-    processedCtx.drawImage(image, 0, 0, imageWidth, imageHeight);
-
-    if (hasPixelAdjustments(page.image.adjustments)) {
-      const imageData = processedCtx.getImageData(0, 0, processed.width, processed.height);
-      applyProAdjustments(imageData, page.image.adjustments);
-      processedCtx.putImageData(imageData, 0, 0);
+  const viewport = { x: 0, y: 0, width, height };
+  try {
+    for (const layer of page.imageLayers ?? [page.image]) {
+      signal?.throwIfAborted();
+      const region = layer.rect ? storyRegionViewport(layer.rect, viewport) : viewport;
+      if (layer.rect && layer.backgroundColor !== 'transparent') {
+        ctx.fillStyle = layer.backgroundColor;
+        ctx.fillRect(region.x, region.y, region.width, region.height);
+      }
+      if (layer.source.startsWith('blank://')) continue;
+      const image = await loadImage(layer.source, signal);
+      const processed = document.createElement('canvas');
+      const [imageWidth, imageHeight] = maxDimension === undefined
+        ? [image.naturalWidth, image.naturalHeight] : boundedRasterSize(image.naturalWidth, image.naturalHeight, maxDimension);
+      processed.width = imageWidth;
+      processed.height = imageHeight;
+      try {
+        const processedCtx = processed.getContext('2d', { willReadFrequently: true });
+        if (!processedCtx) throw new Error(i18n.t('errors.canvasUnavailable'));
+        processedCtx.drawImage(image, 0, 0, imageWidth, imageHeight);
+        if (hasPixelAdjustments(layer.adjustments)) {
+          const imageData = processedCtx.getImageData(0, 0, processed.width, processed.height);
+          applyProAdjustments(imageData, layer.adjustments);
+          processedCtx.putImageData(imageData, 0, 0);
+        }
+        const draw = getStoryImageDrawRect(layer, viewport, image.naturalWidth, image.naturalHeight);
+        ctx.save();
+        if (layer.rect) {
+          ctx.beginPath();
+          ctx.rect(region.x, region.y, region.width, region.height);
+          ctx.clip();
+        }
+        ctx.drawImage(processed, draw.x, draw.y, draw.width, draw.height);
+        ctx.restore();
+      } finally {
+        processed.width = processed.height = 0;
+      }
     }
-
-    const containScale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
-    const drawWidth = image.naturalWidth * containScale * page.image.scale;
-    const drawHeight = image.naturalHeight * containScale * page.image.scale;
-    const offsetX = width * (page.image.offsetX / 100);
-    const offsetY = height * (page.image.offsetY / 100);
-    const drawX = (width - drawWidth) / 2 + offsetX;
-    const drawY = (height - drawHeight) / 2 + offsetY;
-    ctx.drawImage(processed, drawX, drawY, drawWidth, drawHeight);
+  } catch (error) {
+    canvas.width = canvas.height = 0;
+    throw error;
   }
 
   return canvas;
 }
 
-export async function renderStoryPageToCanvas(page: StoryPage, maxDimension?: number, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+export async function renderStoryPageToCanvas(page: StoryPage, maxDimension?: number, signal?: AbortSignal, requireFit = false): Promise<HTMLCanvasElement> {
   const canvas = await renderStoryPageArtworkToCanvas(page, maxDimension, signal);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
-  drawStoryPageText(ctx, page, maxDimension === undefined ? undefined : {
-    x: 0, y: 0, width: canvas.width, height: canvas.height,
-  });
-  return canvas;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error(i18n.t('errors.canvasUnavailable'));
+    drawStoryPageText(ctx, page, maxDimension === undefined ? undefined : {
+      x: 0, y: 0, width: canvas.width, height: canvas.height,
+    }, requireFit);
+    return canvas;
+  } catch (error) {
+    canvas.width = canvas.height = 0;
+    throw error;
+  }
 }
 
 export function getDefaultExportFilename(projectState: ProjectState, suffix = ''): string {

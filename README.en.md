@@ -4,11 +4,25 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides an optional shared Codex conversation for manuscript pagination, book-wide art direction and character design, and page-by-page text, storyboard, and illustration edits.
+Storybook Co-Editor 1.9.0 is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides an optional shared Codex conversation for manuscript pagination, book-wide art direction and character design, and page- or region-specific text, storyboard, and illustration edits.
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download a release](https://github.com/glenzli/storybook-co-editor/releases) · [Run the development build](#local-development)
+[Download v1.9.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.9.0) · [Run the development build](#local-development)
+
+## Multi-Region Pages in 1.9.0
+
+![The macOS Storybook editor showing a diagonal layout with two illustrations on the same page of a copy of Havoc in Heaven.](docs/images/multi-region-layout-en.webp)
+
+This example arranges two existing illustrations from a copy of *Havoc in Heaven* in a diagonal layout with separate caption regions on one page.
+
+1. Select a page and open **Layout** above the canvas. Choose Full page, Left / right, Top / bottom, Grid, Diagonal ↘, Diagonal ↙, or Free. **Diagonal ↘** places the first illustration at the upper left and the second at the lower right. **Diagonal ↙** mirrors the arrangement. Each caption occupies the opposite side of its illustration. Add, select, rename, or remove regions, drag regions and their corners, or set their position and size using percentages. To return a multi-region page to a single-picture layout, explicitly remove the extra regions first.
+2. Select an image region and open **Image** to import or paste local artwork, choose a fit mode, and adjust crop and color. Select a text region and open **Text** to edit its caption, font, color, alignment, and readability effects. Additional caption regions use tags such as `[n.2]` and `[n.3]` in the script, where `n` is the story page number. Existing storybooks open with their original single-picture layouts, captions, and adjustments.
+3. Describe page layouts and specific illustration directions in **Conversation**. The following example sets the layout and requests candidates for a page waiting for art.
+
+   > Set the current page to the diagonal ↘ layout, with two illustrations and their corresponding captions. Use the book's existing art direction and generate a separate candidate for each of the upper-left and lower-right image regions.
+
+4. Under **This page**, review candidates and proposed illustration directions by image region. Type `@` and select a particular image region to generate, redraw, or refine it independently. Choose **Use this version** to adopt that region's artwork and direction together, or **Refine** to continue editing its candidate.
 
 ## *Havoc in Heaven* Demo
 
@@ -53,25 +67,29 @@ For a storyboard-only edit, try “Update only this page’s illustration direct
 
 ## Editing and Project Settings
 
-The right-hand **Conversation** workspace shares one input across **This page**, **Script**, **Style**, **Characters**, and **History**. In **Script**, edit the complete tagged script manually or choose **Polish in conversation** to request AI edits. The **Text** and **Image** tools above the canvas open temporary tabs in the right sidebar for text styling and current-page image adjustments. Choose **Conversation** or close the tool tab to return to the ongoing conversation and its background tasks.
+The right-hand **Conversation** workspace shares one input across **This page**, **Script**, **Style**, **Characters**, and **History**. In **Script**, edit the complete tagged script manually or choose **Polish in conversation** to request AI edits. The **Text**, **Image**, and **Layout** tools above the canvas open temporary tabs in the right sidebar for text, image, and region layout editing. Choose **Conversation** or close the tool tab to return to the ongoing conversation and its background tasks.
+
+Use the page menu in the left sidebar to insert a page waiting for art or a blank page before or after a selected page. Numbered script tags in each edition, storyboards, and page settings follow the new page order. Newly inserted blank pages default to **Print only**, which can be changed in the page menu. A page waiting for art can be converted with **Set as blank page** while it has no adopted illustrations. Confirm the change to clear the associated captions and storyboard direction in every language. Both insertion and conversion support undo.
 
 In the text tool, switch between **Book title** and **Author** on the cover to edit each layer’s content, font, weight, size, line spacing, alignment, color, and placement independently. Configure the font, weight, size, and line spacing under **Body default**, override them per page, or restore them with **Use body default**. Line wrapping prefers word and East Asian character boundaries and respects common punctuation constraints. Adjust the text width, outline, halo, and soft backdrop sampled from nearby artwork for better readability. Choose **AI layout** to request typography and readability changes in the conversation. The text tool can also preview layout on pages waiting for art.
 
 Open **Settings → Project settings** to switch, add, or remove content languages. Choose **Change current content language** to change the edition’s language tag while carrying over its script, layout, and publication information. Under **Canvas ratio** in the same dialog, choose a preset, enter exact dimensions, or match the current image, then select **Apply**. Aspect-ratio presets keep the current canvas’s longest edge in pixels.
 
-Text, text styling, and publication metadata are specific to each content language. Editions share artwork and its image adjustments, illustration directions, art direction, and character references. You can repaginate a single-language book while all pages are waiting for art and its page structure permits replacement. For books with illustrations, multiple languages, or print inserts that need to be kept, revise individual pages. Pagination, text, and styling edits are undoable.
+Text, text styling, and publication metadata are specific to each content language. Editions share artwork and its image adjustments, illustration directions, base region geometry, art direction, and character references. Text regions can override their placement and size per edition. You can repaginate a single-language book while all pages are waiting for art and its page structure permits replacement. For books with illustrations, custom regions, multiple languages, or print inserts that need to be kept, revise individual pages. Pagination, layout, text, and styling edits are undoable.
 
 Every actual page, including the cover, title page, body, back cover, and print-only pages, can be edited and illustrated through Conversation. In the pages sidebar, select **Print only** from the page’s menu to exclude it from electronic PDFs and web publication packages. In Prepress, enable **Use the final image as the back cover** to designate the last page as the back cover.
 
-The `.scproj` saves applied manuscripts, art direction and references, saved character cards, storyboards, scripts, and artwork. While the project is open, follow-up requests use the same native Codex App Server conversation thread. After resolving the current requests and candidates, choose **New conversation** in **History** and confirm clearing the previous history to start a new thread. Saved style and character references remain available to the new conversation. Conversation history, background illustration tasks, and unapplied drafts belong to the editing session.
+The `.scproj` saves applied manuscripts, art direction and references, saved character cards, storyboards, scripts, artwork, and independent region layouts. While the project is open, follow-up requests use the same native Codex App Server conversation thread. After resolving the current requests and candidates, choose **New conversation** in **History** and confirm clearing the previous history to start a new thread. Saved style and character references remain available to the new conversation. Conversation history, background illustration tasks, and unapplied drafts belong to the editing session.
+
+When a page or region changes during editing, choose **Retry using current page** to retry an outdated illustration request using the latest artwork and direction while retaining the original feedback and attachments. If a script, caption, or storyboard direction changes externally during editing, the workspace retains the draft and prompts you to review the current version or apply your draft.
 
 ## Current Capabilities
 
-- **Local images** can be imported in batches with **Import images** in the sidebar or by dropping files into the window. Copy an image or screenshot and press `⌘V` (`Ctrl+V` on Windows/Linux) on the canvas, or choose **New page → Paste image**. The app copies PNG, JPEG, WebP, GIF, BMP, and TIFF images into the project. You can undo each import batch.
-- **Storybook editing** includes reordering pages, managing covers, title pages, body pages, blank pages, and trash, and setting page backgrounds, image scale and position, and left, center, or right text alignment. Readability effects also include a clear panel. Existing books retain their legacy painted washes.
-- **Image adjustments** include reversible per-page composition, brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL, with background processing based on a selected color. Common image adjustments are also available through the conversation.
+- **Local images** can be imported in batches with **Import images** in the sidebar or by dropping files into the window. Copy an image or screenshot and press `⌘V` (`Ctrl+V` on Windows/Linux) on the canvas, or choose **New page → Paste as new page**. Select an image region to import or paste one image into it. The app copies PNG, JPEG, WebP, GIF, BMP, and TIFF images into the project. You can undo each import batch.
+- **Storybook editing** includes reordering and inserting pages, managing covers, title pages, body pages, blank pages, and trash, and composing multiple independent image and text regions on a page. Adjust image scale and position, and choose left, center, or right text alignment. Readability effects also include a clear panel. Existing books retain their legacy painted washes.
+- **Image adjustments** include reversible per-page or per-region composition, brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL, with background processing based on a selected color. Common image adjustments are also available through the conversation.
 - **Project storage** uses `.scproj` packages for project data, image assets, and trash. The app supports recent projects, autosave, Save As, undo, and redo.
-- **Publication export** includes page-by-page electronic PDFs, print PDFs imposed for the paper and binding, and multilingual `.scpub` packages for web readers. Publication metadata, copyright pages, and electronic PDF permissions are supported.
+- **Publication export** includes page-by-page electronic PDFs, print PDFs imposed for the paper and binding, and multilingual `.scpub` packages for web readers. Publication metadata, copyright pages, and electronic PDF permissions are supported. In web publication packages, multiple image regions are composited into one page artwork while each edition retains its own readable, positioned text layers. The exporter uses format `20261222.01` when any edition of a non-copyright page has clipping on a text layer or more than two text layers. Compatible layouts continue to use `20260908.02`. [Web publication format](docs/publication-format.md)
 - **Codex (optional)** provides the shared editing conversation, storyboard pagination, character extraction and design, art direction, page edits, and illustration review. **MCP (optional)** exposes the same editor tools to trusted local clients.
 
 <details>
@@ -88,7 +106,7 @@ The `.scproj` saves applied manuscripts, art direction and references, saved cha
 - The current release targets Apple silicon macOS and has not been Apple-notarized.
 - Editing, storage, image processing, and publication export run locally, including crops for character references. Codex conversation, polishing, creation, and redraw can send relevant text (including attached manuscripts or saved manuscripts requested by the model), instructions, requested composite previews or original-artwork thumbnails, designated unadopted candidates, or reference images to the selected model service.
 - MCP listens only on `127.0.0.1:14320` and uses a random local token. The token grants read and write access to the open project and should be shared only with trusted local clients.
-- MCP validates edit requests against the project revision, content language, and stable page IDs. Pagination, illustration, and reference candidates become part of the `.scproj` when adopted. The desktop editor displays the progress and review status of external requests.
+- MCP validates edit requests against the project revision, content language, and stable page and region IDs. Pagination, illustration, and reference candidates become part of the `.scproj` when adopted. The desktop editor displays the progress and review status of external requests.
 - PDF permissions record the publisher's intended restrictions. Screenshots and specialized tools can still bypass them. Open passwords apply to one export and are not stored in the project.
 
 ## Installation
@@ -113,6 +131,9 @@ Anonymous
 [1]
 Above the clouds, the golden staff shook the celestial palace.
 
+[1.2]
+The celestial guards rushed in from every side.
+
 [2]
 The Monkey King stood at the edge of the cloud sea and saw distant halls stretching across the horizon.
 ```
@@ -121,6 +142,9 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 - `[Author]` or `[作者]` maps to the cover author credit.
 - `[Title]` or `[扉页]` maps to the title page. When a title page exists, numbered body pages shift automatically.
 - `[1]`, `[2]`, and other numeric tags map to body pages.
+- `[1.2]` and `[1.3]` map to the second and third caption regions on body page 1. Cover and title page regions also support `[Cover.2]`, `[Title.2]`, `[封面.2]`, and `[扉页.2]`. The author credit retains its independent `[Author]` or `[作者]` tag.
+
+Use **Script → Shift page numbers** to select a range and step in the current language's script, then shift the numbered story pages earlier or later. All caption-region tags for a page shift together. The editor checks the resulting range and duplicate page numbers before applying the change.
 
 ## Use Codex
 
@@ -128,13 +152,13 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 
 Sign in to Codex on your Mac, then open **Settings → AI support** and enable **In-editor AI** to use **Conversation**. Built-in chat and illustration run through the local Codex App Server. The app registers dynamic editor tools with Codex. The external `storybook` MCP exposes the same tool catalog. Project files, manual editing, and publication export work independently of AI.
 
-Chat requests can include the project pages’ text, illustration directions and layouts, the book’s art direction, character names and descriptions, and a designated unadopted candidate. A newly attached manuscript is sent with the request, and Codex can call `get_manuscript` to read the saved manuscript when needed. To inspect artwork or page layout, Codex can call `get_page_images` with specific page IDs. Story Studio checks the project revision and these IDs, then supplies up to six requested original-artwork thumbnails or composite previews per user turn as labeled multimodal input in the same Codex thread. Illustration requests can also use character names, descriptions, and reference images, along with style references, art from a preceding page, and the current artwork for redraws.
+Chat requests can include the project pages’ and regions’ text, illustration directions and layouts, the book’s art direction, character names and descriptions, and a designated unadopted candidate. A newly attached manuscript is sent with the request, and Codex can call `get_manuscript` to read the saved manuscript when needed. To inspect a complete page, use `get_page_images` with its page ID and `rendered: true`. Use `get_region_image` to inspect the original artwork or candidate of one image region. On a legacy single-picture page, `get_page_images` can also read the original artwork. Story Studio checks the project revision and these IDs, then supplies up to six requested artwork thumbnails or composite previews per user turn as labeled multimodal input in the same Codex thread. Illustration requests can also use character names, descriptions, and reference images, along with style references, art from a preceding page, and the current artwork for redraws.
 
 Use `+` in the input to attach or paste images for a single turn, or attach artwork from the selected body page. Once sent, those images move from the input into the turn’s history, where they can be enlarged or explicitly attached again. Save reusable style and character reference images in their respective panels for use in future conversations.
 
 ### Edit from Codex Desktop
 
-To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request a single-page illustration for review. It can also design character and style references. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.2.0 uses the editor tools in app version 1.8.0. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
+To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, active content language, and stable page and region IDs, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request an illustration for a legacy single-picture page. It can also design character and style references. Version 1.9.0 provides `set_page_layout` for layout presets, `edit_page_regions` to create and modify independent regions, and `generate_region` to create or refine artwork using exact page and region IDs. A conversation can arrange a page, edit its regions, and request separate illustrations for the regions chosen by the user. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.3.0 supports the editor tools in app version 1.9.0. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
 
 **Install to Codex** registers `storybook` MCP in the Codex user configuration for use outside the editor. Copy a configuration for other local clients in the same settings panel. Those clients need the new configuration after a token rotation.
 

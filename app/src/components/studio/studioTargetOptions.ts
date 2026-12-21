@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { regionLabel } from '../canvas-tools/compositionGeometry';
 import type { StudioContext, StudioTarget } from '../../storyboard/contract';
 import { describeStudioPage } from './studioRequests';
 
@@ -16,19 +17,28 @@ export interface StudioTargetMention {
 }
 
 export function studioTargetKey(target: StudioTarget) {
+  if (target.kind === 'region') return `region/${target.pageId}/${target.id}`;
   return 'id' in target ? `${target.kind}/${target.id}` : target.kind;
 }
 
 export function studioTargetOptions(t: TFunction, context: StudioContext): StudioTargetOption[] {
   const names = context.characters.map(character => character.name);
   return [
-    ...context.pages.map((page): StudioTargetOption => {
+    ...context.pages.flatMap((page): StudioTargetOption[] => {
       const search = page.role === 'cover' ? ['cover', '封面'] : page.role === 'title' ? ['title page', '扉页'] : [];
       if (page.isBackCover) {
         search.push('back cover', '封底');
         if (page.number !== null) search.push(`Page ${page.number}`, `第 ${page.number} 页`);
       }
-      return { target: { kind: 'page', id: page.id }, label: describeStudioPage(t, page), kind: t('studio.targetPage'), search };
+      const pageLabel = describeStudioPage(t, page);
+      return [
+        { target: { kind: 'page', id: page.id }, label: pageLabel, kind: t('studio.targetPage'), search },
+        ...(page.regions ?? []).map((region): StudioTargetOption => ({
+          target: { kind: 'region', pageId: page.id, id: region.id },
+          label: `${pageLabel} · ${regionLabel(region, t)}`, kind: t('studio.targetRegion'),
+          search: [...search, region.id, region.name, regionLabel(region, t)],
+        })),
+      ];
     }),
     { target: { kind: 'script' }, label: t('studio.bookScriptTarget'), kind: t('studio.scriptTab'),
       search: ['script', 'story script', '剧本', '脚本'] },

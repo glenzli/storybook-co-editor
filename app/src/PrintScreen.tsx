@@ -4,6 +4,7 @@ import type { PrintSettings, ProjectState } from './project/model';
 import { calculateImposition } from './print/imposition';
 import { rasterizePrintSheets } from './print/sheetRaster';
 import { ProImage } from './components/ProImage';
+import { CompositionArtwork } from './components/CompositionCanvas';
 import { Printer, Download, AlertTriangle, FileText, RefreshCw } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
@@ -61,10 +62,10 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
     const exportPages = useMemo(() => {
         void interfaceLanguage;
         if (!projectState) return [];
-        const imageSources = projectState.visible_images.map(source => (
-            source.startsWith('blank://') ? source : `http://127.0.0.1:14320/images/${source}`
-        ));
-        return buildExportPages(projectState, imageSources, 'print');
+        const resolveImageSource = (source: string) => source.startsWith('blank://') ? source
+            : `http://127.0.0.1:14320/images/${encodeURIComponent(source)}`;
+        const imageSources = projectState.visible_images.map(resolveImageSource);
+        return buildExportPages(projectState, imageSources, 'print', resolveImageSource);
     }, [interfaceLanguage, projectState]);
     const filename = projectState ? getDefaultExportFilename(projectState) : t('common.untitled');
     const trimTextOffset = projectState?.inner_text_settings?.offset_x;
@@ -199,8 +200,10 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
 
     // Track loaded image natural dimensions for content-level crop lines
     const [imageDims, setImageDims] = useState(() => new Map<string, { w: number; h: number } | null>());
-    const waitingForCropBounds = settings.crop_marks && projectState?.visible_images.some(source => (
-        !source.startsWith('blank://') && !imageDims.has(source)
+    const composedPages = useMemo(() => new Set(exportPages.flatMap(page =>
+        page.kind === 'story' && page.story.imageLayers ? [page.story.index] : [])), [exportPages]);
+    const waitingForCropBounds = settings.crop_marks && projectState?.visible_images.some((source, index) => (
+        !composedPages.has(index) && !source.startsWith('blank://') && !imageDims.has(source)
     ));
     const canExport = renderedSheetCount >= imposedSheets.length && !waitingForCropBounds;
 
@@ -244,6 +247,16 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
 
         projectState.visible_images.forEach((source, pageIdx) => {
             if (pageIdx === 0) return; // skip cover
+            // A composed page has its own page-wide trim boundary. Its representative
+            // image cannot determine the trim of the other art and text regions.
+            if (composedPages.has(pageIdx)) {
+                minL = Math.min(minL, -scaledW / 2);
+                maxR = Math.max(maxR, scaledW / 2);
+                minT = Math.min(minT, -scaledH / 2);
+                maxB = Math.max(maxB, scaledH / 2);
+                hasDims = true;
+                return;
+            }
             
             const dims = imageDims.get(source);
             if (!dims) return;
@@ -278,7 +291,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
         });
 
         return hasDims ? { minL, maxR, minT, maxB } : null;
-    }, [imageDims, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
+    }, [imageDims, composedPages, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
     const handleImageLoad = (source: string, img: HTMLImageElement) => {
         if (source.startsWith('blank://')) return;
         const { naturalWidth: w, naturalHeight: h } = img;
@@ -331,7 +344,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
             }}>
                 {page.kind === 'copyright' && <PublicationPagePreview page={page.publication} />}
                 {/* Image fills canvas with overflow handling */}
-                {page.kind === 'story' && (() => {
+                {page.kind === 'story' && (page.story.imageLayers ? <CompositionArtwork page={page.story} /> : (() => {
                     const storyIndex = page.story.index;
                     const imgFile = projectState?.visible_images[storyIndex];
                     if (!imgFile) return null;
@@ -356,7 +369,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                         <div className="absolute inset-0 overflow-hidden flex items-center justify-center" style={{ backgroundColor: imageLayer.backgroundColor }}>
                             <ProImage 
                                 onLoad={(img) => handleImageLoad(imgFile, img)}
-                                src={imgFile.startsWith('blank://') ? "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" : `http://127.0.0.1:14320/images/${imgFile}`}
+                                src={imageLayer.source}
                                 className={`${!dim ? 'w-full h-full object-contain' : ''} ${imgFile.startsWith('blank://') ? 'bg-white' : ''}`}
                                 style={{ 
                                     width: cw,
@@ -367,7 +380,7 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
                             />
                         </div>
                     );
-                })()}
+                })())}
                 {page.kind === 'story' && page.story.textLayers.map(layer => (
                     <StoryTextOverlay key={layer.id} layer={layer} pageWidth={page.story.width} pageHeight={page.story.height} scale={S} hideOnPdfExport />
                 ))}

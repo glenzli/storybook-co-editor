@@ -139,3 +139,28 @@ pub fn update_project_state(
         state,
     )
 }
+
+#[tauri::command]
+pub fn get_active_project_state(
+    app: AppHandle,
+    manager: State<ProjectManager>,
+    workspace_id: String,
+) -> Result<ProjectInfo, String> {
+    // Read under the same lock as frontend CAS writes and native project mutations.
+    let _guard = manager
+        .operation_lock
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    project_operations::require_workspace(&manager, &workspace_id)?;
+    let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
+    if !workspace_dir
+        .join(project_storage::PROJECT_STATE_FILENAME)
+        .is_file()
+    {
+        return Err("PROJECT_CHANGED".to_string());
+    }
+    Ok(ProjectInfo {
+        workspace_id,
+        state: project_storage::load_state(&workspace_dir)?,
+    })
+}

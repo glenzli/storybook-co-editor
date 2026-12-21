@@ -13,7 +13,8 @@ use zip::ZipWriter;
 const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-const PUBLICATION_FORMAT_VERSION: &str = "20260908.02";
+const COPYRIGHT_PUBLICATION_FORMAT_VERSION: &str = "20260908.02";
+const PUBLICATION_FORMAT_VERSION: &str = "20261222.01";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +73,39 @@ struct ManifestLanguage {
 #[derive(Debug, Deserialize)]
 struct ManifestLanguagePage {
     id: String,
+    role: String,
+    #[serde(rename = "textLayers")]
+    text_layers: Vec<ManifestTextLayer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestTextLayer {
+    id: String,
+    #[serde(default)]
+    clip: Option<ManifestClip>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestClip {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ManifestClip {
+    fn fits(&self, canvas: &ManifestCanvas) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.x >= 0.0
+            && self.y >= 0.0
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.x + self.width <= canvas.width as f64 + 0.000001
+            && self.y + self.height <= canvas.height as f64 + 0.000001
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,7 +235,10 @@ fn validate_manifest(
     if manifest.format != "storybook-publication"
         || !matches!(
             manifest.format_version.as_str(),
-            "20260906.02" | "20260908.01" | PUBLICATION_FORMAT_VERSION
+            "20260906.02"
+                | "20260908.01"
+                | COPYRIGHT_PUBLICATION_FORMAT_VERSION
+                | PUBLICATION_FORMAT_VERSION
         )
     {
         return Err(invalid("unsupported publication format"));
@@ -223,7 +260,10 @@ fn validate_manifest(
         {
             return Err(invalid("publication language is invalid"));
         }
-        if manifest.format_version == PUBLICATION_FORMAT_VERSION {
+        if matches!(
+            manifest.format_version.as_str(),
+            COPYRIGHT_PUBLICATION_FORMAT_VERSION | PUBLICATION_FORMAT_VERSION
+        ) {
             let mut previous = None;
             if language.pages.is_empty() {
                 return Err(invalid("publication language pages are empty"));
@@ -237,6 +277,36 @@ fn validate_manifest(
                 if previous.is_some_and(|previous| index <= previous) {
                     return Err(invalid(
                         "publication language pages are not an ordered subset",
+                    ));
+                }
+                let max_layers = match language_page.role.as_str() {
+                    "copyright" => 128,
+                    "cover" | "title" | "body"
+                        if manifest.format_version == PUBLICATION_FORMAT_VERSION =>
+                    {
+                        16
+                    }
+                    "cover" | "title" | "body" => 2,
+                    _ => return Err(invalid("publication page role is invalid")),
+                };
+                let mut layer_ids = HashSet::new();
+                if language_page.text_layers.len() > max_layers
+                    || language_page.text_layers.iter().any(|layer| {
+                        layer.id.is_empty()
+                            || layer.id.len() > 64
+                            || !layer.id.as_bytes()[0].is_ascii_alphanumeric()
+                            || !layer.id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                            })
+                            || !layer_ids.insert(layer.id.as_str())
+                            || layer.clip.as_ref().is_some_and(|clip| {
+                                manifest.format_version != PUBLICATION_FORMAT_VERSION
+                                    || !clip.fits(&manifest.canvas)
+                            })
+                    })
+                {
+                    return Err(invalid(
+                        "publication text layers exceed the limit or have invalid IDs or clips",
                     ));
                 }
                 previous = Some(index);
@@ -527,6 +597,51 @@ mod tests {
             path: path.into(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         }
+    }
+
+    #[test]
+    fn multi_region_publication_accepts_independent_text_layers_within_the_new_version() {
+        let mut value: serde_json::Value = serde_json::from_str(&manifest_for(b"artwork")).unwrap();
+        value["languages"][0]["pages"][0]["textLayers"] = json!([
+            {"id": "text-1"}, {"id": "text-2"}, {"id": "independent_caption"}
+        ]);
+        let with_integrity = |mut value: serde_json::Value| {
+            value.as_object_mut().unwrap().remove("integrity");
+            let canonical = super::canonical_json_bytes(&value.to_string()).unwrap();
+            value["integrity"] =
+                json!({ "algorithm": "sha256", "publicationSha256": sha256_hex(&canonical) });
+            value.to_string()
+        };
+        assert!(super::validate_manifest(&with_integrity(value.clone())).is_ok());
+        value["formatVersion"] = json!(super::COPYRIGHT_PUBLICATION_FORMAT_VERSION);
+        assert!(super::validate_manifest(&with_integrity(value.clone()))
+            .unwrap_err()
+            .contains("text layers"));
+        value["formatVersion"] = json!(PUBLICATION_FORMAT_VERSION);
+        value["languages"][0]["pages"][0]["textLayers"] = json!([
+            {"id": "caption", "clip": {"x": 0, "y": 32, "width": 64, "height": 32}}
+        ]);
+        assert!(super::validate_manifest(&with_integrity(value.clone())).is_ok());
+        value["formatVersion"] = json!(super::COPYRIGHT_PUBLICATION_FORMAT_VERSION);
+        assert!(super::validate_manifest(&with_integrity(value.clone()))
+            .unwrap_err()
+            .contains("text layers"));
+        value["formatVersion"] = json!(PUBLICATION_FORMAT_VERSION);
+        value["languages"][0]["pages"][0]["textLayers"][0]["clip"]["width"] = json!(65);
+        assert!(super::validate_manifest(&with_integrity(value.clone()))
+            .unwrap_err()
+            .contains("clips"));
+        value["languages"][0]["pages"][0]["textLayers"] =
+            json!([{"id": "caption"}, {"id": "caption"}]);
+        assert!(super::validate_manifest(&with_integrity(value.clone()))
+            .unwrap_err()
+            .contains("text layers"));
+        value["languages"][0]["pages"][0]["textLayers"] = json!((1..=17)
+            .map(|i| json!({"id": format!("text-{i}")}))
+            .collect::<Vec<_>>());
+        assert!(super::validate_manifest(&with_integrity(value))
+            .unwrap_err()
+            .contains("text layers"));
     }
 
     #[test]

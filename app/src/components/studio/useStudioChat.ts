@@ -6,10 +6,13 @@ import { isProjectRecord, sameProjectContent, sameProjectValue } from '../../pro
 import type { ProjectInfo } from '../../project/model';
 import { getStoryboard } from '../../project/storyboard';
 import {
-  isStudioAttachments, isStudioGeneratedImageFilename, isStudioTarget, MAX_STUDIO_SOURCE_LENGTH, parseStudioActions, parseStudioCharacterExtraction,
+  getStudioImageRegion, getStudioRegion, isStudioAttachments, isStudioGeneratedImageFilename, isStudioSceneText, isStudioTarget, MAX_STUDIO_SOURCE_LENGTH,
+  parseStudioActions, parseStudioCharacterExtraction, studioTargetPageId,
   type StudioAction, type StudioContext, type StudioDockProps, type StudioPageContext, type StudioTarget,
   type StudioPendingCandidates, type StudioToolReceipt, type StudioToolRequest,
 } from '../../storyboard/contract';
+import { applyStudioBatch } from '../../storyboard/operations';
+import { buildStudioContext } from '../../storyboard/preview';
 import { prepareStudioStyleActions } from '../../storyboard/studioStyleActions';
 import { drawStudioCharacterDesign, readStudioCharacterDesign, type StudioCharacterDesignCandidate } from './studioCharacterDesign';
 import { applyStudioCharacterExtraction, type CharacterExtractionSummary } from './studioCharacterExtraction';
@@ -27,6 +30,8 @@ interface PageFeedbackOptions {
   mode: PageFeedbackMode;
   illustrationScene?: string;
   pageId?: string;
+  regionId?: string;
+  draftScene?: { base: string; text: string };
   candidateId?: string;
   candidateImage?: string;
   isCandidateCurrent?: () => boolean;
@@ -49,7 +54,10 @@ export interface StudioTurn {
   startedAt: number;
   intent: StudioIntent;
   external?: boolean;
+  workspaceId?: string;
+  requestRevision?: string;
   requestPageId?: string | null;
+  requestRegionId?: string | null;
   pageId: string | null;
   page?: Pick<StudioPageContext, 'role' | 'number' | 'isBackCover'>;
   language: string;
@@ -109,7 +117,8 @@ interface EditorExecutionReceipt {
   error?: string;
 }
 
-type StudioQueueTools = Pick<ReturnType<typeof useIllustrationQueue>, 'prepareRequests' | 'getPendingJobs' | 'getJobOutcome'>;
+type StudioQueueTools = Pick<ReturnType<typeof useIllustrationQueue>, 'prepareRequests' | 'getPendingJobs' | 'getJobOutcome' | 'refine'>
+  & Partial<Pick<ReturnType<typeof useIllustrationQueue>, 'getJobOutcomes'>>;
 
 interface ActiveStudioRequest {
   id: string;
@@ -236,8 +245,9 @@ export function useStudioChat(
       pageIllustrations: (queueTools?.getPendingJobs() ?? []).flatMap(job => {
         if (job.status === 'applied' || job.status === 'kept' || job.status === 'failed') return [];
         return [{ id: job.id, pageId: job.page.id, workspaceId: context.workspaceId, language: context.language,
+          ...(job.region && { regionId: job.region.id }),
           projectRevision: context.lastModified, status: job.status, candidateImage: job.candidate,
-          scene: job.proposedScene ?? job.plannedScene ?? job.refinement?.preparedScene ?? job.page.scene }];
+          scene: job.proposedScene ?? job.plannedScene ?? job.refinement?.preparedScene ?? job.region?.scene ?? job.page.scene }];
       }).slice(0, 24),
       characterDesigns: characterDesign.getCandidates().filter(item => !item.adopting && item.target.workspaceId === context.workspaceId)
         .slice(0, 16).map(item => ({ id: item.id, name: item.name, filename: item.image,
@@ -252,13 +262,25 @@ export function useStudioChat(
   const executionReceipt = useCallback((threadId: string | undefined) => {
     const previous = previousExecution.current;
     if (!threadId || previous?.threadId !== threadId) return undefined;
-    const job = queueTools?.getJobOutcome(previous.requestId);
+    const jobs = queueTools?.getJobOutcomes?.(previous.requestId);
+    if (jobs && jobs.length > 1) {
+      const queued = jobs.filter(job => ['queued', 'drawing', 'applying'].includes(job.status)).length;
+      const reviews = jobs.filter(job => job.status === 'review');
+      const failure = jobs.find(job => job.status === 'failed');
+      const status: EditorExecutionReceipt['status'] = queued ? 'queued' : reviews.length ? 'review'
+        : failure ? 'failed' : jobs.some(job => job.status === 'applied') ? 'applied' : 'declined';
+      return { ...previous, status, queued, changed: previous.changed || jobs.some(job => job.status === 'applied'),
+        projectRevision: getProps().getProjectSnapshot()?.state.last_modified ?? previous.projectRevision,
+        review: reviews.length === 1 && !queued ? { kind: 'page' as const, id: reviews[0].id } : undefined,
+        ...(failure?.error && { error: failure.error.slice(0, 1000) }) };
+    }
+    const job = jobs?.[0] ?? queueTools?.getJobOutcome(previous.requestId);
     if (!job) return previous;
     const status = job.status === 'kept' ? 'declined' : job.status === 'drawing' || job.status === 'applying' ? 'queued' : job.status;
     return { ...previous, status, queued: status === 'queued' ? 1 : 0, changed: previous.changed || status === 'applied',
       projectRevision: job.decisionRevision ?? previous.projectRevision,
-      ...(status === 'review' && { review: { kind: 'page' as const, id: job.id } }), ...(job.error && { error: job.error.slice(0, 1000) }) };
-  }, [queueTools]);
+      review: status === 'review' ? { kind: 'page', id: job.id } : undefined, ...(job.error && { error: job.error.slice(0, 1000) }) };
+  }, [getProps, queueTools]);
 
   const recordExecution = useCallback((request: ActiveStudioRequest, threadId: string, context: StudioContext,
     execution: StudioResultExecution) => {
@@ -270,21 +292,42 @@ export function useStudioChat(
   }, [getProps]);
 
   const apply = useCallback((actions: StudioAction[], context: StudioContext, chosen: StudioModelSelection,
-    source?: string, stillActive: () => boolean = () => true, attachments?: string[], request?: ActiveStudioRequest) => {
+    source?: string, stillActive: () => boolean = () => true, attachments?: string[], request?: ActiveStudioRequest,
+    feedback?: PageFeedbackOptions) => {
     const live = getProps();
     const { current, project } = requireCurrentChatContext(live, context, t('studio.staleChat'), request ? !request.external : false);
     if (!stillActive()) throw new Error('CODEX_REQUEST_CANCELLED');
 
     const planned = splitStudioChatActions(actions, attachments);
-    if (!planned) throw new Error(t('studio.singlePageIllustration'));
+    if (!planned) throw new Error(t(actions.some(action => action.type === 'illustrate' && action.regionId)
+      ? 'studio.generationRegionLimit' : 'studio.singlePageIllustration'));
     const { edits } = planned;
-    const requests = planned.requests.map(drawing => ({ ...drawing, ...(request && queueTools && { originRequestId: request.id }) }));
-    const stage = requests.length && queueTools ? queueTools.prepareRequests(requests, chosen) : () => enqueue(requests, chosen);
-    if (!stage) throw new Error(t('studio.noJobsAdded'));
+    const requests = planned.requests.map(drawing => {
+      const draft = feedback?.draftScene && drawing.regionId !== undefined && drawing.regionId === feedback.regionId
+        && drawing.pageId === feedback.pageId && getStudioImageRegion(context, drawing.pageId, drawing.regionId)?.scene === feedback.draftScene.base
+        && !edits.some(action => action.type === 'regions' && action.pageId === drawing.pageId
+          && action.edits.some(edit => edit.id === drawing.regionId && edit.scene !== undefined))
+        ? feedback.draftScene.text : undefined;
+      return { ...drawing, ...(request && queueTools && { originRequestId: request.id }),
+        ...(drawing.proposedScene === undefined && draft !== undefined && { proposedScene: draft, preparedSceneIsDraft: true }) };
+    });
     if (edits.some(action => action.type === 'paginate')) {
       if (!canPaginateStudio(project.state, current)) throw new Error(t('studio.paginationBlocked'));
       if (source) edits.push({ type: 'materials', source });
     }
+    const regionRequests = requests.some(drawing => drawing.regionId !== undefined);
+    const structuralEdits = edits.some(action => action.type === 'layout' || action.type === 'regions');
+    let projected;
+    if (regionRequests || structuralEdits) {
+      const draft = applyStudioBatch(project.state, context.language,
+        [...edits, ...actions.filter(action => action.type === 'illustrate')], true, live.systemFonts).state;
+      if (regionRequests) projected = { project: draft,
+        context: buildStudioContext({ ...project, state: draft }, context.language, context.selectedPageId, live.systemFonts, context.selectedRegionId) };
+    }
+    const stage = requests.length && queueTools
+      ? projected ? queueTools.prepareRequests(requests, chosen, projected) : queueTools.prepareRequests(requests, chosen)
+      : () => enqueue(requests, chosen);
+    if (!stage) throw new Error(t('studio.noJobsAdded'));
     let edited = false;
     if (edits.length) {
       live.apply(edits, context.lastModified);
@@ -300,7 +343,9 @@ export function useStudioChat(
       if (latest.workspaceId !== context.workspaceId || latest.language !== context.language) {
         throw new Error(t('studio.staleChat'));
       }
-      return { edited, enqueued: stage() };
+      const enqueued = stage();
+      if (regionRequests && enqueued !== requests.length) throw new Error(t('studio.noJobsAdded'));
+      return { edited, enqueued };
     }
     return { edited, enqueued: 0 };
   }, [enqueue, getProps, queueTools, t]);
@@ -316,8 +361,8 @@ export function useStudioChat(
     const extraction = parseStudioCharacterExtraction(result.characterExtraction, context);
     const illustration = actions.find(action => action.type === 'illustrate');
     const plannedPageId = result.pageFeedback?.pageId ?? extraction?.pageId ?? illustration?.pageId;
-    const target = result.target ?? (plannedPageId ? { kind: 'page' as const, id: plannedPageId } : intent.target);
-    const targetPage = target?.kind === 'page' ? context.pages.find(item => item.id === target.id) : undefined;
+    const target = result.target ?? intent.target ?? (plannedPageId ? { kind: 'page' as const, id: plannedPageId } : undefined);
+    const targetPage = context.pages.find(item => item.id === studioTargetPageId(target));
     const finish = (updates: Partial<StudioTurn>, destination?: StudioSendOutcome['destination']): StudioResultExecution => {
       const finalUpdates = { target, revealTarget, targetChoices, clarification: result.clarification, reply: result.reply || undefined,
         ...(targetPage && { pageId: targetPage.id, page: { role: targetPage.role, number: targetPage.number, isBackCover: targetPage.isBackCover } }), ...updates };
@@ -381,6 +426,7 @@ export function useStudioChat(
 
       const capturedPage = context.pages.find(item => item.id === pageId);
       const livePage = latest.current.pages.find(item => item.id === pageId);
+      if (capturedPage?.composed) throw new Error(t('studio.regionIllustrationRequired'));
       if (!capturedPage || !livePage || !sameProjectValue(capturedPage, livePage)
           || project.state.visible_images[capturedPage.index] !== latest.project.state.visible_images[livePage.index]) {
         throw new Error(t('studio.staleChat'));
@@ -466,7 +512,7 @@ export function useStudioChat(
       }
     }
     if (!stillActive()) return;
-    const outcome = preparedActions.length ? apply(preparedActions, context, chosen, undefined, stillActive, intent.attachments, request)
+    const outcome = preparedActions.length ? apply(preparedActions, context, chosen, undefined, stillActive, intent.attachments, request, intent.pageFeedback)
       : { edited: false, enqueued: 0 };
     if (!stillActive()) return;
     if (illustration && !outcome.enqueued) throw new Error(t('studio.noJobsAdded'));
@@ -483,7 +529,7 @@ export function useStudioChat(
     if (continuation && pendingClarification.current !== continuation) return;
     const start = getProps();
     const rejectStaleContinuation = () => {
-      if (continuation) updateTurn(continuation.turn.id, { error: t('studio.staleChat') });
+      if (retryOf) updateTurn(retryOf.id, { error: t('studio.staleChat') });
       return undefined;
     };
     if (!start.enabled || !start.available) return rejectStaleContinuation();
@@ -499,33 +545,97 @@ export function useStudioChat(
     if (attachments !== undefined && !isStudioAttachments(attachments)) return;
     if (!input.message.trim() && !input.source?.trim() && !input.target && !attachments?.length) return;
 
+    if (retryOf?.workspaceId && retryOf.workspaceId !== current.workspaceId) {
+      updateTurn(retryOf.id, { error: t('studio.targetUnavailable') });
+      return;
+    }
     if (retryOf && retryOf.language !== current.language) {
       updateTurn(retryOf.id, { error: t('studio.retryLanguage', { language: retryOf.language }) });
       return;
     }
+    const targetKind = input.target?.kind;
     if (input.target && !isStudioTarget(input.target, current)) {
-      if (retryOf) updateTurn(retryOf.id, { error: t(continuation ? 'studio.targetUnavailable' : 'studio.staleChat') });
+      if (retryOf) updateTurn(retryOf.id, { error: t(targetKind === 'page' ? 'studio.retryPageMissing' : 'studio.targetUnavailable') });
       return;
     }
     const retryPageId = retryOf?.requestPageId !== undefined ? retryOf.requestPageId : retryOf?.pageId;
-    const selectedPageId = continuation ? continuation.context.selectedPageId : retryOf ? retryPageId ?? null : current.selectedPageId;
+    let selectedPageId = continuation ? continuation.context.selectedPageId : retryOf ? retryPageId ?? null : current.selectedPageId;
     if (retryOf && selectedPageId && !current.pages.some(page => page.id === selectedPageId)) {
-      updateTurn(retryOf.id, { error: t('studio.retryPageMissing') });
-      return;
+      // The page originally selected while composing can be unrelated to an explicit target.
+      // Never silently fall back to the editor's newly selected page.
+      if (studioTargetPageId(input.target)) selectedPageId = studioTargetPageId(input.target)!;
+      else if (input.target) selectedPageId = null;
+      else if (input.pageFeedback?.pageId && current.pages.some(page => page.id === input.pageFeedback?.pageId)) {
+        selectedPageId = input.pageFeedback.pageId;
+      }
+      else {
+        updateTurn(retryOf.id, { error: t('studio.retryPageMissing') });
+        return;
+      }
     }
     if (continuation && (thread.current?.workspaceId !== current.workspaceId || thread.current.id !== continuation.threadId
-        || !sameStudioRevision(continuation.context, current) || !sameProjectContent(continuation.project.state, project.state))) {
+        || continuation.context.language !== current.language
+        || (sameStudioRevision(continuation.context, current) && !sameProjectContent(continuation.project.state, project.state)))) {
       return rejectStaleContinuation();
     }
 
-    const context = { ...current, selectedPageId };
+    const capturedRegionId = continuation ? continuation.context.selectedRegionId
+      : retryOf ? retryOf.requestRegionId : current.selectedRegionId;
+    const selectedRegionId = capturedRegionId && selectedPageId && getStudioRegion(current, selectedPageId, capturedRegionId)
+      ? capturedRegionId : null;
+    if (retryOf && capturedRegionId && !selectedRegionId && !input.target) {
+      updateTurn(retryOf.id, { error: t('studio.targetUnavailable') });
+      return;
+    }
+    const context = { ...current, selectedPageId, selectedRegionId };
     const page = context.pages.find(page => page.id === context.selectedPageId);
-    const pageFeedback = input.pageFeedback && { ...input.pageFeedback, pageId: input.pageFeedback.pageId ?? page?.id };
+    const chosen = { ...selection };
+    const mustRefreshFeedback = Boolean(retryOf && (!continuation || !sameStudioRevision(continuation.context, current)
+      || ((input.pageFeedback?.candidateImage || input.pageFeedback?.candidateId) && !input.pageFeedback.isCandidateCurrent?.())));
+    let pageFeedback = input.pageFeedback && { ...input.pageFeedback,
+      pageId: input.pageFeedback.pageId ?? (input.target?.kind === 'region' ? input.target.pageId : page?.id),
+      regionId: input.pageFeedback.regionId ?? (input.target?.kind === 'region' ? input.target.id : undefined) };
+    if (pageFeedback && mustRefreshFeedback && queueTools) {
+      const captured = pageFeedback;
+      const pageId = studioTargetPageId(input.target) ? studioTargetPageId(input.target)
+        : input.target ? undefined : captured.pageId ?? page?.id;
+      const regionId = input.target?.kind === 'region' ? input.target.id : captured.regionId;
+      const currentPage = context.pages.find(item => item.id === pageId);
+      const currentRegion = pageId && getStudioImageRegion(context, pageId, regionId);
+      const findBase = () => queueTools.getPendingJobs().find(item => item.status === 'review'
+        && item.workspaceId === context.workspaceId && item.language === context.language
+        && item.page.id === pageId && item.region?.id === regionId && item.candidate === captured.candidateImage
+        && isStudioGeneratedImageFilename(item.candidate) && (!captured.candidateId || item.id === captured.candidateId));
+      const base = captured.pageId === pageId && captured.regionId === regionId && captured.candidateImage ? findBase() : undefined;
+      const draftScene = captured.draftScene && currentRegion && currentRegion.scene === captured.draftScene.base ? captured.draftScene : undefined;
+      pageFeedback = {
+        mode: captured.mode,
+        pageId,
+        regionId,
+        draftScene,
+        illustrationScene: draftScene?.text ?? base?.proposedScene ?? base?.region?.scene ?? base?.page.scene
+          ?? (currentRegion || undefined)?.scene ?? currentPage?.scene,
+        ...(base && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => findBase()?.id === base.id }),
+        stageIllustration: (scene, id, refs, instructionOverride, originRequestId) => queueTools.refine(
+          id, instructionOverride ?? input.message, base?.page.id === id ? base : undefined, scene, refs ?? attachments,
+          { originRequestId, selection: chosen, ...(regionId !== undefined && { regionId }) },
+        ),
+      };
+    }
     if (pageFeedback?.pageId && !isStudioTarget({ kind: 'page', id: pageFeedback.pageId }, context)) {
       if (retryOf) updateTurn(retryOf.id, { error: t('studio.targetUnavailable') });
       return;
     }
-    const currentCandidate = () => pageFeedback?.candidateImage === undefined || Boolean(pageFeedback.pageId
+    if (pageFeedback?.regionId && (!pageFeedback.pageId || !getStudioRegion(context, pageFeedback.pageId, pageFeedback.regionId))) {
+      if (retryOf) updateTurn(retryOf.id, { error: t('studio.targetUnavailable') });
+      return;
+    }
+    if (pageFeedback?.draftScene && (!pageFeedback.pageId || !isStudioSceneText(pageFeedback.draftScene.text)
+        || !pageFeedback.draftScene.text.trim() || getStudioImageRegion(context, pageFeedback.pageId, pageFeedback.regionId)?.scene !== pageFeedback.draftScene.base)) {
+      if (retryOf) updateTurn(retryOf.id, { error: t('studio.sceneChanged') });
+      return;
+    }
+    const currentCandidate = () => (!pageFeedback?.candidateImage && !pageFeedback?.candidateId) || Boolean(pageFeedback.pageId
       && isStudioGeneratedImageFilename(pageFeedback.candidateImage) && pageFeedback.isCandidateCurrent?.());
     if (!currentCandidate()) {
       if (retryOf) updateTurn(retryOf.id, { error: t('studio.feedbackCandidateUnavailable') });
@@ -533,7 +643,6 @@ export function useStudioChat(
     }
     const intent = { ...input, pageFeedback, ...(attachments && { attachments: [...attachments] }),
       ...(input.proposal && { proposal: structuredClone(input.proposal) }) };
-    const chosen = { ...selection };
     const threadId = thread.current?.workspaceId === context.workspaceId ? thread.current.id : undefined;
     const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false };
     let nativeThreadId = threadId;
@@ -543,7 +652,8 @@ export function useStudioChat(
     setProposalError('');
     const startedTurn: StudioTurn = {
       id: request.id, startedAt: performance.now(), intent, target: intent.target,
-      requestPageId: context.selectedPageId, pageId: context.selectedPageId,
+      workspaceId: context.workspaceId, requestRevision: context.lastModified,
+      requestPageId: context.selectedPageId, requestRegionId: context.selectedRegionId, pageId: context.selectedPageId,
       page: page && { role: page.role, number: page.number, isBackCover: page.isBackCover }, language: context.language, status: 'pending',
     };
     setTurns(turns => [...turns, startedTurn]);
@@ -574,6 +684,7 @@ export function useStudioChat(
         pageFeedback: pageFeedback && {
           mode: pageFeedback.mode,
           ...(pageFeedback.pageId && { pageId: pageFeedback.pageId }),
+          ...(pageFeedback.regionId && { regionId: pageFeedback.regionId }),
           ...(pageFeedback.pageId && pageFeedback.illustrationScene !== undefined && { illustrationScene: pageFeedback.illustrationScene }),
           ...(pageFeedback.candidateImage && { candidateImage: pageFeedback.candidateImage }),
           ...(pageFeedback.candidateId && { candidateId: pageFeedback.candidateId }),
@@ -622,7 +733,7 @@ export function useStudioChat(
         setPhase(null);
       }
     }
-  }, [connected, executeResult, executionReceipt, getPendingCandidates, getProps, recordExecution, selection, t, updateTurn]);
+  }, [connected, executeResult, executionReceipt, getPendingCandidates, getProps, queueTools, recordExecution, selection, t, updateTurn]);
 
   const executeExternal = useCallback(async (input: StudioToolRequest, signal: AbortSignal,
     pageFeedback?: PageFeedbackOptions): Promise<StudioToolReceipt> => {
@@ -641,7 +752,7 @@ export function useStudioChat(
         || (input.source !== undefined && (typeof input.source !== 'string' || input.source.length > MAX_STUDIO_SOURCE_LENGTH || input.source.includes('\0')))) {
       throw new Error('STUDIO_INVALID_REQUEST');
     }
-    const currentCandidate = () => pageFeedback?.candidateImage === undefined || Boolean(pageFeedback.pageId
+    const currentCandidate = () => (!pageFeedback?.candidateImage && !pageFeedback?.candidateId) || Boolean(pageFeedback.pageId
       && isStudioGeneratedImageFilename(pageFeedback.candidateImage) && pageFeedback.isCandidateCurrent?.());
     if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
     const result = readStudioChatResult(input.plan, current, input.target, attachments);
@@ -654,7 +765,8 @@ export function useStudioChat(
     pendingClarification.current = null;
     setProposalError('');
     setTurns(turns => [...turns, { id: request.id, startedAt: performance.now(), intent, external: true, target: intent.target,
-      requestPageId: current.selectedPageId, pageId: current.selectedPageId, page: page && { role: page.role, number: page.number, isBackCover: page.isBackCover },
+      workspaceId: current.workspaceId, requestRevision: current.lastModified,
+      requestPageId: current.selectedPageId, requestRegionId: current.selectedRegionId, pageId: current.selectedPageId, page: page && { role: page.role, number: page.number, isBackCover: page.isBackCover },
       language: current.language, status: 'pending' }]);
     setPhase('responding');
     const cancel = () => { if (active.current === request) stop(); };
@@ -726,15 +838,19 @@ export function useStudioChat(
       if (!message || message.length > MAX_CLARIFICATION_ANSWER_LENGTH || message.includes('\0')) return invalidChoice();
     }
 
-    const pageId = target?.kind === 'page' ? target.id : pending.context.selectedPageId ?? undefined;
+    const pageId = studioTargetPageId(target) ?? pending.context.selectedPageId ?? undefined;
+    const targetRegionId = target?.kind === 'region' ? target.id : undefined;
     const basis = original.pageFeedback;
-    const retainedBasis = !selectedTarget || (target?.kind === 'page' && target.id === basis?.pageId) ? basis : undefined;
+    const retainedBasis = !selectedTarget || (studioTargetPageId(target) === basis?.pageId && targetRegionId === basis?.regionId) ? basis : undefined;
     let pageFeedback: PageFeedbackOptions | undefined;
     try {
       const stage = retainedBasis ?? fallbackPageFeedback?.(message, original.attachments?.slice()) ?? basis;
       if (stage) {
+        const candidateOnOtherTarget = selectedTarget && (basis?.candidateId || basis?.candidateImage || basis?.draftScene)
+          && (studioTargetPageId(target) !== basis.pageId || targetRegionId !== basis.regionId);
         pageFeedback = {
-          ...(basis ?? { mode: 'auto' as const, pageId }),
+          ...(candidateOnOtherTarget ? { mode: basis!.mode, pageId: studioTargetPageId(target), regionId: targetRegionId }
+            : basis ?? { mode: 'auto' as const, pageId }),
           stageIllustration: (scene, id, refs, instruction, originRequestId) => originRequestId
             ? stage.stageIllustration(scene, id, refs, instruction ?? message, originRequestId)
             : stage.stageIllustration(scene, id, refs, instruction ?? message),

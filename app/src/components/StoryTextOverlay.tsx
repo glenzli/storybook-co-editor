@@ -9,11 +9,12 @@ interface StoryTextOverlayProps {
   textRef?: Ref<HTMLDivElement>;
   hideOnPdfExport?: boolean;
   interactive?: boolean;
+  overflowLabel?: string;
 }
 
 /** Editor and print preview use the same frozen geometry as canvas/PDF/publication. */
 export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, textRef,
-  hideOnPdfExport = false, interactive = false }: StoryTextOverlayProps) {
+  hideOnPdfExport = false, interactive = false, overflowLabel }: StoryTextOverlayProps) {
   const clipId = useId();
   const [, setFontRevision] = useState(0);
   useEffect(() => {
@@ -27,13 +28,14 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
   if (!context || !layer.text) return null;
   const page = { width: pageWidth, height: pageHeight, textLayers: [layer] } as StoryPage;
   const [layout] = layoutStoryPageText(context, page);
-  const { x, y, width, height } = layout.bounds;
+  const { x, y, width, height } = layout.region ?? layout.bounds;
   const textAnchor = layout.alignment === 'left' ? 'start' : layout.alignment === 'right' ? 'end' : 'middle';
   return <div ref={textRef} className={hideOnPdfExport ? 'hide-on-export' : undefined}
+    data-text-region-overflow={layout.regionOverflow || undefined}
     style={{ position: 'absolute', left: x * scale, top: y * scale,
       width: width * scale, height: height * scale, pointerEvents: interactive ? 'auto' : 'none' }}>
     <svg role="img" aria-label={layer.text} width="100%" height="100%" viewBox={`${x} ${y} ${width} ${height}`}
-      style={{ overflow: 'visible', display: 'block' }}>
+      style={{ overflow: layout.region ? 'hidden' : 'visible', display: 'block' }}>
       {layout.backdrop?.pigment && layout.backdrop.path ? <>
         <defs>
           <clipPath id={clipId}><path d={layout.backdrop.path} /></clipPath>
@@ -68,5 +70,6 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
           paintOrder="stroke fill" style={{ whiteSpace: 'pre' }}>{line.text}</text>)}
       </g>
     </svg>
+    {layout.regionOverflow && overflowLabel && <span role="status" className="composition-text-overflow">{overflowLabel}</span>}
   </div>;
 }

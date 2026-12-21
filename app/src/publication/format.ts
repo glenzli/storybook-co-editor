@@ -2,6 +2,8 @@ import type { ProjectState, PublicationContributor, PublicationIdentifier } from
 
 export const PUBLICATION_FORMAT = 'storybook-publication';
 export const PUBLICATION_VERSION = '20260908.02';
+export const REGION_PUBLICATION_VERSION = '20261222.01';
+export const MAX_PUBLISHED_STORY_TEXT_LAYERS = 16;
 
 export const PUBLICATION_FONT_REGISTRY = {
   id: 'glenzli-books-webfonts',
@@ -46,6 +48,8 @@ export interface PublishedPigmentPass {
 export interface PublishedTextLayer {
   id: string;
   text: string;
+  /** Page pixel bounds for an explicitly positioned text region in format 20261222.01. */
+  clip?: { x: number; y: number; width: number; height: number };
   lines: PublishedTextLine[];
   position: {
     x: number;
@@ -115,7 +119,7 @@ export interface PublishedResource {
 
 export interface PublicationManifest {
   format: typeof PUBLICATION_FORMAT;
-  formatVersion: typeof PUBLICATION_VERSION;
+  formatVersion: typeof PUBLICATION_VERSION | typeof REGION_PUBLICATION_VERSION;
   createdAt: string;
   defaultLanguage: string;
   languages: PublishedLanguage[];
@@ -260,6 +264,7 @@ export async function buildPublicationManifest(
   }
   const pageIndexes = new Map(input.pages.map((page, index) => [page.id, index]));
   const referencedPages = new Set<string>();
+  let regionFormat = false;
   for (const language of input.languages) {
     let previous = -1;
     if (language.pages.length === 0) throw new Error('PUBLICATION_LANGUAGE_PAGE_MISMATCH');
@@ -268,6 +273,24 @@ export async function buildPublicationManifest(
       if (index === undefined || index <= previous) throw new Error('PUBLICATION_LANGUAGE_PAGE_MISMATCH');
       previous = index;
       referencedPages.add(page.id);
+      const layers = page.textLayers;
+      const maxLayers = page.role === 'copyright' ? 128 : MAX_PUBLISHED_STORY_TEXT_LAYERS;
+      if (layers.length > maxLayers) throw new Error('PUBLICATION_TOO_MANY_TEXT_LAYERS');
+      if (new Set(layers.map(layer => layer.id)).size !== layers.length
+        || layers.some(layer => !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(layer.id))) {
+        throw new Error('PUBLICATION_INVALID_TEXT_LAYER_ID');
+      }
+      if ((page.role !== 'copyright' && layers.length > 2) || layers.some(layer => layer.clip !== undefined)) {
+        regionFormat = true;
+      }
+      for (const { clip } of layers) {
+        if (clip && (![clip.x, clip.y, clip.width, clip.height].every(Number.isFinite)
+          || clip.x < 0 || clip.y < 0 || clip.width <= 0 || clip.height <= 0
+          || clip.x + clip.width > (input.projectState.canvas_width || 1024) + .000001
+          || clip.y + clip.height > (input.projectState.canvas_height || 1024) + .000001)) {
+          throw new Error('PUBLICATION_INVALID_TEXT_LAYER_CLIP');
+        }
+      }
     }
   }
   if (referencedPages.size !== input.pages.length || pageIndexes.size !== input.pages.length) {
@@ -281,7 +304,7 @@ export async function buildPublicationManifest(
   })));
   const base = {
     format: PUBLICATION_FORMAT,
-    formatVersion: PUBLICATION_VERSION,
+    formatVersion: regionFormat ? REGION_PUBLICATION_VERSION : PUBLICATION_VERSION,
     createdAt: input.createdAt,
     defaultLanguage: input.defaultLanguage,
     languages,

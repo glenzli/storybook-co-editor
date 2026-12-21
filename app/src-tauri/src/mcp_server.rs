@@ -9,7 +9,8 @@ use crate::storyboard_assets::{
     MAX_SOURCE_UNITS,
 };
 use crate::storyboard_chat::{
-    annotate_editor_page_facts, project_can_paginate, resolve_tool_plan_for_mcp,
+    annotate_editor_page_facts, editor_region, prepare_inspected_region_image,
+    project_can_paginate, resolve_tool_plan_for_mcp, review_candidate,
 };
 use crate::storyboard_jobs::valid_id;
 use crate::storybook_editor_bridge::{
@@ -372,6 +373,9 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         "edit_pages"
             | "edit_cover"
             | "generate_page"
+            | "set_page_layout"
+            | "edit_page_regions"
+            | "generate_region"
             | "edit_character"
             | "extract_characters"
             | "set_style"
@@ -390,7 +394,7 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         schema.as_object().expect("catalog input schema").clone(),
     )
     .with_annotations(annotations);
-    if name != "get_page_images" {
+    if !matches!(name, "get_page_images" | "get_region_image") {
         tool = tool.with_raw_output_schema(Arc::new(
             json!({"type":"object"}).as_object().unwrap().clone(),
         ));
@@ -407,7 +411,29 @@ fn context_page<'a>(context: &'a Value, id: &str) -> Option<&'a Value> {
 
 fn can_read_context_page_image(context: &Value, id: &str, rendered: bool) -> bool {
     valid_id(id, 96)
-        && context_page(context, id).is_some_and(|page| rendered || page["hasImage"] == true)
+        && context_page(context, id)
+            .is_some_and(|page| rendered || page["hasImage"] == true && page["composed"] != true)
+}
+
+fn image_content(items: Vec<Value>) -> Result<Vec<ContentBlock>, String> {
+    items
+        .into_iter()
+        .map(|item| match item["type"].as_str() {
+            Some("text") => Ok(ContentBlock::text(
+                item["text"]
+                    .as_str()
+                    .ok_or("STORYBOARD_REFERENCE_INVALID")?,
+            )),
+            Some("image") => {
+                let png = item["url"]
+                    .as_str()
+                    .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                    .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+                Ok(ContentBlock::image(png, "image/png"))
+            }
+            _ => Err("STORYBOARD_REFERENCE_INVALID".to_owned()),
+        })
+        .collect()
 }
 
 fn filtered_context(mut context: Value, page_ids: Option<Vec<String>>) -> Result<Value, String> {
@@ -520,6 +546,13 @@ impl StorybookMcp {
         ids: &[String],
         rendered: bool,
     ) -> Result<Vec<ContentBlock>, String> {
+        if !rendered
+            && ids
+                .iter()
+                .any(|id| context_page(context, id).is_some_and(|page| page["composed"] == true))
+        {
+            return Err("REGION_IMAGE_REQUIRED".to_owned());
+        }
         if ids
             .iter()
             .any(|id| !can_read_context_page_image(context, id, rendered))
@@ -555,27 +588,50 @@ impl StorybookMcp {
             })
             .await
             .map_err(|_| "STORYBOARD_REFERENCE_INVALID")??;
-            for item in items {
-                match item["type"].as_str() {
-                    Some("text") => images.push(ContentBlock::text(
-                        item["text"]
-                            .as_str()
-                            .ok_or("STORYBOARD_REFERENCE_INVALID")?,
-                    )),
-                    Some("image") => {
-                        let png = item["url"]
-                            .as_str()
-                            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
-                            .ok_or("STORYBOARD_REFERENCE_INVALID")?;
-                        images.push(ContentBlock::image(png, "image/png"));
-                    }
-                    _ => return Err("STORYBOARD_REFERENCE_INVALID".to_string()),
-                }
-            }
+            images.extend(image_content(items)?);
             self.checked_project_state(scope)?;
         }
         self.record_page_reads(scope, ids, rendered)?;
         Ok(images)
+    }
+
+    async fn read_region_image(
+        &self,
+        scope: &ToolScope,
+        context: &Value,
+        page_id: &str,
+        region_id: &str,
+        candidate_id: Option<&str>,
+    ) -> Result<Vec<ContentBlock>, String> {
+        let region = editor_region(context, page_id, region_id)
+            .filter(|region| region["kind"] == "image")
+            .ok_or("REGION_NOT_FOUND")?;
+        let candidate = if let Some(id) = candidate_id {
+            Some((
+                id,
+                review_candidate(context, page_id, Some(region_id), id)
+                    .and_then(|candidate| candidate["candidateImage"].as_str())
+                    .ok_or("INVALID_PAGE_CANDIDATE_BASIS")?,
+            ))
+        } else {
+            if region["hasImage"] != true {
+                return Err("STORYBOARD_REFERENCE_MISSING".to_owned());
+            }
+            None
+        };
+        let workspace =
+            project_storage::get_workspace_dir_for_active(&self.app, &scope.workspace_id)?;
+        let items = prepare_inspected_region_image(
+            &workspace,
+            &scope.revision,
+            &scope.language,
+            page_id,
+            region_id,
+            candidate,
+        )
+        .await?;
+        self.checked_project_state(scope)?;
+        image_content(items)
     }
 
     fn read_manuscript(scope: &ToolScope, state: &ProjectState) -> Result<Value, String> {
@@ -637,6 +693,7 @@ impl StorybookMcp {
             &previews,
             &attachments,
             project_can_paginate(state, context),
+            state,
         )?;
         live_studio_tool_request(
             &self.app,
@@ -693,6 +750,20 @@ impl StorybookMcp {
             EditorToolCall::PageImages { page_ids, rendered } => Ok(CallToolResult::success(
                 self.read_page_images(&scope, &context, &page_ids, rendered)
                     .await?,
+            )),
+            EditorToolCall::RegionImage {
+                page_id,
+                region_id,
+                candidate_id,
+            } => Ok(CallToolResult::success(
+                self.read_region_image(
+                    &scope,
+                    &context,
+                    &page_id,
+                    &region_id,
+                    candidate_id.as_deref(),
+                )
+                .await?,
             )),
             EditorToolCall::Manuscript => Ok(CallToolResult::structured(Self::read_manuscript(
                 &scope, &state,
@@ -757,7 +828,7 @@ impl StorybookMcp {
 
     #[tool(
         name = "edit_storybook",
-        description = "Compatibility alias for the canonical editor tools. Submit the old flat actions array: paginate, edit, style, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage), revision checks and review-first execution apply. Submit at most one illustration request; pagination and illustrations stage for review. New callers can use edit_pages, set_style, paginate, generate_page and show_target directly.",
+        description = "Compatibility alias for the canonical editor tools. Submit a flat actions array: paginate, edit, style, layout, regions, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage), revision checks and review-first execution apply. To generate several independent images in one page, use distinct regionId values with layout and regions in the same atomic batch. New callers can also use set_page_layout, edit_page_regions, generate_region and the other canonical tools directly.",
         annotations(
             title = "Edit storybook",
             read_only_hint = false,

@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { PrintSettings, ProjectState } from './model';
 import {
+  blankPageSource,
+  canRepaginatePlaceholder,
   getElectronicStoryPageCount,
   isBackCoverPage,
   isPagePrintOnly,
+  isStoryDraftPlaceholder,
   setPagePrintOnly,
 } from './pageSettings';
 
@@ -22,6 +25,18 @@ function project(pageSettings?: ProjectState['page_settings']): ProjectState {
 }
 
 describe('page output settings', () => {
+  it('distinguishes intentionally blank pages from old title and story placeholders', () => {
+    const blank = blankPageSource('story-title-id');
+    expect(blank).toBe('blank://empty-story-title-id');
+    expect(isStoryDraftPlaceholder(blank, 'title')).toBe(false);
+    expect(isStoryDraftPlaceholder(blank, 'body')).toBe(false);
+    expect(canRepaginatePlaceholder(blank, 'title', false)).toBe(false);
+    expect(canRepaginatePlaceholder(blank, 'title', true)).toBe(false);
+    expect(isStoryDraftPlaceholder('blank://legacy-title', 'title')).toBe(true);
+    expect(canRepaginatePlaceholder('blank://legacy-title', 'title', true)).toBe(true);
+    expect(isStoryDraftPlaceholder('blank://story-body', 'body')).toBe(true);
+  });
+
   it('labels only an explicitly configured non-first final page as the back cover without altering export flags', () => {
     const settings: PrintSettings = { has_back_cover: true, paper_size: 'A4', paper_orientation: 'portrait', book_size: 'A5', layout_mode: '2-up',
       binding_method: 'saddle', spine_mm: 5, binding_margin_mm: 10, hardware_margin_mm: 0, crop_marks: true, offset_x: 0,

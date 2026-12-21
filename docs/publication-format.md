@@ -9,7 +9,7 @@ pages/
   0002.webp
 ```
 
-The current `formatVersion` is the string `20260908.02`. Format versions use `YYYYMMDD.NN`; `NN` starts at `01` for each date. An emitted version is never reassigned to a different schema. Readers accept explicitly supported versions instead of inferring compatibility from date order.
+The current format supports `20260908.02` and `20261222.01`. The exporter uses `20261222.01` when a non-copyright page has more than two text layers or any layer has a clipping rectangle in any edition. Other books continue to use `20260908.02`. Format versions use `YYYYMMDD.NN`; `NN` starts at `01` for each date. An emitted version is never reassigned to a different schema. Readers accept explicitly supported versions instead of inferring compatibility from date order.
 
 Page artwork is shared by every language. Text and publication metadata are stored separately for each language.
 
@@ -18,7 +18,7 @@ Page artwork is shared by every language. Text and publication metadata are stor
 `manifest.json` is UTF-8 JSON with:
 
 - `format`: `storybook-publication`
-- `formatVersion`: `20260908.02`
+- `formatVersion`: `20260908.02` or `20261222.01`
 - `createdAt`: export time in ISO 8601 form
 - `defaultLanguage`: the BCP 47 language shown first by readers
 - `languages`: language-specific publication metadata, page roles, and frozen text layers
@@ -28,7 +28,7 @@ Page artwork is shared by every language. Text and publication metadata are stor
 - `resources`: packaged resource paths, media types, byte sizes, and SHA-256 digests
 - `integrity`: manifest content digest
 
-Each entry in `pages` contains a stable page ID, order, and text-free WebP image. Image background, scale, crop, offset, and image adjustments are baked into the WebP once.
+Each entry in `pages` contains a stable page ID, order, and text-free WebP image. All composed image regions are rendered together into this shared artwork. Image backgrounds, scale, crop, offset, and individual adjustments are baked into the WebP once.
 
 Each entry in `languages` contains:
 
@@ -66,7 +66,7 @@ All resource paths are relative, use `/`, and remain under `pages/`. Absolute pa
 
 ## Consumer update
 
-Readers and importers, including dev-site, need to support `20260908.02`, font pack 2, `style.fontWeight`, shared `pages`, language-specific `languages[].pages`, and the resolved text readability fields before accepting newly exported packages.
+Readers and importers, including dev-site, need to support both `20260908.02` and `20261222.01`, font pack 2, `style.fontWeight`, shared `pages`, language-specific `languages[].pages`, and the resolved text readability fields before accepting newly exported packages.
 
 ## Excluded state
 
@@ -104,3 +104,24 @@ reflow text. Copyright typography uses 400, 500, and 600 weights; a missing bund
 weight is synthesized, as it is by the existing Canvas PDF renderer.
 
 Previously emitted `20260908.01` pigment packages remain unchanged and supported.
+
+## Multi-region captions (20261222.01)
+
+Each non-copyright page may contain up to 16 independently positioned text
+layers per edition. Copyright pages retain their existing 128-layer limit.
+Layers use the same frozen text schema as `20260908.02`, in drawing order.
+Layer IDs are unique within each edition page, between one and 64 characters,
+and match `^[A-Za-z0-9][A-Za-z0-9_-]*$`. They identify independent text regions;
+their positions, styles, line breaks, and readability effects can differ by
+edition. The publisher renders every text region into its own frozen layer.
+The optional `textLayers[].clip` object has `x`, `y`, `width`, and `height`
+in absolute canvas pixels. Coordinates must be finite, dimensions must be
+positive, and the entire rectangle must remain within the canvas. The reader
+clips the entire layer to this rectangle, including its backdrop, outline,
+halo, and text. A layer without the field uses the original unclipped rendering.
+At soft line breaks, wrap-eligible whitespace may be omitted from the frozen
+line text. The layer's source text preserves the caption.
+The exporter must report any exceeded limit to the user. All text remains in
+the editable project.
+Shared artwork, page subsets, copyright pages, and integrity behavior follow
+`20260908.02`.

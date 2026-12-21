@@ -26,8 +26,9 @@ export function buildExportPages(
   projectState: ProjectState,
   imageSources: string[] | undefined,
   target: PublicationPageTarget,
+  resolveImageSource?: (source: string) => string,
 ): ExportPage[] {
-  const storyPages = buildStoryPages(projectState, imageSources).filter(
+  const storyPages = buildStoryPages(projectState, imageSources, resolveImageSource).filter(
     story => target === 'print' || !isPagePrintOnly(projectState, story.index),
   );
   const pages: UnindexedExportPage[] = storyPages.map(story => ({
@@ -52,6 +53,6 @@ export function buildExportPages(
 }
 
 export function renderExportPageToCanvas(page: ExportPage): Promise<HTMLCanvasElement> {
-  if (page.kind === 'story') return renderStoryPageToCanvas(page.story);
+  if (page.kind === 'story') return renderStoryPageToCanvas(page.story, undefined, undefined, true);
   return Promise.resolve(renderPublicationPageToCanvas(page.publication));
 }

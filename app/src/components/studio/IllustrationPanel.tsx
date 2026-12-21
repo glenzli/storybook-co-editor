@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Check, ImagePlus, Images, Pause, Play, RefreshCw, X, ZoomIn } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { StudioPageContext } from '../../storyboard/contract';
+import { regionLabel } from '../canvas-tools/compositionGeometry';
+import type { StudioImageRegionContext, StudioPageContext } from '../../storyboard/contract';
 import { StudioElapsedTime } from './StudioElapsedTime';
-import { studioImageUrl } from './studioRequests';
+import { DirectionField, type StudioDirectionDraft } from './StudioPanels';
+import { describeStudioPage, studioImageUrl } from './studioRequests';
 import type { IllustrationJob, useIllustrationQueue } from './useIllustrationQueue';
 
 const statusKeys = {
@@ -55,7 +57,7 @@ function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boo
   </>;
 }
 
-function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep }: {
+function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry }: {
   job: IllustrationJob;
   image: string;
   artwork?: string;
@@ -67,6 +69,7 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
   another: () => void;
   accept: () => void;
   keep: () => void;
+  retry: () => void;
 }) {
   const { t } = useTranslation();
   const [candidateState, setCandidateState] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -75,7 +78,7 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
   const label = t('studio.candidateVersion', { number: job.variant });
   const showComparison = comparing && Boolean(artwork);
   const candidateReady = candidateState === 'ready' && !job.stale;
-  const direction = job.proposedScene ?? job.page.scene;
+  const direction = job.proposedScene ?? job.region?.scene ?? job.page.scene;
   return (
     <li className="studio-queue-row studio-candidate" data-studio-job={job.id} data-studio-candidate={job.variant}
       data-status={job.stale ? 'stale' : job.status} data-feedback-base={selected || undefined} tabIndex={-1} aria-label={label}>
@@ -85,6 +88,13 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
         <button type="button" className="studio-icon-button" title={t('studio.dismissVersion', { version: label })}
           aria-label={t('studio.dismissVersion', { version: label })} onClick={keep}><X size={14} /></button>
       </div>
+      {job.stale && <>
+        <p className="studio-error-text" role="status">{job.error || t('studio.staleImage')}</p>
+        <div className="studio-actions">
+          <button type="button" className="studio-button studio-button--primary" disabled={!canDraw}
+            data-studio-retry-current-page onClick={retry}><RefreshCw size={14} />{t('studio.retryLatestPage')}</button>
+        </div>
+      </>}
       <div className="studio-comparison">
         <div className="studio-comparison-images">
           {showComparison && artwork && <ArtworkPreview src={studioImageUrl(artwork)} label={t('studio.before')} showLabel />}
@@ -99,7 +109,7 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
           setPreviewAttempt(attempt => attempt + 1);
         }}>{t('studio.retry')}</button>
       </div>}
-      {(job.error || job.stale) && <p className="studio-error-text" role="status">{job.error || t('studio.staleImage')}</p>}
+      {job.error && !job.stale && <p className="studio-error-text" role="status">{job.error}</p>}
       <div className="studio-candidate-details">
         <details>
           <summary>{t(job.proposedScene === undefined ? 'studio.scene' : 'studio.proposedScene')}</summary>
@@ -108,7 +118,7 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
         {artwork && <button type="button" className="studio-rail-button" aria-pressed={showComparison}
           onClick={() => setComparing(value => !value)}>{t('studio.compare')}</button>}
       </div>
-      <div className="studio-actions">
+      {!job.stale && <div className="studio-actions">
         <button type="button" className="studio-button studio-button--primary" disabled={!candidateReady || busy} onClick={accept}>
           <Check size={14} />{t('studio.adoptVersion')}
         </button>
@@ -117,52 +127,68 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
         <button type="button" className="studio-rail-button" disabled={!canDraw || !candidateReady} onClick={another}>
           {t('studio.anotherVersion')}
         </button>
-      </div>
+      </div>}
     </li>
   );
 }
 
-export function PageIllustrations({ page, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw }: {
+export function PageIllustrations({ page, region, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw, saveScene, selectRegion }: {
   page: StudioPageContext;
+  region?: StudioImageRegionContext;
   artwork?: string;
   jobs: IllustrationJob[];
   queue: ReturnType<typeof useIllustrationQueue>;
   ready: boolean;
   busy: boolean;
   selectedBaseId?: string;
-  focusFeedback: (base?: IllustrationJob) => void;
-  draw: (base?: IllustrationJob) => void;
+  focusFeedback: (base?: IllustrationJob, draft?: StudioDirectionDraft) => void;
+  draw: (base?: IllustrationJob, draft?: StudioDirectionDraft) => void;
+  saveScene?: (value: string, base: string) => boolean;
+  selectRegion?: () => void;
 }) {
   const { t } = useTranslation();
+  const sceneDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
   const outstanding = jobs.filter(job => job.status !== 'applied' && job.status !== 'kept')
     .sort((first, second) => second.variant - first.variant);
   const canDraw = ready && !busy;
+  const requestDrawing = (base?: IllustrationJob) => draw(base, sceneDraft.current?.() ?? undefined);
+  const requestFeedback = (base?: IllustrationJob) => focusFeedback(base, sceneDraft.current?.() ?? undefined);
+  const name = region ? regionLabel(region, t) : undefined;
   return (
-    <section className="studio-page-art" aria-label={t('studio.pageIllustrations')} data-studio-page-art={page.id}>
+    <section className="studio-page-art" aria-label={region ? t('studio.regionIllustrations', { name }) : t('studio.pageIllustrations')}
+      data-studio-page-art={page.id} data-studio-region-art={region?.id}>
+      {region && <>
+        <strong>{name}</strong>
+        <DirectionField regionId={region.id} value={region.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
+          conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')} maxLength={4000}
+          fitContents draftRef={sceneDraft} save={saveScene ?? (() => false)} onFocus={selectRegion} />
+      </>}
       <div className="studio-current-art">
         {artwork && <ArtworkPreview key={artwork} src={studioImageUrl(artwork)} label={t('studio.before')} />}
         <div className="studio-current-art-summary">
           <strong>{t(artwork ? 'studio.before' : 'studio.pending')}</strong>
           <div className="studio-actions">
             {artwork ? <>
-              <button type="button" className="studio-button" disabled={!ready} onClick={() => focusFeedback()}>
+              <button type="button" className="studio-button" disabled={!ready} onClick={() => requestFeedback()}>
                 {t('studio.refineVersion')}
               </button>
-              <button type="button" className="studio-rail-button" disabled={!canDraw} onClick={() => draw()}>
+              <button type="button" className="studio-rail-button" disabled={!canDraw} onClick={() => requestDrawing()}>
                 {t('studio.anotherVersion')}
               </button>
-            </> : <button type="button" className="studio-button" disabled={!canDraw} onClick={() => draw()}>
-              <ImagePlus size={14} />{t('studio.generateThisPage')}
+            </> : <button type="button" className="studio-button" disabled={!canDraw} onClick={() => requestDrawing()}>
+              <ImagePlus size={14} />{t(region ? 'studio.generateThisRegion' : 'studio.generateThisPage')}
             </button>}
           </div>
         </div>
       </div>
-      {queue.notice && <p className="studio-error-text" role="alert">{queue.notice}</p>}
+      {queue.notice && <p className={queue.noticeSuccess ? 'studio-help' : 'studio-error-text'}
+        role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
       {outstanding.length > 0 && <ol className="studio-queue-list">
         {outstanding.map(job => job.status === 'review' && job.candidate ? (
           <IllustrationCandidate key={`${job.id}/${job.candidate}`} job={job} image={job.candidate} artwork={artwork}
             canDraw={canDraw} canRefine={ready} busy={busy} selected={selectedBaseId === job.id}
-            refine={() => focusFeedback(job)} another={() => draw(job)} accept={() => void queue.accept(job)} keep={() => queue.keep(job)} />
+            refine={() => requestFeedback(job)} another={() => requestDrawing(job)} accept={() => void queue.accept(job)} keep={() => queue.keep(job)}
+            retry={() => queue.retry(job)} />
         ) : (
           <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-status={job.status} tabIndex={-1}>
             <div className="studio-queue-job">
@@ -186,4 +212,30 @@ export function PageIllustrations({ page, artwork, jobs, queue, ready, busy, sel
       </ol>}
     </section>
   );
+}
+
+/** Deleted pages and jobs from the previous content language remain dismissible. */
+export function UnavailableIllustrations({ jobs, queue, language }: {
+  jobs: IllustrationJob[];
+  queue: ReturnType<typeof useIllustrationQueue>;
+  language: string;
+}) {
+  const { t } = useTranslation();
+  if (!jobs.length) return null;
+  return <section className="studio-page-art" aria-label={t('studio.unavailableIllustrations')}>
+    <strong>{t('studio.unavailableIllustrations')}</strong>
+    <ol className="studio-queue-list">
+      {jobs.map(job => <li key={job.id} className="studio-queue-row" data-studio-unavailable-job={job.id}>
+        <div className="studio-queue-job">
+          <strong>{describeStudioPage(t, job.page)}{job.region && ` · ${regionLabel(job.region, t)}`} · {t('studio.candidateVersion', { number: job.variant })}</strong>
+          <button type="button" className="studio-icon-button" disabled={job.status === 'drawing' || job.status === 'applying'}
+            aria-label={t('studio.dismissVersion', { version: t('studio.candidateVersion', { number: job.variant }) })}
+            onClick={() => queue.dismiss(job)}><X size={14} /></button>
+        </div>
+        <p className="studio-error-text">{job.language !== language
+          ? t('studio.illustrationRetryLanguage', { language: job.language })
+          : t(job.region ? 'studio.illustrationRegionMissing' : 'studio.illustrationPageMissing')}</p>
+      </li>)}
+    </ol>
+  </section>;
 }
