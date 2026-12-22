@@ -6,6 +6,8 @@
 
 Storybook Co-Editor 1.9.0 is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides an optional shared Codex conversation for manuscript pagination, book-wide art direction and character design, and page- or region-specific text, storyboard, and illustration edits.
 
+Today's generative AI can already produce complete picture books for many straightforward projects. Storybook Co-Editor is designed for books that need repeated refinement. Starting with a manuscript or an existing illustrated draft, creators can work with AI in the same editable project, refining storyboards, captions, illustrations, and layouts page by page while maintaining consistent characters and visual style across successive revisions until the work is ready for publication.
+
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
 [Download v1.9.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.9.0) · [Run the development build](#local-development)
