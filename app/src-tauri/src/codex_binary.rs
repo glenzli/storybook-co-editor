@@ -1,18 +1,20 @@
 #[cfg(not(target_os = "macos"))]
 use std::ffi::{OsStr, OsString};
-use std::fs::Metadata;
+use std::fs::{self, File, Metadata};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) fn codex_candidates() -> Vec<PathBuf> {
-    if let Some(configured) =
-        std::env::var_os("STORYBOOK_CODEX_BIN").filter(|value| !value.is_empty())
-    {
-        // An explicit selection belongs to the operator. Do not silently use another executable.
-        return executable(Path::new(&configured))
-            .map(|(path, _)| path)
-            .into_iter()
-            .collect();
+    if let Some(configured) = crate::ai_runtime::explicit_codex_candidates() {
+        return configured;
     }
+    auto_codex_candidates()
+}
+
+pub(crate) fn auto_codex_candidates() -> Vec<PathBuf> {
     let home = std::env::home_dir();
     let runtime = std::env::var_os("CODEX_APP_RUNTIME_CLI_PATH");
     let search_path = std::env::var_os("PATH");
@@ -52,7 +54,7 @@ fn legacy_discovery(
         .collect()
 }
 
-fn executable(requested: &Path) -> Option<(PathBuf, Metadata)> {
+pub(crate) fn executable(requested: &Path) -> Option<(PathBuf, Metadata)> {
     let path = requested.canonicalize().ok()?;
     let metadata = path.metadata().ok()?;
     if !metadata.is_file() {
@@ -68,25 +70,182 @@ fn executable(requested: &Path) -> Option<(PathBuf, Metadata)> {
     Some((path, metadata))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl From<Metadata> for FileIdentity {
+    fn from(metadata: Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PrereleaseIdentifier {
+    Number(u64),
+    Label(String),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CliVersion {
+    release: [u64; 3],
+    stable: bool,
+    prerelease: Vec<PrereleaseIdentifier>,
+}
+
+pub(crate) fn parse_cli_version(label: &str) -> Option<CliVersion> {
+    if label.is_empty() || label.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let label = label.split_once('+').map_or(label, |(version, _)| version);
+    let (release, prerelease) = label
+        .split_once('-')
+        .map_or((label, None), |(release, token)| (release, Some(token)));
+    let mut fields = release.split('.');
+    let release = [
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ];
+    if fields.next().is_some() {
+        return None;
+    }
+    let mut identifiers = Vec::new();
+    if let Some(prerelease) = prerelease {
+        for identifier in prerelease.split('.') {
+            if identifier.is_empty()
+                || !identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return None;
+            }
+            identifiers.push(if identifier.bytes().all(|byte| byte.is_ascii_digit()) {
+                PrereleaseIdentifier::Number(identifier.parse().ok()?)
+            } else {
+                PrereleaseIdentifier::Label(identifier.to_owned())
+            });
+        }
+    }
+    Some(CliVersion {
+        release,
+        stable: prerelease.is_none(),
+        prerelease: identifiers,
+    })
+}
+
+pub(crate) fn isolated_version_output(
+    path: &Path,
+    directory: &Path,
+    deadline: Instant,
+    preserve_path: bool,
+) -> Option<String> {
+    const MAX_VERSION_OUTPUT: usize = 256;
+    fs::create_dir(directory).ok()?;
+    let output = directory.join("version.txt");
+    let mut command = Command::new(path);
+    command
+        .arg("--version")
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", directory)
+        .env("CODEX_HOME", directory.join("config"))
+        .env("TMPDIR", directory)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(File::create(&output).ok()?);
+    if preserve_path {
+        // A manually chosen launcher may require a system-installed interpreter.
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command
+            .env("USERPROFILE", directory)
+            .env("APPDATA", directory.join("config"))
+            .env("LOCALAPPDATA", directory.join("data"))
+            .env("TEMP", directory)
+            .env("TMP", directory);
+    }
+    if !run_until(&mut command, deadline)?.success() {
+        return None;
+    }
+    let mut stdout = String::new();
+    File::open(output)
+        .ok()?
+        .take((MAX_VERSION_OUTPUT + 1) as u64)
+        .read_to_string(&mut stdout)
+        .ok()?;
+    (stdout.len() <= MAX_VERSION_OUTPUT).then_some(stdout)
+}
+
+pub(crate) fn run_until(command: &mut Command, deadline: Instant) -> Option<ExitStatus> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = command.spawn().ok()?;
+    let status = wait_until(&mut child, deadline);
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    status
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return Some(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::executable;
+    use super::{
+        executable, isolated_version_output, parse_cli_version, run_until, CliVersion, FileIdentity,
+    };
     use crate::storyboard_jobs::TaskDirectory;
     use std::collections::HashSet;
     use std::ffi::{OsStr, OsString};
-    use std::fs::{self, File, Metadata};
-    use std::io::Read;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::Mutex;
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
+
+    #[cfg(test)]
+    use std::fs;
 
     const MAX_CANDIDATES: usize = 8;
     const DISCOVERY_LIMIT: Duration = Duration::from_secs(5);
     const CACHE_DURATION: Duration = Duration::from_secs(300);
     const EMPTY_CACHE_DURATION: Duration = Duration::from_secs(10);
-    const MAX_VERSION_OUTPUT: usize = 256;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Source {
@@ -96,45 +255,13 @@ mod macos {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    struct FileIdentity {
-        size: u64,
-        modified: Option<SystemTime>,
-        device: u64,
-        inode: u64,
-    }
-
-    impl From<Metadata> for FileIdentity {
-        fn from(metadata: Metadata) -> Self {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                size: metadata.len(),
-                modified: metadata.modified().ok(),
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            }
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
     struct Candidate {
         path: PathBuf,
         source: Source,
         identity: FileIdentity,
     }
 
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-    enum PrereleaseIdentifier {
-        Number(u64),
-        Label(String),
-    }
-
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct CodexVersion {
-        release: [u64; 3],
-        stable: bool,
-        prerelease: Vec<PrereleaseIdentifier>,
-    }
-
+    type CodexVersion = CliVersion;
     struct Discovery {
         candidates: Vec<Candidate>,
         ordered: Vec<PathBuf>,
@@ -256,45 +383,7 @@ mod macos {
     }
 
     fn parse_version(output: &str) -> Option<CodexVersion> {
-        let label = output.trim().strip_prefix("codex-cli ")?;
-        if label.is_empty() || label.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let label = label.split_once('+').map_or(label, |(version, _)| version);
-        let (release, prerelease) = label
-            .split_once('-')
-            .map_or((label, None), |(release, token)| (release, Some(token)));
-        let mut fields = release.split('.');
-        let release = [
-            fields.next()?.parse().ok()?,
-            fields.next()?.parse().ok()?,
-            fields.next()?.parse().ok()?,
-        ];
-        if fields.next().is_some() {
-            return None;
-        }
-        let mut identifiers = Vec::new();
-        if let Some(prerelease) = prerelease {
-            for identifier in prerelease.split('.') {
-                if identifier.is_empty()
-                    || !identifier
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                {
-                    return None;
-                }
-                identifiers.push(if identifier.bytes().all(|byte| byte.is_ascii_digit()) {
-                    PrereleaseIdentifier::Number(identifier.parse().ok()?)
-                } else {
-                    PrereleaseIdentifier::Label(identifier.to_owned())
-                });
-            }
-        }
-        Some(CodexVersion {
-            release,
-            stable: prerelease.is_none(),
-            prerelease: identifiers,
-        })
+        parse_cli_version(output.trim().strip_prefix("codex-cli ")?)
     }
 
     fn probe_installations(candidates: &[Candidate]) -> Vec<PathBuf> {
@@ -349,58 +438,7 @@ mod macos {
     }
 
     fn isolated_version(path: &Path, directory: &Path, deadline: Instant) -> Option<CodexVersion> {
-        fs::create_dir(directory).ok()?;
-        let output = directory.join("version.txt");
-        let mut command = Command::new(path);
-        command
-            .arg("--version")
-            .current_dir(directory)
-            .env_clear()
-            .env("HOME", directory)
-            .env("CODEX_HOME", directory.join("config"))
-            .env("TMPDIR", directory)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(File::create(&output).ok()?);
-        let status = run_until(&mut command, deadline)?;
-        if !status.success() {
-            return None;
-        }
-        let mut stdout = String::new();
-        File::open(output)
-            .ok()?
-            .take((MAX_VERSION_OUTPUT + 1) as u64)
-            .read_to_string(&mut stdout)
-            .ok()?;
-        (stdout.len() <= MAX_VERSION_OUTPUT)
-            .then(|| parse_version(&stdout))
-            .flatten()
-    }
-
-    fn run_until(command: &mut Command, deadline: Instant) -> Option<ExitStatus> {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let mut child = command.spawn().ok()?;
-        let status = wait_until(&mut child, deadline);
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        status
-    }
-
-    fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
-        loop {
-            if let Some(status) = child.try_wait().ok()? {
-                return Some(status);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
+        parse_version(&isolated_version_output(path, directory, deadline, false)?)
     }
 
     #[cfg(test)]

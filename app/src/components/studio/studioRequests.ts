@@ -2,7 +2,7 @@ import type { TFunction } from 'i18next';
 import { getProjectLanguageTags } from '../../project/languages';
 import { isProjectRecord } from '../../project/history';
 import type { ProjectState } from '../../project/model';
-import { canRepaginatePlaceholder } from '../../project/pageSettings';
+import { canRepaginatePlaceholder, isBackCoverPage } from '../../project/pageSettings';
 import { getPageComposition, requiresPageComposition } from '../../project/pageComposition';
 import { getStoryboard, isStoryboardPageId } from '../../project/storyboard';
 import { getStoryPageIndexAtOffset, getStoryTags, parseStoryScript, validateStoryScript } from '../../story/script';
@@ -11,6 +11,7 @@ import {
   getStudioImageRegion, isStudioAttachments, isStudioFontEditAllowed, isStudioImageFilename, isStudioPageEditScopeAllowed, isStudioSceneText, isStudioTarget, MAX_STUDIO_PAGES, MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH,
   parseStudioActions, type StudioAction, type StudioContext, type StudioPageContext, type StudioTarget,
 } from '../../storyboard/contract';
+import { readStudioUsage, type StudioTokenUsage } from './studioUsage';
 
 export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & { proposedScene?: string; preparedSceneIsDraft?: boolean;
   attachments?: string[]; originRequestId?: string };
@@ -54,6 +55,7 @@ export interface StudioChatResult {
   characterDesign?: unknown;
   styleReferences?: StudioStyleReferences;
   styleDesign?: StudioStyleDesign;
+  usage?: StudioTokenUsage;
 }
 export const MAX_PAGINATION_INSTRUCTIONS_LENGTH = 8000;
 export const MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH = 4000;
@@ -267,8 +269,10 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
   const clarification = value.clarification == null ? undefined : readClarification(value.clarification, context);
   if (clarification === null || clarification && (actions.length || revealTarget || targetChoices != null || pageFeedback
       || characterExtraction != null || characterDesign != null || styleReferences || styleDesign)) return null;
+  const usage = readStudioUsage(value.usage);
   return { threadId, reply, actions, target: target ?? undefined, revealTarget: revealTarget ?? undefined,
-    targetChoices: choices, clarification, pageFeedback, characterExtraction, characterDesign, styleReferences, styleDesign };
+    targetChoices: choices, clarification, pageFeedback, characterExtraction, characterDesign, styleReferences, styleDesign,
+    ...(usage && { usage }) };
 }
 
 export function describeStudioPage(t: TFunction, page?: Pick<StudioPageContext, 'role' | 'number' | 'isBackCover'>) {
@@ -288,7 +292,8 @@ export function sameStudioRevision(start: StudioContext, current: StudioContext)
 export function canPaginateStudio(project: ProjectState, context: StudioContext) {
   return getProjectLanguageTags(project).length === 1
     && context.pages.length === project.visible_images.length
-    && context.pages.every(page => canRepaginatePlaceholder(project.visible_images[page.index] ?? '', page.role, page.printOnly)
+    && context.pages.every(page => !isBackCoverPage(project, page.index)
+      && canRepaginatePlaceholder(project.visible_images[page.index] ?? '', page.role, page.printOnly)
       && !requiresPageComposition(project, page.id, context.language));
 }
 
@@ -380,8 +385,4 @@ export function buildManualPagination(source: string, currentTitle: string | nul
   } catch {
     return null;
   }
-}
-
-export function studioImageUrl(filename: string, generated = false) {
-  return `http://127.0.0.1:14320/${generated ? 'generated-images' : 'images'}/${encodeURIComponent(filename)}`;
 }

@@ -3,7 +3,10 @@ import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, M
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { localizeAppError } from '../../i18n';
+import { captureArtworkTarget, type ArtworkTarget } from '../../editor/artworkTargets';
+import { useCloseMenuArea, useEditorMenu, useEditorMenuFlag } from '../../editor/editorMenus';
 import { getProjectLanguage } from '../../project/languages';
+import { isCompositionShortcutEvent, matchesShortcut, shortcutAria, shortcutTitle } from '../../editor/keyboardShortcuts';
 import type { StoryCharacter } from '../../project/model';
 import { getStoryboard } from '../../project/storyboard';
 import { getStudioImageRegion, getStudioRegion, MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, studioTargetPageId,
@@ -13,8 +16,10 @@ import { PageIllustrations, UnavailableIllustrations } from './IllustrationPanel
 import { StudioCharactersPanel } from './StudioCharactersPanel';
 import { StudioClarification } from './StudioClarification';
 import { StudioComposerMaterials } from './StudioComposerMaterials';
+import { StudioConversationHistory } from './StudioConversationHistory';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { StudioModelPicker } from './StudioModelPicker';
+import { polishDraftSelection, studioModelName, type StudioModelSelection } from './studioModels';
 import { StudioHistory, StudioManuscriptPanel, StudioPaginationPanel, StudioRecentResult,
   StudioStoryboardPanel, StudioStylePanel, type StudioDirectionDraft, type StudioResultAction } from './StudioPanels';
 import { StudioTargetPicker } from './StudioTargetPicker';
@@ -25,6 +30,7 @@ import { filterStudioTargets, readStudioTargetMention, studioTargetKey, studioTa
 import { useIllustrationQueue, type IllustrationJob } from './useIllustrationQueue';
 import { studioChatProgressKey, useStudioChat, type StudioIntent, type StudioTurn } from './useStudioChat';
 import { useStudioMaterials } from './useStudioMaterials';
+import { useKeyboardShortcuts } from '../shortcuts/KeyboardShortcutProvider';
 import './studio.css';
 
 type Drawer = 'history' | 'script' | 'source' | 'style' | 'characters' | 'story' | 'proposal';
@@ -37,8 +43,12 @@ type PendingReveal = { kind: 'page'; job?: IllustrationJob } | { kind: 'characte
   | { kind: 'style'; candidateId: string };
 type StudioSessionProps = StudioDockProps & {
   scriptPanel: ReactNode;
+  polishModel: string | null;
   openRedrawRequest?: { id: number; pageId: string; regionId?: string };
   onRevealConversation: () => void;
+  onCopyArtwork: (target: ArtworkTarget) => void;
+  onClearArtwork: (target: ArtworkTarget) => void;
+  registerConversationFlush: (workspaceId: string, flush: (mode: 'switch' | 'save-as') => Promise<() => void>) => () => void;
 };
 const COMPOSER_LIMIT = 8000;
 
@@ -53,7 +63,8 @@ function feedbackVersion(page: StudioPageContext, artwork?: string, region?: Stu
 
 function StudioSession(props: StudioSessionProps) {
   const { t } = useTranslation();
-  const { project, workspaceId, language, selectedIndex, selectedRegionId, systemFonts } = props;
+  const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
+  const { project, workspaceId, assets, language, selectedIndex, selectedRegionId, systemFonts } = props;
   const { panelActive, focusRequest, openManuscriptRequest, openRedrawRequest, onActivityChange, selectPage, onRevealConversation } = props;
   const board = useMemo(() => getStoryboard(project), [project]);
   const context = useMemo(() => buildStudioContext({ workspace_id: workspaceId, state: project }, language,
@@ -83,21 +94,27 @@ function StudioSession(props: StudioSessionProps) {
 
   const [drawer, setDrawer] = useState<Drawer>('history');
   const [manuscriptFocus, setManuscriptFocus] = useState<ManuscriptFocus | null>(null);
-  const [attachmentMenu, setAttachmentMenu] = useState(false);
+  const [attachmentMenu, setAttachmentMenu] = useEditorMenuFlag('studio');
   const [message, setMessage] = useState('');
+  const [polishOverride, setPolishOverride] = useState<StudioModelSelection | null>(null);
   const [target, setTarget] = useState<SelectedTarget | null>(null);
-  const [picker, setPicker] = useState<Picker | null>(null);
+  const [picker, setPicker] = useEditorMenu<Picker>('studio');
+  const closeStudioMenus = useCloseMenuArea('studio');
   const [dismissedClarification, setDismissedClarification] = useState<string | null>(null);
   const [clarificationFocus, setClarificationFocus] = useState<{ id: string; request: number } | null>(null);
   const [revealRequest, setRevealRequest] = useState(0);
   const [error, setError] = useState('');
   const { models } = props;
-  const { model } = models.selection;
-  const queue = useIllustrationQueue(getProps, models.selection, connected, { project, context });
+  const selection = models.agyEnabled && polishOverride ? polishOverride : models.selection;
+  const provider = selection.provider ?? 'codex';
+  const providerCatalog = models[provider];
+  const drawingReady = props.enabled && models.codexAvailable;
+  const queue = useIllustrationQueue(getProps, models.codexSelection, drawingReady, { project, context });
   const queueTools = useMemo(() => ({ prepareRequests: queue.prepareRequests, getPendingJobs: queue.getPendingJobs,
     getJobOutcome: queue.getJobOutcome, getJobOutcomes: queue.getJobOutcomes, refine: queue.refine }),
   [queue.prepareRequests, queue.getPendingJobs, queue.getJobOutcome, queue.getJobOutcomes, queue.refine]);
-  const chat = useStudioChat(getProps, models.selection, connected, queue.enqueue, queueTools);
+  const illustrationRevision = JSON.stringify(queue.jobs.map(job => [job.id, job.status, job.stale, job.decisionRevision, job.error]));
+  const chat = useStudioChat(getProps, selection, props.enabled, queue.enqueue, queueTools, { workspaceId, illustrationRevision });
   const materials = useStudioMaterials(getProps);
   const source = materials.draft?.text ?? board.source;
   const attachedSource = materials.draft?.attached && source.trim() ? source : undefined;
@@ -105,7 +122,8 @@ function StudioSession(props: StudioSessionProps) {
   const canPaginate = canPaginateStudio(props.project, context);
   const { registerStudioTools } = props;
   const { importPaths, importFiles } = materials;
-  const ready = connected && Boolean(model);
+  const modelReady = connected && models.canUse(selection);
+  const ready = modelReady && chat.conversationReady;
   const attachmentsFull = materials.attachments.length >= MAX_STUDIO_ATTACHMENTS;
   const canAttachPageArt = Boolean(currentPage?.role === 'body' && currentPage.hasImage && !currentPage.composed);
   const pageJobs = queue.jobs.filter(job => job.page.id === currentPage?.id && job.language === context.language);
@@ -116,6 +134,13 @@ function StudioSession(props: StudioSessionProps) {
   const regionBusy = (regionId?: string) => pageJobs.some(job => job.region?.id === regionId
     && (job.status === 'queued' || job.status === 'drawing' || job.status === 'applying'));
   const page = currentPage;
+  const manualArtworkActions = (pageId: string, regionId?: string) => {
+    const target = captureArtworkTarget({ workspace_id: workspaceId, state: project }, pageId, regionId);
+    return target?.source ? {
+      copyArtwork: () => props.onCopyArtwork(target),
+      clearArtwork: () => props.onClearArtwork(target),
+    } : {};
+  };
   const options = useMemo(() => studioTargetOptions(t, context), [context, t]);
   const matches = useMemo(() => filterStudioTargets(options, picker?.mention?.query ?? ''), [options, picker?.mention?.query]);
   const highlighted = picker && matches.length ? Math.min(picker.highlighted, matches.length - 1) : -1;
@@ -150,9 +175,12 @@ function StudioSession(props: StudioSessionProps) {
   const queueActive = queue.jobs.some(job => job.status === 'drawing' || job.status === 'applying');
   const queueNeedsReview = queue.jobs.some(job => job.status === 'review' && !job.stale);
   const lastTurn = chat.turns[chat.turns.length - 1];
+  const completedQuotaTurn = lastTurn?.selection && !lastTurn.external && !lastTurn.restored && !chat.phase && lastTurn.status !== 'pending'
+      && (lastTurn.selection.provider !== 'agy' || models.agyEnabled)
+    ? { id: lastTurn.id, provider: lastTurn.selection.provider ?? 'codex' as const } : undefined;
   const latestClarification = lastTurn?.status === 'clarify' && !lastTurn.clarificationAnswered
     && lastTurn.id === chat.latestClarificationId ? lastTurn : undefined;
-  const canAnswerClarification = Boolean(latestClarification && panelActive && ready && !chat.phase && !materials.loading
+  const canAnswerClarification = Boolean(latestClarification && panelActive && props.enabled && chat.conversationReady && !chat.phase && !materials.loading
     && latestClarification.language === context.language);
   const clarificationVisible = Boolean(canAnswerClarification && latestClarification?.id !== dismissedClarification && !picker && !attachmentMenu);
   const clarificationId = `${studioId}-clarification`;
@@ -164,19 +192,29 @@ function StudioSession(props: StudioSessionProps) {
   const activity = queueNeedsReview || chat.proposal || characterReview || styleReview || latestClarification ? 'review'
     : queueActive || chat.phase || characterAdopting || styleAdopting ? 'working' : 'idle';
   const pendingIllustration = queueActive || queueNeedsReview || queue.jobs.some(job => job.status === 'queued');
-  const canNewConversation = Boolean(lastTurn && !chat.phase && !chat.proposal && !chat.characterDesign.candidates.length
-    && !chat.styleDesign.candidates.length && !pendingIllustration);
+  const canNewConversation = Boolean(chat.archive && (chat.archive.summary || chat.archive.loadError) && !chat.archive.busy
+    && !chat.archive.leaving && !chat.phase && !chat.proposal && !chat.characterDesign.candidates.length
+    && !chat.styleDesign.candidates.length && !pendingIllustration && !materials.loading);
+
+  useLayoutEffect(() => props.registerConversationFlush(workspaceId, async mode => {
+    if (mode === 'switch' && (queue.jobs.some(job => job.status === 'applying') || characterAdopting || styleAdopting)) {
+      throw new Error('STORYBOARD_CONVERSATION_BUSY');
+    }
+    if (mode === 'switch' && queueActive) queue.pause();
+    return chat.prepareWorkspaceChange(mode);
+  }));
 
   useEffect(() => { onActivityChange(activity); }, [activity, onActivityChange]);
 
   const openDrawer = useCallback((section: Drawer, focus: ManuscriptFocus | null = null) => {
     drawerNavigation.current += 1;
     setDrawer(section);
+    closeStudioMenus();
     setAttachmentMenu(false);
     setPicker(null);
     setError('');
     setManuscriptFocus(focus);
-  }, []);
+  }, [closeStudioMenus, setAttachmentMenu, setPicker]);
 
   useEffect(() => {
     const onDrop = (event: Event) => {
@@ -193,6 +231,7 @@ function StudioSession(props: StudioSessionProps) {
   useLayoutEffect(() => {
     if (!panelActive) {
       drawerNavigation.current += 1;
+      closeStudioMenus();
       setAttachmentMenu(false);
       setPicker(null);
       return;
@@ -204,7 +243,7 @@ function StudioSession(props: StudioSessionProps) {
       if (textarea.current) textarea.current.focus();
       else root.current?.querySelector<HTMLButtonElement>('[data-studio-connect]')?.focus();
     }
-  }, [focusRequest, openDrawer, openManuscriptRequest, panelActive]);
+  }, [closeStudioMenus, focusRequest, openDrawer, openManuscriptRequest, panelActive, setAttachmentMenu, setPicker]);
 
   useLayoutEffect(() => {
     if (!panelActive || !manuscriptFocus || drawer !== 'source') return;
@@ -281,13 +320,15 @@ function StudioSession(props: StudioSessionProps) {
         setAttachmentMenu(false);
       }
     };
-    document.addEventListener('pointerdown', close);
+    document.addEventListener('pointerdown', close, true);
+    document.addEventListener('contextmenu', close, true);
     document.addEventListener('focusin', close);
     return () => {
-      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('pointerdown', close, true);
+      document.removeEventListener('contextmenu', close, true);
       document.removeEventListener('focusin', close);
     };
-  }, [attachmentMenu, panelActive]);
+  }, [attachmentMenu, panelActive, setAttachmentMenu]);
 
   useEffect(() => {
     if (!picker || !panelActive) return;
@@ -295,13 +336,15 @@ function StudioSession(props: StudioSessionProps) {
       if (!(event.target instanceof Element) || !event.target.closest(
         '[data-studio-target-picker], [data-studio-target-trigger], [data-studio-composer-input]')) setPicker(null);
     };
-    document.addEventListener('pointerdown', close);
+    document.addEventListener('pointerdown', close, true);
+    document.addEventListener('contextmenu', close, true);
     document.addEventListener('focusin', close);
     return () => {
-      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('pointerdown', close, true);
+      document.removeEventListener('contextmenu', close, true);
       document.removeEventListener('focusin', close);
     };
-  }, [picker, panelActive]);
+  }, [picker, panelActive, setPicker]);
 
   const activeDrawer = drawer;
   useLayoutEffect(() => {
@@ -449,6 +492,7 @@ function StudioSession(props: StudioSessionProps) {
     performChat(() => chat.send(intent, retryOf, onStarted));
 
   const clearTarget = () => {
+    setPolishOverride(null);
     setTarget(null);
     setPicker(null);
     setError('');
@@ -462,6 +506,7 @@ function StudioSession(props: StudioSessionProps) {
       if (!draft.text.trim()) { setError(t('studio.emptySceneDraftForDrawing')); return; }
     }
     if (region) getProps().onSelectRegion?.(item.id, region.id);
+    setPolishOverride(null);
     setTarget({
       target: region ? { kind: 'region', pageId: item.id, id: region.id } : { kind: 'page', id: item.id },
       label: region ? `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` : describeStudioPage(t, item),
@@ -475,7 +520,7 @@ function StudioSession(props: StudioSessionProps) {
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [context.language, getProps, project.visible_images, t]);
+  }, [context.language, getProps, project.visible_images, setPicker, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -488,6 +533,7 @@ function StudioSession(props: StudioSessionProps) {
       return;
     }
     handledRedraw.current = openRedrawRequest.id;
+    setPolishOverride(null);
     openDrawer('story');
     if (context.selectedPageId !== item.id) selectPage(item.index);
     const region = getStudioRegion(context, item.id, openRedrawRequest.regionId);
@@ -502,7 +548,8 @@ function StudioSession(props: StudioSessionProps) {
     } else choosePageBasis(item, pinnedPageId === item.id && pinnedRegionId === region?.id ? baseJob : undefined, region);
   }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, panelActive, pinnedPageId, pinnedRegionId, selectPage, t]);
 
-  const focusPrompt = (value: StudioTarget | null, prompt: string, pagination?: SelectedTarget['pagination']) => {
+  const focusPrompt = (value: StudioTarget | null, prompt: string, pagination?: SelectedTarget['pagination'], polish = false) => {
+    setPolishOverride(polishDraftSelection(props.polishModel, polish));
     const label = value && targetLabel(value);
     setTarget(value && label ? { target: value, label, pagination } : null);
     if (!message.trim()) {
@@ -520,7 +567,7 @@ function StudioSession(props: StudioSessionProps) {
   };
 
   const drawPage = (base?: IllustrationJob, regionId?: string, regionDraft?: StudioDirectionDraft) => {
-    if (!ready || regionBusy(regionId) || !page) return;
+    if (!drawingReady || regionBusy(regionId) || !page) return;
     try {
       const current = getProps().context();
       const drawingPage = current.pages.find(item => item.id === page.id);
@@ -558,9 +605,9 @@ function StudioSession(props: StudioSessionProps) {
     illustrationScene: draftScene?.text ?? base?.proposedScene ?? base?.region?.scene ?? base?.page.scene,
     draftScene,
     ...(base?.candidate && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => queue.isReviewCandidate(base) }),
-    stageIllustration: (scene, pageId, references, instructionOverride, originRequestId) => queue.refine(pageId, instructionOverride ?? instruction,
+    stageIllustration: (scene, pageId, references, instructionOverride, originRequestId, imageSelection) => queue.refine(pageId, instructionOverride ?? instruction,
         base?.page.id === pageId ? base : undefined, scene ?? draftScene?.text, references ?? attachments,
-        { originRequestId, regionId, ...(draftScene && { preparedSceneIsDraft: true }) }),
+        { originRequestId, regionId, selection: imageSelection, ...(draftScene && { preparedSceneIsDraft: true }) }),
   });
 
   useLayoutEffect(() => {
@@ -611,6 +658,7 @@ function StudioSession(props: StudioSessionProps) {
     void runChat(intent, undefined, () => {
       if (attachments) materials.consumeAttachments(attachments);
       setMessage('');
+      setPolishOverride(null);
       setTarget(null);
       setPicker(null);
     });
@@ -631,6 +679,7 @@ function StudioSession(props: StudioSessionProps) {
       pendingCaret.current = mention.start;
       setMessage(current => current.slice(0, mention.start) + current.slice(mention.end));
     }
+    setPolishOverride(null);
     setTarget({ target: option.target, label: option.label });
     setPicker(null);
     setError('');
@@ -638,7 +687,7 @@ function StudioSession(props: StudioSessionProps) {
   };
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (shortcutsOpen || composing.current || isCompositionShortcutEvent(event.nativeEvent)) return;
     if (picker) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -658,9 +707,9 @@ function StudioSession(props: StudioSessionProps) {
       }
       if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Tab'].includes(event.key)) setPicker(null);
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (!picker && matchesShortcut(shortcuts, 'sendMessage', event.nativeEvent)) {
       event.preventDefault();
-      sendButton.current?.click();
+      if (!event.repeat) sendButton.current?.click();
     }
   };
 
@@ -673,18 +722,19 @@ function StudioSession(props: StudioSessionProps) {
 
   const resultAction = (turn: StudioTurn): StudioResultAction | undefined => {
     if (turn.status !== 'replied' && turn.status !== 'applied' && turn.status !== 'review') return;
+    if (turn.archiveInterrupted && turn.status !== 'applied' && !turn.illustrationOutcome?.applied) return;
     if (turn.status === 'review' && chat.proposal?.turnId === turn.id) {
       return { label: t('studio.previewPages'), kind: 'proposal' };
     }
-    if (turn.styleDesign && !turn.styleDesign.decision) {
+    if (!turn.restored && turn.styleDesign && !turn.styleDesign.decision) {
       return { label: t('studio.viewStyleDesign'), kind: 'style', candidateId: turn.id };
     }
-    if (turn.characterDesign && !turn.characterDesign.decision) {
+    if (!turn.restored && turn.characterDesign && !turn.characterDesign.decision) {
       const id = turn.target?.kind === 'character' ? turn.target.id : undefined;
       return { label: t('studio.viewTarget', { name: turn.characterDesign.name }), kind: 'characters', id, candidateId: turn.id };
     }
     if (turn.characterExtraction) return { label: t('studio.viewCharacters'), kind: 'characters' };
-    const resultTarget = turn.revealTarget ?? turn.target ?? (turn.illustrationPageId
+    const resultTarget = turn.revealTarget ?? turn.target ?? (turn.styleDesign?.decision === 'adopted' ? { kind: 'style' as const } : undefined) ?? (turn.illustrationPageId
       ? { kind: 'page' as const, id: turn.illustrationPageId } : undefined);
     const label = resultTarget && targetLabel(resultTarget);
     if (!resultTarget || !label || (studioTargetPageId(resultTarget) && context.language !== turn.language)) return;
@@ -716,6 +766,11 @@ function StudioSession(props: StudioSessionProps) {
     && (turn.requestRevision !== undefined && turn.requestRevision !== context.lastModified
       || Boolean(turn.intent.pageFeedback?.candidateImage && !turn.intent.pageFeedback.isCandidateCurrent?.()));
   const retryLabel = (turn: StudioTurn) => needsLatestFeedback(turn) ? t('studio.retryLatestPage') : undefined;
+  const retryTurn = (turn: StudioTurn) => {
+    const intent = turn.restored ? { ...turn.intent, pageFeedback: pageFeedbackHint(turn.intent.message,
+      turn.requestPageId ?? undefined, undefined, turn.intent.attachments, turn.requestRegionId ?? undefined) } : turn.intent;
+    void runChat(intent, turn);
+  };
 
   const reopenClarification = (turn: StudioTurn) => {
     if (!canAnswerClarification || turn.id !== latestClarification?.id) return;
@@ -725,12 +780,42 @@ function StudioSession(props: StudioSessionProps) {
     setClarificationFocus(current => ({ id: turn.id, request: (current?.request ?? 0) + 1 }));
   };
 
-  const newConversation = () => {
-    if (!canNewConversation || !window.confirm(t('studio.newConversationConfirm'))) return;
-    if (chat.newConversation()) {
+  const confirmDraftChange = () => !(message.trim() || target || attachedSource || materials.attachments.length)
+    || window.confirm(t('studio.switchConversationDraftConfirm'));
+
+  const displayedConversation = useRef<string | null>(null);
+  const conversationId = chat.archive?.summary?.id;
+  useLayoutEffect(() => {
+    const id = conversationId;
+    if (!id || id === displayedConversation.current) return;
+    const previous = displayedConversation.current;
+    displayedConversation.current = id;
+    if (previous) {
       historyScroll.current = { top: 0, follow: true, visible: true };
+      openDrawer('history');
+      setMessage('');
+      setPolishOverride(null);
+      setTarget(null);
+      setPicker(null);
+      setDismissedClarification(null);
+      setClarificationFocus(null);
+      pendingReveal.current = null;
+      materials.consumeAttachments([...materials.attachments]);
+      materials.detachSource();
+      for (const job of queue.jobs) queue.dismiss(job);
       setError('');
     }
+  }, [conversationId, materials, openDrawer, queue, setPicker]);
+
+  const newConversation = () => {
+    if (canNewConversation && confirmDraftChange()) void chat.newConversation();
+  };
+  const selectConversation = (id: string) => {
+    if (canNewConversation && confirmDraftChange()) void chat.openConversation(id);
+  };
+  const retryConversation = () => {
+    if (chat.archive?.loadError && chat.archive.summary && !chat.archive.saveError && !confirmDraftChange()) return;
+    void chat.retryArchive();
   };
 
   const addDraftMaterial = (operation: () => Promise<unknown>) => {
@@ -789,12 +874,8 @@ function StudioSession(props: StudioSessionProps) {
         {paneHeading && <header className="studio-pane-heading">
           <h3>{paneHeading}</h3>
         </header>}
-        {activeDrawer === 'history' && lastTurn && <div className="studio-history-actions">
-          <button type="button" className="studio-rail-button" data-studio-new-conversation disabled={!canNewConversation}
-            title={t(canNewConversation ? 'studio.newConversation' : 'studio.newConversationBlocked')} onClick={newConversation}>
-            <Plus size={14} aria-hidden="true" />{t('studio.newConversation')}
-          </button>
-        </div>}
+        {activeDrawer === 'history' && chat.archive && <StudioConversationHistory archive={chat.archive} canChange={canNewConversation}
+          create={newConversation} select={selectConversation} retry={retryConversation} />}
         <div className={`studio-drawer-body${activeDrawer === 'proposal' ? ' studio-drawer-body--proposal'
           : activeDrawer === 'script' ? ' studio-drawer-body--script' : ''}`} ref={drawerBody}
           onScroll={({ currentTarget }) => {
@@ -812,7 +893,7 @@ function StudioSession(props: StudioSessionProps) {
           <div className="studio-script-panel" data-studio-script-panel hidden={activeDrawer !== 'script'}>
             <div className="studio-actions studio-script-actions">
               {props.enabled && <button type="button" className="studio-button studio-button--primary" data-studio-polish-script
-                disabled={!ready || !actualScript.trim()} onClick={() => focusPrompt({ kind: 'script' }, t('studio.polishScriptPrompt'))}>
+                disabled={!actualScript.trim()} onClick={() => focusPrompt({ kind: 'script' }, t('studio.polishScriptPrompt'), undefined, true)}>
                 <Sparkles size={14} aria-hidden="true" />{t('studio.polishScriptInChat')}
               </button>}
               <button type="button" className="studio-button" data-studio-open-manuscript onClick={() => openDrawer('source', 'manuscript')}>
@@ -826,7 +907,7 @@ function StudioSession(props: StudioSessionProps) {
             {props.scriptPanel}
           </div>
           <div hidden={activeDrawer !== 'style'}>
-            <StudioStylePanel style={context.style} references={references} materials={materials} ready={ready}
+            <StudioStylePanel assets={assets} style={context.style} references={references} materials={materials} ready={ready}
               requestDesign={() => focusPrompt({ kind: 'style' }, t('studio.generateStylePrompt'))}
               usePageArt={canAttachPageArt && currentPage ? () => focusPrompt({ kind: 'style' },
                 t('studio.usePageStylePrompt', { page: describeStudioPage(t, currentPage) })) : undefined}
@@ -834,7 +915,7 @@ function StudioSession(props: StudioSessionProps) {
               save={(style, base) => getProps().context().style === base && applyLocal({ type: 'style', style })} />
           </div>
           <div hidden={activeDrawer !== 'characters'}>
-            <StudioCharactersPanel characters={characters} active={panelActive && activeDrawer === 'characters'} materials={materials}
+            <StudioCharactersPanel assets={assets} characters={characters} active={panelActive && activeDrawer === 'characters'} materials={materials}
               candidates={chat.characterDesign.candidates} adopt={chat.characterDesign.adopt} discard={chat.characterDesign.discard}
               canExtract={ready && Boolean(page?.hasImage)} canDesign={ready} requestDesign={requestCharacterDesign}
               save={next => applyLocal({ type: 'materials', characters: next }, project.last_modified)} />
@@ -847,21 +928,23 @@ function StudioSession(props: StudioSessionProps) {
               save={(pageId, field, value, base) => getProps().context().pages.find(page => page.id === pageId)?.[field] === base
                 && applyLocal({ type: 'edit', pageId, [field]: value })}>
               {page && (page.composed || pageJobs.some(job => job.region) ? page.regions?.filter(region => region.kind === 'image').map(region =>
-                <PageIllustrations key={region.id} page={page} region={region} artwork={region.source}
+                <PageIllustrations key={region.id} assets={assets} page={page} region={region} artwork={region.source}
+                  {...manualArtworkActions(page.id, page.composed ? region.id : undefined)}
                   jobs={pageJobs.filter(job => job.region?.id === region.id)}
-                  queue={queue} ready={ready} busy={regionBusy(region.id)} selectedBaseId={baseJob?.id}
+                  queue={queue} ready={drawingReady} busy={regionBusy(region.id)} selectedBaseId={baseJob?.id}
                   focusFeedback={(base, draft) => choosePageBasis(page, base, region, draft)}
                   draw={(base, draft) => drawPage(base, region.id, draft)}
                   saveScene={(value, base) => saveRegion(page.id, region.id, 'scene', value, base)}
                   selectRegion={() => props.onSelectRegion?.(page.id, region.id)} />)
-              : <PageIllustrations page={page} artwork={artwork} jobs={pageJobs}
-                queue={queue} ready={ready} busy={regionBusy()} selectedBaseId={baseJob?.id}
+              : <PageIllustrations assets={assets} page={page} artwork={artwork} jobs={pageJobs}
+                {...manualArtworkActions(page.id)}
+                queue={queue} ready={drawingReady} busy={regionBusy()} selectedBaseId={baseJob?.id}
                 focusFeedback={base => choosePageBasis(page, base)} draw={base => drawPage(base)} />)}
             </StudioStoryboardPanel>
             <UnavailableIllustrations jobs={unavailableJobs} queue={queue} language={context.language} />
           </div>
-          {activeDrawer === 'history' && <StudioHistory turns={chat.turns} phase={chat.phase} canRespond={ready && !chat.phase && !materials.loading}
-            retry={turn => { void runChat(turn.intent, turn); }} retryLabel={retryLabel} action={resultAction} targetLabel={targetLabel}
+          {activeDrawer === 'history' && <StudioHistory assets={assets} turns={chat.turns} phase={chat.phase} canRespond={props.enabled && chat.conversationReady && !chat.phase && !materials.loading}
+            retry={retryTurn} retryLabel={retryLabel} action={resultAction} targetLabel={targetLabel}
             attachmentNames={materials.referenceNames} reuseAttachment={materials.reuseAttachment}
             open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
             clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
@@ -880,6 +963,12 @@ function StudioSession(props: StudioSessionProps) {
       </div>
 
       <div className="studio-composer-area">
+        {activeDrawer !== 'history' && chat.archive && (chat.archive.loadError || chat.archive.saveError || chat.archive.migrationWarning) && <div className="studio-notice" role="alert"
+          data-studio-conversation-error>
+          <span>{chat.archive.loadError || chat.archive.saveError ? t(chat.archive.loadError ? 'studio.loadConversationFailed' : 'studio.saveConversationFailed',
+            { error: localizeAppError(chat.archive.loadError || chat.archive.saveError) }) : localizeAppError(chat.archive.migrationWarning)}</span>
+          <button type="button" className="studio-button" onClick={() => openDrawer('history')}>{t('studio.history')}</button>
+        </div>}
         {(error || materials.error) && <div className="studio-notice" role="alert">
           <span>{error || materials.error}</span>
           <button type="button" className="studio-icon-button" aria-label={t('studio.dismiss')} onClick={() => { setError(''); materials.dismissError(); }}><X size={14} /></button>
@@ -887,17 +976,17 @@ function StudioSession(props: StudioSessionProps) {
         {materials.loading && <p className="studio-live-status" role="status">{t('studio.importing')}</p>}
         {props.enabled ? (
           <>
-            {Boolean(models.error) && <div className="studio-notice" role="alert"><span>{t('studio.modelFailed', { error: localizeAppError(models.error) })}</span>
-              <button type="button" className="studio-button" onClick={models.retry}>{t('studio.retry')}</button></div>}
-            {!models.loading && !models.error && !models.catalog.length && <div className="studio-passive"><p>{t('studio.unavailable')}</p>
-              <button data-studio-connect type="button" className="studio-button" onClick={props.onSettings}><Settings2 size={15} />{t('studio.settings')}</button></div>}
+            {!modelReady && !providerCatalog.loading && <div className="studio-notice" role="status"><span>{providerCatalog.error
+              ? t('studio.modelFailed', { provider: t(`ai.runtimeNames.${provider}`), error: localizeAppError(providerCatalog.error) })
+              : t('studio.modelUnavailable', { model: studioModelName(models.catalog, selection) || t(`ai.runtimeNames.${provider}`) })}</span>
+              <button type="button" data-studio-connect className="studio-button" onClick={props.onSettings}>{t('studio.settings')}</button></div>}
             {activeDrawer !== 'history' && !chat.phase && lastTurn && <StudioRecentResult turn={lastTurn} action={resultAction(lastTurn)}
-              canRespond={ready && !materials.loading} retry={turn => { void runChat(turn.intent, turn); }} retryLabel={retryLabel} targetLabel={targetLabel}
+              canRespond={props.enabled && chat.conversationReady && !materials.loading} retry={retryTurn} retryLabel={retryLabel} targetLabel={targetLabel}
               open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
               clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
               language={context.language} />}
             <form className="studio-composer" onSubmit={submit}>
-              <StudioComposerMaterials source={sourceChip} attachments={materials.attachments} materials={materials}
+              <StudioComposerMaterials assets={assets} source={sourceChip} attachments={materials.attachments} materials={materials}
                 viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
               <div className="studio-composer-target" data-studio-feedback-target={feedback ? '' : undefined}>
                 <div className="studio-target-chip" data-pinned={Boolean(target)}>
@@ -941,7 +1030,7 @@ function StudioSession(props: StudioSessionProps) {
                   aria-activedescendant={highlighted >= 0 ? `${studioId}-targets-${highlighted}` : undefined}
                   aria-describedby={[((!target && currentPage) || feedback) ? `${studioId}-composer-context` : '',
                     targetWarning ? `${studioId}-target-warning` : ''].filter(Boolean).join(' ') || undefined}
-                  aria-keyshortcuts="Meta+K Control+K" maxLength={composerLimit} placeholder={composerPlaceholder} />
+                  aria-keyshortcuts={shortcutAria(shortcuts, 'focusConversation')} maxLength={composerLimit} placeholder={composerPlaceholder} />
               </div>
               {picker && <StudioTargetPicker id={`${studioId}-targets`} options={matches} highlighted={highlighted} select={pickTarget}
                 highlight={index => setPicker(current => current && current.highlighted !== index ? { ...current, highlighted: index } : current)} />}
@@ -950,7 +1039,7 @@ function StudioSession(props: StudioSessionProps) {
                 data-studio-character-design-phase={chat.phase === 'drawing-character' ? 'drawing' : undefined}
                 data-studio-style-design-phase={chat.phase === 'drawing-style' ? 'drawing' : undefined}>
                 <span className="studio-live-status" role="status"><span className="studio-spinner" aria-hidden="true" />
-                  {t(studioChatProgressKey(chat.phase), { name: currentTurn?.characterDesign?.name ?? '' })}</span>
+                  {t(studioChatProgressKey(chat.phase), { name: currentTurn?.characterDesign?.name ?? '', provider: currentTurn?.selection?.provider === 'agy' ? currentTurn.modelLabel || currentTurn.selection.model : t('studio.codex') })}</span>
                 {currentTurn && <StudioElapsedTime key={currentTurn.id} startedAt={currentTurn.startedAt} />}
               </div>}
               <div className="studio-composer-footer">
@@ -979,10 +1068,12 @@ function StudioSession(props: StudioSessionProps) {
                     </div>}
                   </div>
                 </div>
-                <StudioModelPicker models={models} panelActive={panelActive} onOpen={() => { setPicker(null); setAttachmentMenu(false); }} />
+                <StudioModelPicker models={models} selection={selection} panelActive={panelActive} completedTurn={completedQuotaTurn}
+                  onSelectionChange={() => setPolishOverride(null)} onOpen={() => { setPicker(null); setAttachmentMenu(false); }} />
                 {chat.phase ? <button type="button" className="studio-send" onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>
                   : <button ref={sendButton} type="submit" className="studio-send"
-                    data-studio-refinement-submit={feedback ? '' : undefined} disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
+                    data-studio-refinement-submit={feedback ? '' : undefined} disabled={!canSend} aria-label={sendLabel}
+                    aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')} title={shortcutTitle(sendLabel, shortcuts, 'sendMessage')}>
                     <ArrowUp size={19} aria-hidden="true" />
                   </button>}
               </div>
@@ -990,7 +1081,7 @@ function StudioSession(props: StudioSessionProps) {
           </>
         ) : (
           <>
-            <StudioComposerMaterials source={sourceChip} attachments={materials.attachments} materials={materials}
+            <StudioComposerMaterials assets={assets} source={sourceChip} attachments={materials.attachments} materials={materials}
               viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
             <div className="studio-actions">
               <button data-studio-connect type="button" className="studio-button" onClick={props.onSettings}><Settings2 size={15} />{t('studio.enable')}</button>

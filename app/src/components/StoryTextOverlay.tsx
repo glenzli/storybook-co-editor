@@ -61,11 +61,13 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
         : <rect x={layout.backdrop.x} y={layout.backdrop.y} width={layout.backdrop.width} height={layout.backdrop.height}
           rx={layout.backdrop.radius} fill={layout.backdrop.color} />)}
       <g fontFamily={layout.fontFamilyStack} fontWeight={layout.fontWeight} fontSize={layout.fontSize}
-        textAnchor={textAnchor} dominantBaseline="text-after-edge" strokeLinejoin="round">
+        textAnchor={textAnchor} strokeLinejoin="round">
         {layout.shadow && layout.lines.map((line, index) => <text key={`h${index}`} x={line.x} y={line.y}
+          dominantBaseline="text-after-edge"
           fill="none" stroke={layout.shadow!.color} strokeWidth={layout.shadow!.spread * 2}
           style={{ whiteSpace: 'pre', filter: `drop-shadow(0px 0px ${layout.shadow!.blur / 2}px ${layout.shadow!.color})` }}>{line.text}</text>)}
         {layout.lines.map((line, index) => <text key={index} x={line.x} y={line.y}
+          dominantBaseline="text-after-edge"
           fill={layout.color} stroke={layout.stroke?.color || 'none'} strokeWidth={layout.stroke?.width || 0}
           paintOrder="stroke fill" style={{ whiteSpace: 'pre' }}>{line.text}</text>)}
       </g>

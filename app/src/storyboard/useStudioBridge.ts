@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getProjectLanguageTags } from '../project/languages';
 import type { ProjectInfo, ProjectState } from '../project/model';
+import type { WorkspaceAssets } from '../project/instance';
 import { requiresPageComposition } from '../project/pageComposition';
 import { getStoryboard, isStoryboardReferenceFilename, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { isStudioCharacterBox, parseLocalStudioActions, requireStudioLanguage,
@@ -14,6 +15,7 @@ const CHARACTER_REFERENCE_DEADLINE_MS = 7_000;
 
 export interface BridgeHost {
   workspaceId: string | null;
+  assets: WorkspaceAssets;
   language: string;
   systemFonts?: readonly string[];
   getProjectSnapshot: () => ProjectInfo | null;
@@ -37,7 +39,8 @@ export interface EditorRequest extends Partial<Pick<StudioToolRequest, 'plan' | 
 
 function requireOpenProject(host: BridgeHost, workspaceId?: string, revision?: string) {
   const snapshot = host.getProjectSnapshot();
-  if (!snapshot || snapshot.workspace_id !== host.workspaceId || snapshot.workspace_id !== (workspaceId ?? host.workspaceId)) {
+  if (!snapshot || snapshot.workspace_id !== host.workspaceId || snapshot.workspace_id !== host.assets.workspaceId
+    || snapshot.workspace_id !== (workspaceId ?? host.workspaceId)) {
     throw new Error('PROJECT_WORKSPACE_CHANGED');
   }
   if (revision !== undefined && snapshot.state.last_modified !== revision) throw new Error('STALE_PROJECT_STATE');
@@ -74,7 +77,8 @@ export async function extractWorkspaceCharacterReferences(
 ): Promise<(string | undefined)[]> {
   signal?.throwIfAborted();
   if (!expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
-  const { snapshot, language } = requireOpenProject(getHost(), workspaceId, expectedLastModified);
+  const captured = getHost();
+  const { snapshot, language } = requireOpenProject(captured, workspaceId, expectedLastModified);
   const index = getStoryboard(snapshot.state).page_ids.indexOf(pageId);
   const image = snapshot.state.visible_images[index];
   if ((cropSource !== 'preview' && cropSource !== 'artwork') || !image || image.startsWith('blank://')
@@ -99,7 +103,7 @@ export async function extractWorkspaceCharacterReferences(
   const references = Array<string | undefined>(boxes.length).fill(undefined);
   let card = 0;
   try {
-    for await (const dataUrl of renderCharacterReferenceCrops(snapshot, language, pageId, boxes, controller.signal, cropSource)) {
+    for await (const dataUrl of renderCharacterReferenceCrops(snapshot, language, pageId, boxes, captured.assets.image, controller.signal, cropSource)) {
       verifyPage();
       controller.signal.throwIfAborted();
       if (dataUrl) {
@@ -186,7 +190,7 @@ export function bindStudioEditorRequests(getHost: () => BridgeHost, getTools: ()
         const id = request.pageId ?? current.getSelectedPageId(snapshot.state);
         if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
         return withDeadline(request, async signal => {
-          const dataUrl = await previewWorkspacePage(snapshot, language, id, signal);
+          const dataUrl = await previewWorkspacePage(snapshot, language, id, current.assets.image, signal);
           signal.throwIfAborted();
           requireLiveRequest(request);
           const live = requireOpenProject(getHost(), request.workspaceId, request.expectedLastModified);
@@ -241,7 +245,7 @@ export function useStudioBridge(host: BridgeHost) {
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined);
     const id = pageId ?? current.getSelectedPageId(snapshot.state);
     if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
-    const result = await previewWorkspacePage(snapshot, language, id, signal);
+    const result = await previewWorkspacePage(snapshot, language, id, current.assets.image, signal);
     const live = requireOpenProject(latest.current, snapshot.workspace_id, snapshot.state.last_modified);
     if (live.language !== language) throw new Error('STALE_PROJECT_STATE');
     return result;

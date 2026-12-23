@@ -12,6 +12,7 @@ import {
 import type { ProjectState, TextAlignment } from '../project/model';
 import { normalizeStoryTextLineHeight, normalizeTextAlignment } from '../story/textLayout';
 import { buildPublishedTextLayers } from './export';
+import { buildExportPages } from '../utils/exportPages';
 import { createAdaptiveWashPath, createSoftWashPath, effectsFromLegacyMode, effectsFromMode } from '../text-design/effects';
 
 describe('publication text layout', () => {
@@ -258,6 +259,118 @@ describe('publication text layout', () => {
       'for breakfast.',
     ]);
     expect(lines.join(' ')).toBe(caption);
+  });
+
+  it.each([
+    { caption: 'and—munch, munch!—yummy breakfast is here!', width: 110, lines: ['and—munch,', 'munch!—', 'yummy', 'breakfast', 'is here!'] },
+    { caption: 'longer—word', width: 60, lines: ['longer', '—word'] },
+    { caption: 'longer–word', width: 60, lines: ['longer', '–word'] },
+    { caption: '甲——乙', width: 20, lines: ['甲', '——', '乙'] },
+    { caption: 'a—–b', width: 20, lines: ['a', '—–', 'b'] },
+    { caption: 'well-known', width: 50, lines: ['well-', 'known'] },
+    { caption: 'well‐known', width: 50, lines: ['well‐', 'known'] },
+    { caption: 'A well‑known dog', width: 100, lines: ['A', 'well‑known', 'dog'] },
+    { caption: 'go two\u00a0days', width: 80, lines: ['go', 'two\u00a0days'] },
+    { caption: 'go two\u202fdays', width: 80, lines: ['go', 'two\u202fdays'] },
+    { caption: "I don't know", width: 50, lines: ['I', "don't", 'know'] },
+    { caption: 'I don’t know', width: 50, lines: ['I', 'don’t', 'know'] },
+  ])('preserves natural word and punctuation boundaries in $caption', ({ caption, width, lines }) => {
+    const { layout } = layoutCaption(caption, width);
+    expect(layout.lines.map(line => line.text)).toEqual(lines);
+    expect(layout.sourceText).toBe(caption);
+  });
+
+  it('publishes exactly the adaptive whole-word lines measured by the editor in explicit regions', () => {
+    const { page } = layoutCaption('and—munch, munch!—yummy breakfast is here!', 1024, 90);
+    page.height = 800;
+    const layer = page.textLayers[0];
+    layer.rect = { x: .05, y: .1, width: .26, height: .8 };
+    layer.fontSize = 42;
+    layer.readabilityMode = 'none';
+    const measurement = {
+      font: '', save: vi.fn(), restore: vi.fn(),
+      measureText(text: string) { return { width: Array.from(text).length * Number(this.font.match(/([\d.]+)px/)?.[1] ?? 20) / 2 }; },
+    };
+    const context = measurement as unknown as CanvasRenderingContext2D;
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    try {
+      const [editor] = layoutStoryPageText(context, page);
+      const [published] = buildPublishedTextLayers(page);
+      expect(published.lines.map(line => line.text)).toEqual(['and—munch,', 'munch!—', 'yummy', 'breakfast', 'is here!']);
+      expect(published.lines.map(line => line.text)).toEqual(editor.lines.map(line => line.text));
+      expect(published.style.fontSize).toBe(editor.fontSize);
+      layer.text = 'Supercalifragilisticexpialidocious';
+      layer.rect = { ...layer.rect, width: .18 };
+      const [longEditor] = layoutStoryPageText(context, page);
+      const [longPublished] = buildPublishedTextLayers(page);
+      expect(longPublished.lines.map(line => line.text)).toEqual([layer.text]);
+      expect(longPublished.style.fontSize).toBe(longEditor.fontSize);
+      expect(longPublished.style.fontSize).toBeLessThan(42);
+      layer.rect = { ...layer.rect, width: .01 };
+      expect(() => buildPublishedTextLayers(page)).toThrow('PUBLICATION_TEXT_REGION_TOO_SMALL');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('freezes the actual automatic clip, top-anchored baselines and whole text for publication, and omits hidden content', () => {
+    const { page } = layoutCaption('and—munch, munch!—yummy breakfast is here!', 1024, 90);
+    page.height = 800;
+    const layer = page.textLayers[0];
+    layer.rect = { x: .12, y: .15, width: .28, height: .02 };
+    layer.autoHeight = true;
+    layer.fontSize = 42;
+    layer.lineHeightFactor = 1;
+    layer.readabilityMode = 'none';
+    const measurement = {
+      font: '', save: vi.fn(), restore: vi.fn(),
+      measureText(text: string) {
+        const size = Number(this.font.match(/([\d.]+)px/)?.[1] ?? 20);
+        return { width: Array.from(text).length * size / 2, fontBoundingBoxAscent: size * 60 / 42,
+          actualBoundingBoxDescent: size * 5 / 42 };
+      },
+    };
+    const context = measurement as unknown as CanvasRenderingContext2D;
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    try {
+      const [editor] = layoutStoryPageText(context, page);
+      const [published] = buildPublishedTextLayers(page);
+      expect(editor.fontSize).toBe(42);
+      expect(editor.region!.height).toBeGreaterThan(layer.rect.height * page.height);
+      expect(editor.lines[0].y - 60).toBeGreaterThan(editor.region!.y);
+      expect(editor.lines[editor.lines.length - 1].y + 5).toBeLessThan(editor.region!.y + editor.region!.height);
+      expect(published.clip).toEqual(editor.region);
+      expect(published.lines).toEqual(editor.lines.map(({ text, x, y }) => ({ text, x, y })));
+      expect(published.style.fontSize).toBe(editor.fontSize);
+      expect(published.text).toBe(layer.text);
+      const hidden = { ...page, textLayers: [], hiddenTextLayers: page.textLayers };
+      expect(buildPublishedTextLayers(hidden)).toEqual([]);
+      layer.rect = { ...layer.rect, y: .99, height: .01 };
+      layer.text = 'Many lines.\n'.repeat(50);
+      expect(() => buildPublishedTextLayers(page)).toThrow('PUBLICATION_TEXT_REGION_TOO_SMALL');
+      expect(buildPublishedTextLayers(hidden)).toEqual([]); // hidden overflow is never published
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('omits hidden page captions and bylines from both print and electronic story projections, retaining their artwork', () => {
+    const project: ProjectState = {
+      project_name: 'Hidden publication fixture', last_modified: 'revision', canvas_width: 1024, canvas_height: 800,
+      visible_images: ['cover.png', 'page.png', 'next.png'], trashed_images: [],
+      global_script: '[Cover]\nCover text\n[Author]\nByline\n[1]\nHidden caption\n[2]\nVisible caption',
+      page_settings: { '0': { hide_text: true }, '1': { hide_text: true } },
+    };
+    for (const mode of ['print', 'electronic'] as const) {
+      const stories = buildExportPages(project, project.visible_images, mode).flatMap(page => page.kind === 'story' ? [page.story] : []);
+      expect(stories.map(story => story.image.source)).toEqual(project.visible_images);
+      expect(stories[0].textLayers).toEqual([]);
+      expect(stories[1].textLayers).toEqual([]);
+      expect(stories[2].textLayers[0].text).toBe('Visible caption');
+      expect(stories[0].hiddenTextLayers?.map(layer => layer.text)).toEqual(['Cover text', 'Byline']);
+      expect(stories[1].hiddenTextLayers?.[0].text).toBe('Hidden caption');
+    }
+    expect(project.global_script).toContain('Hidden caption');
   });
 
   it('retains explicit breaks and spacing on lines with room for it', () => {

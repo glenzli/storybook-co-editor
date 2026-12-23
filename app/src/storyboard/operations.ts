@@ -1,9 +1,9 @@
-import { changePageCollection, replacePageArtwork } from '../editor/pageCollection';
+import { changePageCollection, clearPageArtwork, pageHasArtwork, replacePageArtwork, setStoryPageBlank } from '../editor/pageCollection';
 import { getProjectLanguage, getProjectLanguageTags, updateProjectLanguage } from '../project/languages';
 import type { ImageAdjustments, PageTextOverride, ProjectLanguage, ProjectState, TextSettings } from '../project/model';
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionTextStyle,
   requiresPageComposition, setPageLayout } from '../project/pageComposition';
-import { canRepaginatePlaceholder, isPagePrintOnly } from '../project/pageSettings';
+import { canRepaginatePlaceholder, isBackCoverPage, isPagePrintOnly, isPageTextHidden, setPageTextHidden } from '../project/pageSettings';
 import { getStoryboard, newStoryPageId, storyPlaceholder } from '../project/storyboard';
 import { getStoryPageRole, hasStoryTitle, parseStoryScript, replaceStoryAuthorText, replaceStoryPageText } from '../story/script';
 import { effectsFromLegacyMode, effectsFromMode, normalizeEffects, normalizeTextReadabilityStrength, resolveTextReadabilityMode } from '../text-design/effects';
@@ -27,7 +27,7 @@ function paginate(state: ProjectState, language: string, action: PagePlan, allow
   if (getProjectLanguageTags(state).length !== 1 || (state.visible_images.length > 0 && (!allowRepagination
       || state.visible_images.some((image, index) => {
         const role = getStoryPageRole(index, previous.hasTitle);
-        return !canRepaginatePlaceholder(image, role, isPagePrintOnly(state, index))
+        return isBackCoverPage(state, index) || !canRepaginatePlaceholder(image, role, isPagePrintOnly(state, index))
           || requiresPageComposition(state, getStoryboard(state).page_ids[index], language);
       })))) {
     throw new Error('STUDIO_PAGINATION_WOULD_REPLACE_PAGES');
@@ -142,6 +142,10 @@ function imageStyleEdit(action: PageEdit): ImageAdjustments {
 
 function editPage(state: ProjectState, language: string, index: number, action: PageEdit, fontOptions: readonly StudioFontOption[]): ProjectState {
   parseStudioActions([action]);
+  if (action.clearContent) {
+    const updates = action.clearContent === 'artwork' ? clearPageArtwork(state, index) : setStoryPageBlank(state, index);
+    return Object.keys(updates).length ? { ...state, ...updates } : state;
+  }
   if (Math.abs(action.offsetX ?? 0) > (state.canvas_width || 1024)
       || Math.abs(action.offsetY ?? 0) > (state.canvas_height || 1024)) {
     throw new Error('STUDIO_OFFSET_OUT_OF_BOUNDS');
@@ -153,7 +157,7 @@ function editPage(state: ProjectState, language: string, index: number, action: 
   if (!isStudioPageEditScopeAllowed(action, role)) throw new Error('STUDIO_INVALID_ACTION');
   if (requiresPageComposition(state, action.pageId, language) && (action.resetImage
       || Object.keys(imageStyleEdit(action)).length || action.typographyScope !== 'bodyDefault'
-      && Object.keys(action).some(key => !['type', 'pageId', 'text', 'scene', 'textLayer', 'typographyScope'].includes(key)))) {
+      && Object.keys(action).some(key => !['type', 'pageId', 'text', 'scene', 'textLayer', 'typographyScope', 'hideText'].includes(key)))) {
     throw new Error('STUDIO_REGION_REQUIRED');
   }
   const frontKey = role === 'cover' ? action.textLayer === 'author' ? 'author_text_settings' : 'cover_text_settings'
@@ -184,6 +188,9 @@ function editPage(state: ProjectState, language: string, index: number, action: 
     }
   }
   if (Object.keys(languageUpdates).length > 0) Object.assign(next, updateProjectLanguage(state, language, languageUpdates));
+  if (action.hideText !== undefined && action.hideText !== isPageTextHidden(state, index)) {
+    next.page_settings = setPageTextHidden(state.page_settings, index, action.hideText);
+  }
 
   const imageChanges = imageStyleEdit(action);
   if (action.resetImage && state.image_adjustments?.[key]) {
@@ -207,7 +214,8 @@ function editRegions(state: ProjectState, language: string, action: Extract<Stud
   // and typography inherited from earlier edits are validated against their effective state.
   let draft = state;
   for (const edit of action.edits) {
-    let updated = { ...draft, ...applyPageRegionEdits(draft, action.pageId, language, [edit]) };
+    const changes = applyPageRegionEdits(draft, action.pageId, language, [edit]);
+    let updated = Object.keys(changes).length ? { ...draft, ...changes } : draft;
     if (edit.style) {
       const region = getPageComposition(updated, action.pageId, language)?.text_regions.find(item => item.id === edit.id);
       if (!region) throw new Error('STUDIO_REGION_MISSING');
@@ -249,6 +257,8 @@ export function applyStudioBatch(
   let selectedRegionId: string | undefined;
   const illustrations: IllustrationRequest[] = [];
   const queuedIds = new Set<string>();
+  const clearedPages = new Set<string>();
+  const clearedRegions = new Set<string>();
   for (const action of actions) {
     const board = getStoryboard(state);
     if (action.type === 'style') {
@@ -306,9 +316,17 @@ export function applyStudioBatch(
         selectedPageId = action.pageId;
         selectedRegionId = action.regionId;
       }
-      else if (action.type === 'edit') state = editPage(state, language, index, action, fontOptions);
-      else if (action.type === 'layout') state = { ...state, ...setPageLayout(state, action.pageId, action.preset) };
-      else if (action.type === 'regions') state = editRegions(state, language, action, fontOptions);
+      else if (action.type === 'edit') {
+        state = editPage(state, language, index, action, fontOptions);
+        if (action.clearContent) clearedPages.add(action.pageId);
+      }
+      else if (action.type === 'layout') state = { ...state, ...setPageLayout(state, action.pageId, action.preset, action.keepImageRegionId) };
+      else if (action.type === 'regions') {
+        state = editRegions(state, language, action, fontOptions);
+        for (const edit of action.edits) {
+          if (edit.clear_artwork) clearedRegions.add(`${action.pageId}/${edit.id}`);
+        }
+      }
       else if (action.type === 'artwork') {
         if (requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
         state = { ...state, ...replacePageArtwork(state, index, action.filename) };
@@ -331,12 +349,17 @@ export function applyStudioBatch(
   }
   if (illustrations.some(action => !resultIds.includes(action.pageId))) throw new Error('STUDIO_PAGE_MISSING');
   for (const action of illustrations) {
+    if (action.candidateId && (clearedPages.has(action.pageId)
+        || (action.regionId && clearedRegions.has(`${action.pageId}/${action.regionId}`)))) {
+      throw new Error('STUDIO_INVALID_ACTION');
+    }
     if (action.regionId !== undefined) {
       const region = getPageComposition(state, action.pageId, language)?.image_regions.find(item => item.id === action.regionId);
       if (!region) throw new Error('STUDIO_REGION_MISSING');
       if (region.source && action.review === false) throw new Error('STUDIO_INVALID_ACTION');
-    } else if (requiresPageComposition(state, action.pageId, language)) {
-      throw new Error('STUDIO_REGION_REQUIRED');
+    } else {
+      if (requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
+      if (action.review === false && pageHasArtwork(state, resultIds.indexOf(action.pageId))) throw new Error('STUDIO_INVALID_ACTION');
     }
   }
   if (illustrations.length > 1 && (illustrations.some(action => action.pageId !== illustrations[0].pageId)

@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../../project/instance';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +12,7 @@ import { getStudioImageRegion, type StudioDockProps, type StudioTarget, type Stu
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
 import { parseStoryScript } from '../../story/script';
+import { polishDraftSelection, type CodexStudioSelection, type StudioModelSelection } from './studioModels';
 import { useStudioChat, type StudioIntent, type StudioTurn } from './useStudioChat';
 import { applyStudioStyleDesign, drawStudioStyleDesign } from './useStudioStyleDesign';
 
@@ -41,7 +43,8 @@ const roleTarget = { kind: 'character', id: character.id } as const;
 const selection = { model: 'gpt-6.2-sol', effort: 'max' };
 const response = { threadId: 'thread-lantern', reply: '', actions: [] };
 
-function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Parameters<typeof useStudioChat>[4]) {
+function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Parameters<typeof useStudioChat>[4],
+  persistence?: { workspaceId: string; enabled?: boolean }) {
   let project: ProjectState = {
     project_name: 'Lantern', last_modified: 'revision-0', canvas_width: 320, canvas_height: 240,
     visible_images: [], trashed_images: [], default_language: 'en-US',
@@ -64,7 +67,11 @@ function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Pa
   let revision = 0;
   let language = 'en-US';
   let selectedPageId: string | null = pageId ?? null;
-  let workspaceId = 'lantern-book';
+  let workspaceId = persistence?.workspaceId ?? 'lantern-book';
+  const enabled = persistence?.enabled ?? true;
+  const conversationSelection: StudioModelSelection = { ...selection };
+  let imageSelection: CodexStudioSelection = { ...selection };
+  let agyAvailable = true;
   const getProjectSnapshot = () => ({ workspace_id: workspaceId, state: project });
   const apply = vi.fn<StudioDockProps['apply']>((actions, expectedRevision) => {
     expect(expectedRevision).toBe(project.last_modified);
@@ -77,10 +84,14 @@ function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Pa
   const prepareGeneration = vi.fn<StudioDockProps['prepareGeneration']>().mockImplementation(async workspaceId => ({ workspaceId }));
   const extractCharacterReferences = vi.fn<StudioDockProps['extractCharacterReferences']>();
   const getProps = (): StudioDockProps => ({
-    workspaceId, enabled: true, available: true, project, getProjectSnapshot, apply, preview, language,
+    workspaceId, assets: createWorkspaceAssets('http://127.0.0.1:18641', workspaceId), enabled, available: true, project, getProjectSnapshot, apply, preview, language,
     selectedIndex: selectedPageId ? getStoryboard(project).page_ids.indexOf(selectedPageId) : null,
     panelActive: true, focusRequest: 0, openManuscriptRequest: 0, onActivityChange: vi.fn(),
-    models: { selection, efforts: ['max'], catalog: [], loading: false, error: null, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
+    models: { selection: conversationSelection, codexSelection: imageSelection, catalog: [],
+      codex: { rows: [], loading: false, error: null, runtimeRevision: 0 }, agy: { rows: [], loading: false, error: null, runtimeRevision: 0 },
+      agyEnabled: true, codexAvailable: Boolean(imageSelection.model),
+      canUse: chosen => Boolean(chosen.model && (chosen.provider === 'agy' ? agyAvailable : imageSelection.model)),
+      setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
     onSettings: vi.fn(), onImportImages: vi.fn(), selectPage: vi.fn(), extractCharacterReferences,
     undo: vi.fn(), canUndo: false, prepareGeneration, registerStudioTools: vi.fn(),
     context: () => buildStudioContext(getProjectSnapshot(), language, selectedPageId),
@@ -89,12 +100,15 @@ function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Pa
   const stageIllustration = vi.fn<NonNullable<StudioIntent['pageFeedback']>['stageIllustration']>().mockReturnValue(true);
   let chat!: ReturnType<typeof useStudioChat>;
   function Session() {
-    chat = useStudioChat(getProps, selection, true, enqueue, queueTools);
+    chat = useStudioChat(getProps, conversationSelection, enabled, enqueue, queueTools, persistence);
     return null;
   }
   renderToStaticMarkup(createElement(Session));
   return {
     chat, pageId, otherPageId, original, history, apply, preview, enqueue, stageIllustration, extractCharacterReferences, project: () => project, getProps, prepareGeneration,
+    chooseModel: (chosen: StudioModelSelection) => Object.assign(conversationSelection, { provider: undefined, effort: undefined }, chosen),
+    chooseImageModel: (chosen: CodexStudioSelection) => { imageSelection = chosen; },
+    setAgyAvailable: (available: boolean) => { agyAvailable = available; },
     choosePage: (id: string | null) => { selectedPageId = id; },
     chooseWorkspace: (id: string) => { workspaceId = id; },
     changeLanguage: (tag: string) => { language = tag; },
@@ -116,6 +130,129 @@ function questionHandle(overrides: Partial<StudioTurn> = {}): StudioTurn {
 }
 
 beforeEach(() => { transport.invoke.mockReset(); transport.sampleBackdrop.mockReset(); });
+
+describe('Persistent Studio conversation entry points', () => {
+  function mockArchive() {
+    type Stored = { summary: { id: string; title: string; createdAt: number; updatedAt: number; turnCount: number };
+      turns: StudioTurn[]; receipt: unknown };
+    const books = new Map<string, { activeId: string | null; records: Map<string, Stored> }>();
+    const modelRequests: Record<string, unknown>[] = [];
+    let action: Record<string, unknown> | undefined;
+    let failSave = false;
+    transport.invoke.mockImplementation(async (command: string, wire: Record<string, unknown>) => {
+      const workspaceId = wire.workspaceId as string;
+      let book = books.get(workspaceId);
+      if (!book) { book = { activeId: null, records: new Map() }; books.set(workspaceId, book); }
+      if (command === 'list_storyboard_conversations') return { activeId: book.activeId, conversations: [...book.records.values()].map(record => record.summary) };
+      if (command === 'create_storyboard_conversation') {
+        const id = `${workspaceId}-conversation-${book.records.size + 1}`;
+        const record = { summary: { id, title: '', createdAt: 1, updatedAt: 1, turnCount: 0 }, turns: [], receipt: null };
+        book.records.set(id, record);
+        book.activeId = id;
+        return record;
+      }
+      if (command === 'open_storyboard_conversation') {
+        book.activeId = wire.conversationId as string;
+        return book.records.get(book.activeId);
+      }
+      if (command === 'save_storyboard_conversation') {
+        if (failSave) throw new Error('STORYBOARD_CONVERSATION_STORAGE_FAILED');
+        const record = book.records.get(wire.conversationId as string)!;
+        const turns = wire.turns as StudioTurn[];
+        record.turns = turns;
+        record.receipt = wire.receipt;
+        record.summary = { ...record.summary, turnCount: turns.length, title: turns[0]?.intent.message ?? '', updatedAt: record.summary.updatedAt + 1 };
+        return { ...record.summary };
+      }
+      if (command === 'storyboard_chat') {
+        const record = book.records.get(wire.threadId as string)!;
+        expect(record.turns[record.turns.length - 1]).toMatchObject({ id: wire.requestId, status: 'pending' });
+        modelRequests.push(wire);
+        const actions = action ? [action] : [];
+        action = undefined;
+        return { threadId: wire.threadId, reply: 'Actual reply', actions, usage: { totalTokens: 85 } };
+      }
+      if (command === 'close_storyboard_chat') return;
+      throw new Error(command);
+    });
+    return { books, modelRequests, setAction: (value: Record<string, unknown>) => { action = value; },
+      setSaveFailure: (value: boolean) => { failSave = value; } };
+  }
+
+  it('loads the active history, saves before native calls, continues across models, creates a second conversation and isolates books', async () => {
+    const archive = mockArchive();
+    const first = setup(true, false, 2, undefined, { workspaceId: 'book-a' });
+    expect(await first.chat.retryArchive()).toBe(true);
+    const firstId = 'book-a-conversation-1';
+    archive.setAction({ type: 'edit', pageId: first.pageId, text: 'Edited caption.' });
+    await first.chat.send({ message: 'Edit this caption.' });
+    const firstRecord = archive.books.get('book-a')!.records.get(firstId)!;
+    expect(firstRecord.turns).toMatchObject([{ status: 'applied', reply: 'Actual reply', usage: { totalTokens: 85 } }]);
+    expect(firstRecord.receipt).toMatchObject({ threadId: firstId, status: 'applied', changed: true });
+    expect(await first.chat.newConversation()).toBe(true);
+    expect(archive.books.get('book-a')!.activeId).toBe('book-a-conversation-2');
+    await first.chat.send({ message: 'The second conversation.' });
+    expect(await first.chat.openConversation(firstId)).toBe(true);
+    first.chooseModel({ provider: 'agy', model: 'gemini-4-neon-high', effort: 'high' });
+    await first.chat.send({ message: 'Continue the first conversation.' });
+    expect(archive.modelRequests[archive.modelRequests.length - 1]).toMatchObject({ threadId: firstId, provider: 'agy', executionReceipt: { status: 'applied', changed: true } });
+    expect(firstRecord.turns.map(turn => turn.intent.message)).toEqual(['Edit this caption.', 'Continue the first conversation.']);
+    const release = await first.chat.prepareWorkspaceChange('switch');
+    release();
+    first.chooseWorkspace('book-b');
+    await first.chat.send({ message: 'Old UI cannot write into a new workspace.' });
+    expect(archive.modelRequests).toHaveLength(3);
+
+    const reopened = setup(true, false, 2, undefined, { workspaceId: 'book-a' });
+    expect(await reopened.chat.retryArchive()).toBe(true);
+    await reopened.chat.send({ message: 'Continue after reopening.' });
+    expect(archive.modelRequests[archive.modelRequests.length - 1]).toMatchObject({ threadId: firstId });
+    expect(firstRecord.turns).toHaveLength(3);
+    const other = setup(true, false, 2, undefined, { workspaceId: 'book-b' });
+    expect(await other.chat.retryArchive()).toBe(true);
+    await other.chat.send({ message: 'Different book.' });
+    expect(archive.books.get('book-b')!.records.get('book-b-conversation-1')!.turns.map(turn => turn.intent.message)).toEqual(['Different book.']);
+    expect(firstRecord.turns).toHaveLength(3);
+  });
+
+  it('does not dispatch an unsaved request or discard it on a failed workspace flush', async () => {
+    const archive = mockArchive();
+    const { chat } = setup(true, false, 2, undefined, { workspaceId: 'book-a' });
+    await chat.retryArchive();
+    archive.setSaveFailure(true);
+    await chat.send({ message: 'Preserve this request.' });
+    expect(archive.modelRequests).toHaveLength(0);
+    await expect(chat.prepareWorkspaceChange('switch')).rejects.toThrow('STORYBOARD_CONVERSATION_STORAGE_FAILED');
+    const release = await chat.prepareWorkspaceChange('save-as');
+    expect(release).toBeTypeOf('function');
+    release();
+    archive.setSaveFailure(false);
+    expect(await chat.retryArchive()).toBe(true);
+    const record = archive.books.get('book-a')!.records.get('book-a-conversation-1')!;
+    expect(record.turns).toMatchObject([{ intent: { message: 'Preserve this request.' }, status: 'failed' }]);
+  });
+
+  it('records MCP actions with native AI disabled and leaves restored confirmation inert', async () => {
+    const archive = mockArchive();
+    const session = setup(true, false, 2, undefined, { workspaceId: 'book-a', enabled: false });
+    await session.chat.retryArchive();
+    const input: StudioToolRequest = { workspaceId: 'book-a', requestId: 'external-edit', expectedLastModified: 'revision-0',
+      expiresAt: Date.now() + 30_000, language: 'en-US', message: 'External caption edit.',
+      plan: { ...response, actions: [{ type: 'edit', pageId: session.pageId, text: 'MCP caption' }] } };
+    await expect(session.chat.executeExternal(input, new AbortController().signal)).resolves.toMatchObject({ status: 'applied', changed: true });
+    const record = archive.books.get('book-a')!.records.get('book-a-conversation-1')!;
+    expect(record.turns).toMatchObject([{ external: true, status: 'applied' }]);
+    const review: StudioTurn = { ...record.turns[0], id: 'old-review', external: false, status: 'clarify',
+      intent: { message: 'Old question' }, clarification: { question: 'Choose?', options: [] } };
+    record.turns = [...record.turns, review];
+    const reopened = setup(true, false, 2, undefined, { workspaceId: 'book-a' });
+    expect(await reopened.chat.retryArchive()).toBe(true);
+    await reopened.chat.answerClarification(review, { kind: 'manual', answer: 'Answer' });
+    await reopened.chat.send(review.intent, { ...review, archiveInterrupted: true, restored: true });
+    expect(archive.modelRequests).toHaveLength(0);
+    expect(reopened.apply).not.toHaveBeenCalled();
+  });
+});
 
 describe('Studio clarification continuation', () => {
   it('answers a structured question from the captured page, source, candidate, references and thread even after selecting another page', async () => {
@@ -838,7 +975,7 @@ describe('unified Storybook Studio conversation', () => {
     transport.sampleBackdrop.mockResolvedValueOnce('#ddccbb');
     await chat.send({ message: 'Use a soft backdrop and adjust this caption.', target });
     expect(transport.sampleBackdrop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/adopted.png', adjustments: expect.objectContaining({ brightness: 12 }) }),
+      image: expect.objectContaining({ source: 'http://127.0.0.1:18641/workspaces/lantern-book/images/adopted.png', adjustments: expect.objectContaining({ brightness: 12 }) }),
       textLayers: [expect.objectContaining({ fontSize: 30, lineHeightFactor: 1.8, color: '#292929', alignment: 'left', offsetX: 20 })],
     }), 'main', expect.any(AbortSignal));
     expect(apply).toHaveBeenCalledExactlyOnceWith([{ ...wash, backdropTint: '#ddccbb' }, typography], 'revision-0');
@@ -1319,5 +1456,100 @@ describe('unified Storybook Studio conversation', () => {
     expect(enqueue).not.toHaveBeenCalled();
     expect(history.undo()).toEqual(afterAuthor);
     expect(history.undo()).toEqual(original);
+  });
+});
+
+
+describe('Shared Codex and Antigravity conversation', () => {
+  const agy: StudioModelSelection = { provider: 'agy', model: 'gemini-4-neon-xhigh', effort: 'xhigh' };
+
+  it('routes an explicit script polish through AGY, then continues with the chosen Codex model on the same thread', async () => {
+    const { chat, pageId, original, project, apply, chooseModel, enqueue } = setup();
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'The current script reads well.' });
+    await chat.send({ message: 'Read the story.' });
+    const target = { kind: 'script' } as const;
+    const edit = { type: 'editScript', edits: [{ pageId, text: 'A glowing lantern appeared.' }] };
+    chooseModel(polishDraftSelection(agy.model, true)!);
+    transport.invoke.mockResolvedValueOnce({ ...response, target, reply: 'Polished.', actions: [edit] });
+    await chat.send({ message: 'Polish the script, preserving page tags.', target });
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_chat', expect.objectContaining({
+      ...agy, threadId: response.threadId, target,
+    })]);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([edit], 'revision-0');
+    expect(project().visible_images).toEqual(original.visible_images);
+    expect(enqueue).not.toHaveBeenCalled();
+    chooseModel(selection);
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'I see the new caption.' });
+    await chat.send({ message: 'Review the revised caption.' });
+    expect(transport.invoke.mock.calls[2][1]).toMatchObject({ ...selection, threadId: response.threadId,
+      executionReceipt: { status: 'applied', changed: true } });
+    expect(transport.invoke.mock.calls[2][1]).not.toHaveProperty('provider');
+    transport.invoke.mockResolvedValueOnce(undefined);
+    expect(chat.newConversation()).toBe(true);
+    expect(transport.invoke).toHaveBeenLastCalledWith('close_storyboard_chat', { workspaceId: 'lantern-book', threadId: response.threadId });
+    chooseModel(agy);
+    transport.invoke.mockResolvedValueOnce({ ...response, threadId: 'new-thread' });
+    await chat.send({ message: 'Start another conversation.' });
+    expect(transport.invoke.mock.lastCall![1]).toMatchObject({ ...agy, threadId: undefined });
+  });
+
+  it('keeps the original AGY model and Codex drawing model when a clarification crosses a picker change', async () => {
+    const { chat, pageId, chooseModel, chooseImageModel, enqueue } = setup(false);
+    const answer = { kind: 'answer' as const, label: 'Yes', answer: 'Draw it now.', target: null };
+    chooseModel(agy);
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'Shall I draw it?', options: [answer, {
+      kind: 'answer', label: 'No', answer: 'Keep the current scene.', target: null,
+    }] } });
+    await chat.send({ message: 'Plan the illustration.' });
+    const turn = questionHandle();
+    chooseModel({ model: 'gpt-6.2-sol', effort: 'low' });
+    chooseImageModel({ model: 'gpt-6.2-sol', effort: 'low' });
+    const draw = { type: 'illustrate', pageId, instructions: 'Draw the lantern.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [draw] });
+    await chat.answerClarification(turn, { kind: 'answer', option: answer });
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ ...agy, threadId: response.threadId, message: answer.answer });
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true }], selection);
+  });
+
+  it('retries an AGY turn with its original model and queues the original Codex drawing selection', async () => {
+    const { chat, pageId, chooseModel, chooseImageModel, setAgyAvailable, enqueue } = setup(false);
+    chooseModel(agy);
+    const intent = { message: 'Draw the lantern.' };
+    transport.invoke.mockRejectedValueOnce('AGY_REQUEST_FAILED');
+    await chat.send(intent);
+    const failed = questionHandle({ status: 'failed', intent, selection: agy, imageSelection: selection });
+    chooseModel(selection);
+    chooseImageModel({ model: selection.model, effort: 'low' });
+    setAgyAvailable(false);
+    await chat.send(intent, failed);
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    setAgyAvailable(true);
+    const draw = { type: 'illustrate', pageId, instructions: 'Draw the lantern.' };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [draw] });
+    await chat.send(intent, failed);
+    expect(transport.invoke.mock.calls[1][1]).toMatchObject(agy);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true }], selection);
+  });
+
+  it('uses Codex for AGY-planned character and style images and does not dispatch an AGY-only illustration', async () => {
+    const { chat, pageId, chooseModel, chooseImageModel, enqueue } = setup(false);
+    chooseModel(agy);
+    transport.invoke.mockResolvedValueOnce({ ...response, characterDesign: {
+      name: 'Mica', description: 'Silver hood', existingCharacterId: null, instructions: 'Standalone three-view', layout: 'front-side-back',
+    } }).mockResolvedValueOnce({ filename: roleImage });
+    await expect(chat.send({ message: 'Plan a new character.' })).resolves.toMatchObject({ destination: 'characters' });
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_generate_character_reference', { request: expect.objectContaining(selection) }]);
+    expect(transport.invoke.mock.calls[1][1].request).not.toHaveProperty('provider');
+    transport.invoke.mockResolvedValueOnce({ ...response, target: { kind: 'style' }, styleDesign: {
+      description: 'Soft ink', instructions: 'A standalone style sample', proposedStyle: 'Soft ink', references: { attachmentFilenames: [], pageIds: [] },
+    } }).mockResolvedValueOnce({ filename: styleImage });
+    await expect(chat.send({ message: 'Plan a style reference.' })).resolves.toMatchObject({ destination: 'style' });
+    expect(transport.invoke.mock.calls[3]).toEqual(['storyboard_generate_style_reference', { request: expect.objectContaining(selection) }]);
+    expect(transport.invoke.mock.calls[3][1].request).not.toHaveProperty('provider');
+    chooseImageModel({ model: '' });
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [{ type: 'illustrate', pageId, instructions: 'Draw it.' }] });
+    await chat.send({ message: 'Draw the page.' });
+    expect(transport.invoke).toHaveBeenCalledTimes(5);
+    expect(enqueue).not.toHaveBeenCalled();
   });
 });

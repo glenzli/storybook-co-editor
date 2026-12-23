@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { useProject } from './ProjectContext';
 import type { PrintSettings, ProjectState } from './project/model';
+import type { WorkspaceImageResolver } from './project/instance';
 import { calculateImposition } from './print/imposition';
 import { rasterizePrintSheets } from './print/sheetRaster';
 import { ProImage } from './components/ProImage';
@@ -21,10 +22,11 @@ import { localizeAppError } from './i18n';
 
 interface PrintScreenProps {
     projectState: ProjectState | null;
+    resolveImageSource: WorkspaceImageResolver;
     requestPdfExport?: (exportAction: () => void) => void;
 }
 
-export default function PrintScreen({ projectState, requestPdfExport }: PrintScreenProps) {
+export default function PrintScreen({ projectState, resolveImageSource, requestPdfExport }: PrintScreenProps) {
     const { t, i18n } = useTranslation();
     const interfaceLanguage = i18n.resolvedLanguage;
     const { updateProjectState } = useProject();
@@ -62,11 +64,9 @@ export default function PrintScreen({ projectState, requestPdfExport }: PrintScr
     const exportPages = useMemo(() => {
         void interfaceLanguage;
         if (!projectState) return [];
-        const resolveImageSource = (source: string) => source.startsWith('blank://') ? source
-            : `http://127.0.0.1:14320/images/${encodeURIComponent(source)}`;
         const imageSources = projectState.visible_images.map(resolveImageSource);
         return buildExportPages(projectState, imageSources, 'print', resolveImageSource);
-    }, [interfaceLanguage, projectState]);
+    }, [interfaceLanguage, projectState, resolveImageSource]);
     const filename = projectState ? getDefaultExportFilename(projectState) : t('common.untitled');
     const trimTextOffset = projectState?.inner_text_settings?.offset_x;
     const publicationMetadata = projectState?.publication_metadata;

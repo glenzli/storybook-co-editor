@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import type { ProjectState } from '../project/model';
+import type { WorkspaceImageResolver } from '../project/instance';
 import i18n from '../i18n';
 import { buildExportPages, renderExportPageToCanvas } from './exportPages';
 import { applyPublicationMetadataToPdf } from './publicationMetadata';
@@ -22,10 +23,9 @@ export function getElectronicPdfPageCount(projectState: ProjectState): number {
 
 export async function generateElectronicPdf(
   projectState: ProjectState,
+  resolveImageSource: WorkspaceImageResolver,
   onProgress?: (progress: ElectronicPdfProgress) => void,
 ): Promise<Uint8Array> {
-  const resolveImageSource = (source: string) => source.startsWith('blank://')
-    ? source : `http://127.0.0.1:14320/images/${encodeURIComponent(source)}`;
   const imageSources = projectState.visible_images.map(resolveImageSource);
   const pages = buildExportPages(projectState, imageSources, 'electronic', resolveImageSource);
   if (pages.length === 0) throw new Error(i18n.t('export.noPages'));

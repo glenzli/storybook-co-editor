@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode 
 import { ChevronLeft, ChevronRight, Image as ImageIcon, LayoutTemplate, MessageCircle, Type, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { StudioActivity } from '../storyboard/contract';
+import { shortcutAria, shortcutTitle } from '../editor/keyboardShortcuts';
+import { useKeyboardShortcuts } from './shortcuts/KeyboardShortcutProvider';
 import type { CanvasTool } from './CanvasTools';
 
 interface RightSidebarProps {
@@ -28,6 +30,7 @@ export function RightSidebar({
   toolPanel, onTabChange, onCloseTool,
 }: RightSidebarProps) {
   const { t } = useTranslation();
+  const { overrides: shortcuts } = useKeyboardShortcuts();
   const sidebarId = useId();
   const conversationTabId = useId();
   const conversationPanelId = useId();
@@ -174,7 +177,8 @@ export function RightSidebar({
           <div role="tablist" aria-label={t('rightSidebar.tabs')} className="flex min-w-0 flex-1 items-center gap-1">
             <button ref={conversationTab} id={conversationTabId} type="button" role="tab"
               data-right-sidebar-tab="conversation" aria-selected={!toolActive} aria-controls={conversationPanelId}
-              aria-label={conversationLabel} title={conversationLabel}
+              aria-label={conversationLabel} title={shortcutTitle(conversationLabel, shortcuts, 'focusConversation')}
+              aria-keyshortcuts={shortcutAria(shortcuts, 'focusConversation')}
               aria-describedby={activityLabel ? activityId : undefined} tabIndex={toolActive ? -1 : 0}
               onClick={() => selectTab('conversation')} onKeyDown={event => handleTabKey(event, 'conversation')}
               className={`flex min-w-0 items-center rounded-md py-1.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${compactTabs ? 'shrink-0 gap-1 px-1.5' : 'gap-1.5 px-2'} ${toolActive ? 'text-muted-foreground hover:bg-muted hover:text-foreground' : 'bg-muted text-foreground'}`}>

@@ -1,11 +1,19 @@
+mod agy_chat;
+mod ai_runtime;
+mod app_instance;
 mod codex_app_server;
 mod codex_binary;
 mod codex_image_edit;
 mod codex_mcp_config;
 mod codex_polish;
+mod conversation_store;
+mod editor_context;
 mod editor_tools;
+mod instance_lock;
+mod keyboard_shortcuts;
 mod local_image_import;
 mod local_server;
+mod mcp_broker;
 mod mcp_server;
 mod pdf_security;
 mod project_archive;
@@ -15,10 +23,12 @@ mod project_operations;
 mod project_storage;
 mod publication_archive;
 mod publication_image;
+mod recent_projects;
 mod storyboard_assets;
 mod storyboard_chat;
 mod storyboard_jobs;
 mod storyboard_page_feedback;
+mod storyboard_prompt;
 mod storybook_editor_bridge;
 mod system_fonts;
 
@@ -38,31 +48,61 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
-            app.manage(mcp_server::McpTokenState::default());
+            ai_runtime::initialize(&app.path().app_config_dir()?);
+            // Bind the actual private port before the WebView can request its
+            // instance descriptor or load a project.
+            let listener = local_server::bind_listener()?;
+            let port = listener.local_addr()?.port();
+            app.manage(
+                app_instance::InstanceState::initialize(app.handle(), port)
+                    .map_err(std::io::Error::other)?,
+            );
             app.manage(ProjectManager::default());
+            app.manage(local_image_import::ArtworkClipboard::default());
             app.manage(storyboard_chat::StoryboardChats::default());
             app.manage(storyboard_jobs::StoryboardJobs::default());
             app.manage(storybook_editor_bridge::EditorBridge::default());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                local_server::start_server(handle).await;
+                local_server::start_server(handle, listener).await;
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                mcp_server::run_broker(handle).await;
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            app_instance::get_storybook_instance,
+            app_instance::open_storybook_window,
+            recent_projects::list_recent_storybook_projects,
+            recent_projects::remember_recent_storybook_project,
+            recent_projects::forget_recent_storybook_project,
+            keyboard_shortcuts::get_keyboard_shortcut_settings,
+            keyboard_shortcuts::save_keyboard_shortcut_settings,
             project_manager::create_project,
             project_manager::open_project,
             project_manager::save_project,
             project_manager::close_project,
             project_manager::update_project_state,
             project_manager::get_active_project_state,
+            conversation_store::list_storyboard_conversations,
+            conversation_store::create_storyboard_conversation,
+            conversation_store::open_storyboard_conversation,
+            conversation_store::save_storyboard_conversation,
             local_image_import::import_local_images,
             local_image_import::import_clipboard_image,
+            local_image_import::copy_project_artwork_to_clipboard,
+            local_image_import::copy_rendered_page_to_clipboard,
             mcp_server::get_mcp_connection_info,
             mcp_server::rotate_mcp_access_token,
             codex_mcp_config::install_mcp_into_codex,
+            ai_runtime::get_ai_runtime_status,
+            ai_runtime::set_ai_runtime_path,
+            ai_runtime::get_ai_quota,
             codex_polish::list_codex_models,
+            ai_runtime::list_agy_models,
             codex_polish::polish_story_with_codex,
             codex_polish::translate_story_with_codex,
             codex_image_edit::redraw_image_with_codex,

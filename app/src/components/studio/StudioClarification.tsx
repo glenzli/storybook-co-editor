@@ -2,6 +2,8 @@ import { ArrowUp, Pencil, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { StudioTarget } from '../../storyboard/contract';
+import { isCompositionShortcutEvent, matchesShortcut, shortcutAria, shortcutTitle } from '../../editor/keyboardShortcuts';
+import { useKeyboardShortcuts } from '../shortcuts/KeyboardShortcutProvider';
 import { MAX_CLARIFICATION_ANSWER_LENGTH, type StudioClarificationChoice } from './studioRequests';
 import { studioTargetKey } from './studioTargetOptions';
 import type { StudioTurn } from './useStudioChat';
@@ -26,6 +28,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
   dismiss: () => void;
 }) {
   const { t } = useTranslation();
+  const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
   const root = useRef<HTMLDivElement>(null);
   const answerField = useRef<HTMLTextAreaElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -154,13 +157,15 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
           aria-label={t('studio.clarificationAnswerLabel')} placeholder={t('studio.clarificationAnswerPrompt')}
           onChange={event => setAnswer(event.target.value)} onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => {
-            if (event.key === 'Enter' && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+            if (!shortcutsOpen && !composing.current && !isCompositionShortcutEvent(event.nativeEvent)
+              && matchesShortcut(shortcuts, 'sendMessage', event.nativeEvent)) {
               event.preventDefault();
-              submitAnswer();
+              if (!event.repeat) submitAnswer();
             }
           }} />
         <button type="submit" className="studio-send" disabled={!canRespond || !answer.trim()}
-          aria-label={t('studio.clarificationSendAnswer')} title={t('studio.clarificationSendAnswer')}><ArrowUp size={17} aria-hidden="true" /></button>
+          aria-label={t('studio.clarificationSendAnswer')} aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')}
+          title={shortcutTitle(t('studio.clarificationSendAnswer'), shortcuts, 'sendMessage')}><ArrowUp size={17} aria-hidden="true" /></button>
       </form>}
     </div>
   </div>;

@@ -105,7 +105,7 @@ Storybook Co-Editor 1.9.0 是一款本地绘本工作台，可管理页序、编
 
 - 当前发布包面向 Apple Silicon macOS，尚未经过 Apple notarization。
 - 编辑、保存、图片处理及出版导出在本机完成，角色参考图也在本机裁切。使用 Codex 会话、润色、绘制或重绘时，相关文字（含本轮附加或模型按需读取的原稿）、要求、模型请求的页面合成预览或原画缩略图、本轮指定的未采用候选图或参考图可能发送给所选模型服务。
-- MCP 只监听 `127.0.0.1:14320`，使用本机随机令牌。令牌可读写当前打开的项目，应只交给受信任的本机客户端。
+- 外部 MCP 的固定端点为 `http://127.0.0.1:14320/mcp`，使用共享的本机随机令牌。各绘本窗口独立运行，内部服务仅在本机回环地址可访问，并使用各自的私有令牌。外部令牌可读写打开的绘本，应只交给受信任的本机客户端。
 - MCP 使用项目版本、内容语言以及稳定的页 ID 和区域 ID 校验编辑请求。分页、插画及参考图候选在采用后进入 `.scproj`，外部请求的进度与审核结果可以在工作台中查看。
 - PDF 权限用于记录发布者的使用限制，截图和专用工具仍可能绕过这些限制。打开密码只用于当次导出，不保存在项目中。
 
@@ -152,7 +152,7 @@ Storybook Co-Editor 1.9.0 是一款本地绘本工作台，可管理页序、编
 
 登录本机 Codex 后，启用**设置 → AI 支持 → 编辑器内 AI**，即可使用右侧的**会话**。内置对话和配图通过本机 Codex App Server 运行。应用把动态编辑器工具交给 Codex 调用，外部 `storybook` MCP 也提供同一组工具。项目文件、手工编辑和出版导出可独立于 AI 使用。
 
-对话请求可以包含项目各页及区域的文字、配图方向和布局、全书画风、角色卡中的名称和描述，以及本轮指定的未采用候选图。本轮附加的原稿会随请求发送，Codex 也可调用 `get_manuscript` 按需读取已保存的原稿。需要判断画面或排版时，可通过 `get_page_images` 读取指定页的完整合成预览（`rendered: true`），通过 `get_region_image` 读取具体图片区域的原画或候选。旧式单图页也支持通过 `get_page_images` 读取原画。工作台核对项目版本及页、区域 ID，在同一 Codex 线程中补充带来源标签的图像，每轮最多六张。配图请求也可使用角色名称、描述和参考图，以及画风参考、前页插画和重绘所需的原图。
+对话可按需读取项目各页及区域的文字、配图方向和布局、全书画风、角色卡及指定的未采用候选图。`get_editor_context` 默认读取选中页的文字和分镜以及精简索引，可以通过 `pageIds`、`parts` 和 `scope` 请求所需内容；`{"scope":"book","parts":["all"]}` 显式读取完整上下文。`describe_editor_tools` 提供指定工具的完整参数定义。原稿通过 `get_manuscript` 按字符分段读取，支持本轮附加的原稿（`source: "attached"`）和已保存原稿（`source: "stored"`），按 `nextOffset` 继续；编辑器内会话也可按序号读取已保留的历史记录。需要判断画面或排版时，可通过 `get_page_images` 读取指定页的完整合成预览（`rendered: true`），通过 `get_region_image` 读取具体图片区域的原画或候选。旧式单图页也支持通过 `get_page_images` 读取原画。工作台核对项目版本及页、区域 ID，在同一会话中补充带来源标签的图像，每轮最多六张。配图请求也可使用角色名称、描述和参考图，以及画风参考、前页插画和重绘所需的原图。
 
 输入区的 `+` 可添加或粘贴本轮图片附件，也可引用选中正文页的插图。发送后，图片附件会从输入区移至本轮记录，可在记录中放大查看或再次引用。跨会话复用的画风、角色参考图可在相应子页独立保存。
 
@@ -160,7 +160,9 @@ Storybook Co-Editor 1.9.0 是一款本地绘本工作台，可管理页序、编
 
 要从 Codex 桌面端的独立对话编辑绘本，在 Storybook 中打开项目并选择**设置 → AI 支持 → 安装到 Codex**。确认后，在 Codex 开一个新的本地对话，保持 Storybook 开着。通过 `storybook` MCP，Codex 可用 `get_editor_context` 读取项目、当前内容语言及稳定的页 ID 和区域 ID，用 `edit_pages` 修改配文与版式、`paginate` 提出分页、`generate_page` 为旧式单图页请求配图，并可设计角色和画风。1.9.0 还提供 `set_page_layout` 设置布局、`edit_page_regions` 创建和修改独立区域、`generate_region` 按页 ID 和区域 ID 独立生成或精修插画。一轮会话可以按用户要求完成排版、区域编辑，并分别请求多个区域的插画。工具返回实际编辑、审核、排队或澄清状态，配图在工作台内跟踪进度。独立 Codex 插件 0.3.0 与应用 1.9.0 的编辑工具配套。[本地 Codex 插件安装说明](plugins/storybook-co-editor/README.md)
 
-**安装到 Codex**会在 Codex 用户配置里注册 `storybook` MCP，供编辑器之外的客户端使用。其他本机客户端可以在同一页复制配置。轮换访问令牌后，各客户端需使用新配置连接。
+**安装到 Codex**会在 Codex 用户配置里注册 `storybook` MCP，供编辑器之外的客户端使用。其他本机客户端可以在同一页复制配置。多个编辑器窗口共享该固定端点与外部访问令牌。关闭承载端点的窗口后，其余编辑器实例可接管端口。若旧版程序或其他本机应用占用了端口，设置页会显示 MCP 暂不可用，编辑器内的 AI 仍可继续使用。轮换令牌后，各客户端需使用新配置连接。
+
+外部 MCP 可通过 `list_open_projects` 查看打开的绘本及其 `workspace_id`，调用 `select_project` 明确绑定本次 MCP 会话的默认绘本。`get_editor_context` 可传入 `workspace_id` 直接读取指定绘本，也可省略该参数读取已绑定的绘本。单一绘本时，首次不指定项目的读取可以自动绑定该绘本；关闭已绑定绘本后需要重新选择。其他编辑工具使用当前 `workspaceId`、`lastModified` 和 `language`（对应参数为 `workspace_id`、`expected_last_modified`、`language`）。旧版无项目参数的工具及 `storybook://project/active`、`storybook://project/story` 资源使用会话绑定，也可通过 `storybook://project/<workspace_id>/active` 或 `/story` 读取指定资源。`describe_editor_tools` 无需项目范围。字体可通过 `parts: ["fonts"]` 和 `fontQuery` 查询，再按 `fontPagination.nextOffset` 翻页。编辑器内的会话历史及本轮附加原稿仅能在内置会话中读取。
 
 在 macOS 上，工作台按签名与版本选择本机 Codex CLI，包括桌面运行时路径、ChatGPT 或 Codex 内置的 CLI，以及本机安装的 CLI。模型与推理强度随 CLI 提供的目录变化，也可以用 `STORYBOOK_CODEX_BIN` 指定可执行文件的绝对路径。
 

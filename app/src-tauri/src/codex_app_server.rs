@@ -1,4 +1,5 @@
 use crate::codex_binary::codex_candidates;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -55,6 +56,169 @@ pub(crate) struct CodexSession {
     message_limit: u64,
     next_dynamic_request_id: i64,
     last_dynamic_turn_id: Option<String>,
+    dynamic_usage_baseline: Option<(String, ChatTokenUsage)>,
+}
+
+const MAX_SAFE_TOKEN_COUNT: u64 = 9_007_199_254_740_991;
+
+pub(crate) fn token_count(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .filter(|value| *value <= MAX_SAFE_TOKEN_COUNT)
+}
+
+/// Provider-reported chat usage. Input includes counted cache tokens and
+/// output includes reasoning tokens; the cache and reasoning fields are details.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChatTokenUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_write_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) total_tokens: Option<u64>,
+}
+
+impl ChatTokenUsage {
+    pub(crate) fn zero() -> Self {
+        Self {
+            input_tokens: Some(0),
+            cached_input_tokens: Some(0),
+            cache_write_input_tokens: Some(0),
+            output_tokens: Some(0),
+            reasoning_output_tokens: Some(0),
+            total_tokens: Some(0),
+        }
+    }
+
+    fn from_codex(value: &Value) -> Option<Self> {
+        Self {
+            input_tokens: token_count(&value["inputTokens"]),
+            cached_input_tokens: token_count(&value["cachedInputTokens"]),
+            cache_write_input_tokens: token_count(&value["cacheWriteInputTokens"]),
+            output_tokens: token_count(&value["outputTokens"]),
+            reasoning_output_tokens: token_count(&value["reasoningOutputTokens"]),
+            total_tokens: token_count(&value["totalTokens"]),
+        }
+        .present()
+    }
+
+    pub(crate) fn present(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
+    fn difference(self, baseline: Self) -> Option<Self> {
+        fn delta(current: Option<u64>, previous: Option<u64>) -> Option<Option<u64>> {
+            match (current, previous) {
+                (Some(current), Some(previous)) => current.checked_sub(previous).map(Some),
+                _ => Some(None),
+            }
+        }
+        Some(Self {
+            input_tokens: delta(self.input_tokens, baseline.input_tokens)?,
+            cached_input_tokens: delta(self.cached_input_tokens, baseline.cached_input_tokens)?,
+            cache_write_input_tokens: delta(
+                self.cache_write_input_tokens,
+                baseline.cache_write_input_tokens,
+            )?,
+            output_tokens: delta(self.output_tokens, baseline.output_tokens)?,
+            reasoning_output_tokens: delta(
+                self.reasoning_output_tokens,
+                baseline.reasoning_output_tokens,
+            )?,
+            total_tokens: delta(self.total_tokens, baseline.total_tokens)?,
+        })
+    }
+
+    fn remember_reported_fields(&mut self, snapshot: Self) {
+        self.input_tokens = snapshot.input_tokens.or(self.input_tokens);
+        self.cached_input_tokens = snapshot.cached_input_tokens.or(self.cached_input_tokens);
+        self.cache_write_input_tokens = snapshot
+            .cache_write_input_tokens
+            .or(self.cache_write_input_tokens);
+        self.output_tokens = snapshot.output_tokens.or(self.output_tokens);
+        self.reasoning_output_tokens = snapshot
+            .reasoning_output_tokens
+            .or(self.reasoning_output_tokens);
+        self.total_tokens = snapshot.total_tokens.or(self.total_tokens);
+    }
+
+    /// A logical editor turn may have multiple native prompts. A field is
+    /// complete only if every physical prompt reported it.
+    pub(crate) fn accumulate(&mut self, usage: Option<Self>) {
+        fn sum(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+            left?
+                .checked_add(right?)
+                .filter(|total| *total <= MAX_SAFE_TOKEN_COUNT)
+        }
+        let usage = usage.unwrap_or_default();
+        self.input_tokens = sum(self.input_tokens, usage.input_tokens);
+        self.cached_input_tokens = sum(self.cached_input_tokens, usage.cached_input_tokens);
+        self.cache_write_input_tokens = sum(
+            self.cache_write_input_tokens,
+            usage.cache_write_input_tokens,
+        );
+        self.output_tokens = sum(self.output_tokens, usage.output_tokens);
+        self.reasoning_output_tokens =
+            sum(self.reasoning_output_tokens, usage.reasoning_output_tokens);
+        self.total_tokens = sum(self.total_tokens, usage.total_tokens);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DynamicTurnOutcome {
+    pub(crate) text: Option<String>,
+    pub(crate) usage: Option<ChatTokenUsage>,
+}
+
+struct CodexTurnUsage {
+    baseline: Option<ChatTokenUsage>,
+    latest: Option<ChatTokenUsage>,
+    last_known: ChatTokenUsage,
+    uncertain: bool,
+}
+
+impl CodexTurnUsage {
+    fn new(baseline: Option<ChatTokenUsage>) -> Self {
+        Self {
+            baseline,
+            latest: None,
+            last_known: baseline.unwrap_or_default(),
+            uncertain: false,
+        }
+    }
+
+    fn observe(&mut self, snapshot: ChatTokenUsage) {
+        // An omitted field does not erase its last known cumulative value.
+        // The actual final snapshot still determines which fields can be shown.
+        if snapshot.difference(self.last_known).is_none() {
+            self.uncertain = true;
+        }
+        self.last_known.remember_reported_fields(snapshot);
+        self.latest = Some(snapshot);
+    }
+
+    fn completed(self) -> (Option<ChatTokenUsage>, Option<ChatTokenUsage>) {
+        // A decrease may be a reset, compaction or a stale out-of-order
+        // cumulative event. Reestablish from the next clean completed turn
+        // before attributing any further delta to a user request.
+        if self.uncertain {
+            return (None, None);
+        }
+        let usage = self
+            .latest
+            .zip(self.baseline)
+            .and_then(|(latest, baseline)| latest.difference(baseline))
+            .and_then(ChatTokenUsage::present);
+        (usage, self.latest)
+    }
 }
 
 impl CodexSession {
@@ -264,7 +428,7 @@ fn tool_error_field(error: &str) -> Option<&str> {
     .then_some(field)
 }
 
-fn fatal_editor_error(error: &str) -> bool {
+pub(crate) fn fatal_editor_error(error: &str) -> bool {
     matches!(
         error.split('|').next(),
         Some(
@@ -274,6 +438,16 @@ fn fatal_editor_error(error: &str) -> bool {
                 | "CODEX_REQUEST_CANCELLED"
         )
     )
+}
+
+/// The editor's transport-independent rejection receipt. Only constrained
+/// reason codes and argument field paths are sent back to either model.
+pub(crate) fn registered_tool_rejection(error: &str) -> Value {
+    let mut receipt = json!({"status":"rejected","reason":tool_error_reason(error)});
+    if let Some(field) = tool_error_field(error) {
+        receipt["field"] = json!(field);
+    }
+    receipt
 }
 
 fn dynamic_tool_name_allowed(tool_names: &HashSet<String>, item: &Value, name_field: &str) -> bool {
@@ -304,7 +478,7 @@ impl CodexSession {
         input: Vec<Value>,
         tool_names: &HashSet<String>,
         handler: &mut impl RegisteredToolHandler,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<DynamicTurnOutcome, String> {
         let request_id = self.next_dynamic_request_id;
         self.next_dynamic_request_id = self
             .next_dynamic_request_id
@@ -325,6 +499,12 @@ impl CodexSession {
         let mut tool_items = HashMap::<String, String>::new();
         let mut final_text = None;
         let mut partial_text = None;
+        let baseline = self
+            .dynamic_usage_baseline
+            .take()
+            .filter(|(thread, _)| thread == thread_id)
+            .map(|(_, usage)| usage);
+        let mut usage = CodexTurnUsage::new(baseline);
         while !acknowledged || !completed {
             let message = self.next_message().await?;
             let method = message["method"].as_str();
@@ -376,12 +556,7 @@ impl CodexSession {
                 let result = match response {
                     Ok(content_items) => json!({"success":true,"contentItems":content_items}),
                     Err(error) => {
-                        let mut receipt =
-                            json!({"status":"rejected","reason":tool_error_reason(&error)});
-                        if let Some(field) = tool_error_field(&error) {
-                            receipt["field"] = json!(field);
-                        }
-                        json!({"success":false,"contentItems":[tool_text(&receipt)]})
+                        json!({"success":false,"contentItems":[tool_text(&registered_tool_rejection(&error))]})
                     }
                 };
                 self.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -425,8 +600,36 @@ impl CodexSession {
                         {
                             return Err("CODEX_REQUEST_FAILED".to_string());
                         }
+                        #[cfg(test)]
+                        if std::env::var_os("STORYBOOK_TEST_CODEX_USAGE_TRACE").is_some() {
+                            eprintln!("synthetic Codex turn/completed");
+                        }
                         completed = true;
                     }
+                }
+                Some("thread/tokenUsage/updated") => {
+                    // Only the cumulative total belonging to this exact native
+                    // thread and acknowledged physical turn can affect usage.
+                    if active_turn.as_deref().is_some_and(|active| {
+                        message.pointer("/params/turnId").and_then(Value::as_str) == Some(active)
+                    }) {
+                        if let Some(total) = message
+                            .pointer("/params/tokenUsage/total")
+                            .and_then(ChatTokenUsage::from_codex)
+                        {
+                            #[cfg(test)]
+                            if std::env::var_os("STORYBOOK_TEST_CODEX_USAGE_TRACE").is_some() {
+                                eprintln!(
+                                    "synthetic Codex current-turn cumulative usage: {total:?}"
+                                );
+                            }
+                            usage.observe(total);
+                        }
+                    }
+                }
+                Some("thread/compacted") if active_turn.is_some() => {
+                    usage.uncertain = true;
+                    usage.latest = None;
                 }
                 Some("item/started" | "item/completed") => {
                     let id = message
@@ -441,7 +644,11 @@ impl CodexSession {
                         .pointer("/params/item")
                         .ok_or("CODEX_PROTOCOL_ERROR")?;
                     match item["type"].as_str() {
-                        Some("userMessage" | "reasoning" | "contextCompaction" | "plan") => (),
+                        Some("userMessage" | "reasoning" | "plan") => (),
+                        Some("contextCompaction") => {
+                            usage.uncertain = true;
+                            usage.latest = None;
+                        }
                         Some("agentMessage") => {
                             if method == Some("item/completed") {
                                 let text = item["text"].as_str().ok_or("CODEX_PROTOCOL_ERROR")?;
@@ -494,8 +701,13 @@ impl CodexSession {
                 _ => (),
             }
         }
+        let (turn_usage, next_baseline) = usage.completed();
+        self.dynamic_usage_baseline = next_baseline.map(|total| (thread_id.to_owned(), total));
         self.last_dynamic_turn_id = active_turn;
-        Ok(final_text.or(partial_text))
+        Ok(DynamicTurnOutcome {
+            text: final_text.or(partial_text),
+            usage: turn_usage,
+        })
     }
 }
 
@@ -610,6 +822,7 @@ pub(crate) fn spawn_session(
         message_limit,
         next_dynamic_request_id: 100,
         last_dynamic_turn_id: None,
+        dynamic_usage_baseline: None,
     })
 }
 
@@ -855,7 +1068,8 @@ impl StoryboardCodex {
         instructions: &str,
         dynamic_tools: Vec<Value>,
     ) -> Result<String, String> {
-        if !dynamic_tools.is_empty() {
+        let dynamic = !dynamic_tools.is_empty();
+        if dynamic {
             // Dynamic image read results also appear in item notifications.
             self.session.message_limit = MAX_MESSAGE_BYTES;
         }
@@ -912,6 +1126,11 @@ impl StoryboardCodex {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .ok_or("CODEX_PROTOCOL_ERROR")?;
+        if dynamic {
+            self.session.dynamic_usage_baseline =
+                Some((thread_id.to_owned(), ChatTokenUsage::zero()));
+            self.session.last_dynamic_turn_id = None;
+        }
         Ok(thread_id.to_string())
     }
 }
@@ -921,6 +1140,99 @@ mod tests {
     use super::*;
     use crate::storyboard_jobs::TaskDirectory;
     use std::fs;
+
+    fn usage_snapshot(input: u64, cached: u64, output: u64, thought: u64) -> ChatTokenUsage {
+        ChatTokenUsage {
+            input_tokens: Some(input),
+            cached_input_tokens: Some(cached),
+            cache_write_input_tokens: None,
+            output_tokens: Some(output),
+            reasoning_output_tokens: Some(thought),
+            total_tokens: Some(input + output),
+        }
+    }
+
+    #[test]
+    fn cumulative_usage_delta_uses_final_snapshot_and_discards_unknown_or_reset_turns() {
+        let baseline = usage_snapshot(100, 20, 30, 10);
+        let final_snapshot = usage_snapshot(180, 50, 60, 20);
+        let mut turn = CodexTurnUsage::new(Some(baseline));
+        turn.observe(usage_snapshot(120, 30, 40, 11));
+        turn.observe(final_snapshot);
+        turn.observe(final_snapshot);
+        let (delta, next) = turn.completed();
+        assert_eq!(delta, Some(usage_snapshot(80, 30, 30, 10)));
+        assert_eq!(next, Some(final_snapshot));
+
+        let mut reset = CodexTurnUsage::new(Some(final_snapshot));
+        reset.observe(usage_snapshot(4, 0, 1, 0));
+        reset.observe(usage_snapshot(15, 1, 5, 1));
+        let (delta, next) = reset.completed();
+        assert!(delta.is_none());
+        assert!(next.is_none());
+        assert_eq!(CodexTurnUsage::new(next).completed(), (None, None));
+        let mut after_missing = CodexTurnUsage::new(None);
+        after_missing.observe(final_snapshot);
+        assert_eq!(after_missing.completed(), (None, Some(final_snapshot)));
+        let mut recovered = CodexTurnUsage::new(Some(final_snapshot));
+        recovered.observe(usage_snapshot(200, 55, 70, 25));
+        assert_eq!(recovered.completed().0, Some(usage_snapshot(20, 5, 10, 5)));
+
+        let mut compacted = CodexTurnUsage::new(Some(baseline));
+        compacted.uncertain = true;
+        compacted.observe(final_snapshot);
+        assert_eq!(compacted.completed(), (None, None));
+
+        let mut omitted = CodexTurnUsage::new(Some(baseline));
+        omitted.observe(usage_snapshot(150, 40, 50, 15));
+        omitted.observe(ChatTokenUsage {
+            output_tokens: Some(55),
+            ..Default::default()
+        });
+        omitted.observe(usage_snapshot(140, 45, 60, 20));
+        assert_eq!(omitted.completed(), (None, None));
+        let mut clean = CodexTurnUsage::new(Some(baseline));
+        clean.observe(usage_snapshot(150, 40, 50, 15));
+        clean.observe(ChatTokenUsage {
+            output_tokens: Some(55),
+            ..Default::default()
+        });
+        clean.observe(final_snapshot);
+        assert_eq!(
+            clean.completed(),
+            (Some(usage_snapshot(80, 30, 30, 10)), Some(final_snapshot))
+        );
+        let mut partial_final = CodexTurnUsage::new(Some(baseline));
+        partial_final.observe(final_snapshot);
+        partial_final.observe(ChatTokenUsage {
+            output_tokens: Some(61),
+            ..Default::default()
+        });
+        let (delta, _) = partial_final.completed();
+        assert_eq!(delta.unwrap().output_tokens, Some(31));
+        assert_eq!(delta.unwrap().input_tokens, None);
+    }
+
+    #[test]
+    fn logical_usage_aggregates_only_fields_complete_across_all_native_prompts() {
+        let mut total = ChatTokenUsage::zero();
+        total.accumulate(Some(usage_snapshot(100, 20, 30, 10)));
+        total.accumulate(Some(usage_snapshot(80, 30, 40, 15)));
+        assert_eq!(total.present(), Some(usage_snapshot(180, 50, 70, 25)));
+        total.accumulate(None);
+        total.accumulate(Some(usage_snapshot(100, 50, 30, 10)));
+        assert!(total.present().is_none());
+
+        let mut partial = ChatTokenUsage::zero();
+        partial.accumulate(Some(ChatTokenUsage {
+            total_tokens: Some(10),
+            ..Default::default()
+        }));
+        partial.accumulate(Some(usage_snapshot(20, 10, 5, 2)));
+        assert_eq!(partial.total_tokens, Some(35));
+        assert!(partial.input_tokens.is_none());
+        assert_eq!(token_count(&json!(MAX_SAFE_TOKEN_COUNT + 1)), None);
+    }
 
     #[test]
     fn overrides_disable_discovered_mcp_servers_and_keep_opaque_effort_names() {
@@ -1156,6 +1468,60 @@ send(method="turn/completed", params={"threadId":"fixture-thread","turn":{"id":"
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires a signed-in local Codex app server and two short model prompts"]
+    async fn live_codex_chat_usage_is_cumulative_thread_delta() {
+        struct Handler;
+        impl RegisteredToolHandler for Handler {
+            fn call(
+                &mut self,
+                call: RegisteredToolCall,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+                Box::pin(async move {
+                    if call.name != "get_editor_context" {
+                        return Err("UNEXPECTED_TEST_TOOL".into());
+                    }
+                    Ok(vec![tool_text(&json!({"marker":"fictional-meadow-82"}))])
+                })
+            }
+        }
+        let task = TaskDirectory::create().unwrap();
+        let mut codex = open_storyboard_codex(task.path(), false).await.unwrap();
+        let specs = vec![
+            json!({"type":"function","name":"get_editor_context","description":"Return synthetic marker","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
+        ];
+        let names = HashSet::from(["get_editor_context".to_owned()]);
+        let thread = codex
+            .start_thread_with_tools(
+                task.path(),
+                "gpt-6.2-sol",
+                "Reply to the synthetic test and use only the registered tool.",
+                specs,
+            )
+            .await
+            .unwrap();
+        let mut handler = Handler;
+        let first = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Read get_editor_context and reply with its marker only.","text_elements":[]})], &names, &mut handler).await.unwrap();
+        let second = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Reply with the word continued.","text_elements":[]})], &names, &mut handler).await.unwrap();
+        let first_total = first
+            .usage
+            .and_then(|usage| usage.total_tokens)
+            .expect("first physical turn total");
+        let second_total = second
+            .usage
+            .and_then(|usage| usage.total_tokens)
+            .expect("second physical turn delta");
+        let cumulative = codex
+            .session
+            .dynamic_usage_baseline
+            .as_ref()
+            .and_then(|(_, usage)| usage.total_tokens)
+            .expect("known cumulative thread total");
+        assert!(first_total > 0 && second_total > 0);
+        assert_eq!(first_total.checked_add(second_total), Some(cumulative));
+        eprintln!("Codex live chat physical usage totals {first_total} + {second_total} = cumulative {cumulative}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires Python 3 for the real stdio dynamic-tool protocol fixture"]
@@ -1181,6 +1547,10 @@ for index in range(1 if mode=="blocked" else 2):
     turn_id="native-turn-"+str(index)
     send(method="turn/started",params={"threadId":"native-thread","turn":{"id":turn_id,"status":"inProgress"}})
     send(id=turn["id"],result={"turn":{"id":turn_id,"status":"inProgress"}})
+    def counts(i,c,o,r,t,w): return {"inputTokens":i,"cachedInputTokens":c,"outputTokens":o,"reasoningOutputTokens":r,"totalTokens":t,"cacheWriteInputTokens":w}
+    def usage(thread,tid,total): send(method="thread/tokenUsage/updated",params={"threadId":thread,"turnId":tid,"tokenUsage":{"total":total,"last":counts(1,0,1,0,2,0)}})
+    usage("other-thread",turn_id,counts(10000,1000,20,0,10020,0))
+    usage("native-thread","other-turn",counts(10000,1000,20,0,10020,0))
     name="get_page_images" if index==0 else "edit_pages"
     if mode=="blocked": name="shell"
     call_id="call-"+str(index)
@@ -1194,11 +1564,15 @@ for index in range(1 if mode=="blocked" else 2):
         sys.exit(0)
     assert result["result"]["success"] is True
     assert result["result"]["contentItems"][0]["type"]=="inputText"
+    usage("native-thread",turn_id,counts(80+120*index,20+32*index,10+30*index,5+22*index,90+150*index,4+8*index))
     send(method="item/completed",params={"threadId":"native-thread","turnId":turn_id,
         "item":{"id":call_id,"type":"dynamicToolCall","tool":name,"namespace":None,
             "arguments":arguments,"status":"completed","success":True}})
     send(method="item/completed",params={"threadId":"native-thread","turnId":turn_id,
         "item":{"id":"answer-"+str(index),"type":"agentMessage","phase":"final_answer","text":"plain answer "+str(index)}})
+    final=counts(120,32,30,22,150,8) if index==0 else counts(210,64,55,41,265,15)
+    usage("native-thread",turn_id,final)
+    usage("native-thread",turn_id,final) # repeated cumulative update is not charged twice
     send(method="turn/completed",params={"threadId":"native-thread","turn":{"id":turn_id,"status":"completed"}})
 "#;
         #[derive(Default)]
@@ -1251,13 +1625,22 @@ for index in range(1 if mode=="blocked" else 2):
                 assert_eq!(first.unwrap_err(), "CODEX_TOOL_BLOCKED");
                 assert!(handler.0.is_empty());
             } else {
-                assert_eq!(first.unwrap().as_deref(), Some("plain answer 0"));
+                let first = first.unwrap();
+                assert_eq!(first.text.as_deref(), Some("plain answer 0"));
+                assert_eq!(first.usage.unwrap().total_tokens, Some(150));
                 let second = codex.session.run_dynamic_turn(&thread,"fixture-model",Some("high"),
                     vec![
                         json!({"type":"text","text":"Continue with requested page image","text_elements":[]}),
                         json!({"type":"image","url":"data:image/png;base64,Zml4dHVyZQ=="})
                     ],&names,&mut handler).await.unwrap();
-                assert_eq!(second.as_deref(), Some("plain answer 1"));
+                assert_eq!(second.text.as_deref(), Some("plain answer 1"));
+                let second_usage = second.usage.unwrap();
+                assert_eq!(second_usage.input_tokens, Some(90));
+                assert_eq!(second_usage.cached_input_tokens, Some(32));
+                assert_eq!(second_usage.cache_write_input_tokens, Some(7));
+                assert_eq!(second_usage.output_tokens, Some(25));
+                assert_eq!(second_usage.reasoning_output_tokens, Some(19));
+                assert_eq!(second_usage.total_tokens, Some(115));
                 assert_eq!(handler.0.len(), 2);
                 assert_eq!(handler.0[0].name, "get_page_images");
                 assert_eq!(handler.0[1].arguments["edits"][0]["pageId"], "page-2");

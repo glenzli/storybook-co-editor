@@ -1,24 +1,22 @@
 import { useCallback, useState } from 'react';
 
-export type AiProvider = 'codex';
+export type AiProvider = 'codex' | 'agy';
 
 export interface AiSettings {
   enabled: boolean;
-  provider: AiProvider;
+  agyEnabled: boolean;
+  polishModel: string | null;
 }
 
-export const AI_PROVIDERS: AiProvider[] = ['codex'];
-
 const ENABLED_STORAGE_KEY = 'storybook-ai-enabled';
-const PROVIDER_STORAGE_KEY = 'storybook-ai-provider';
+const AGY_ENABLED_STORAGE_KEY = 'storybook-ai-agy-enabled';
+const POLISH_MODEL_STORAGE_KEY = 'storybook-ai-polish-model';
 
 export function loadAiSettings(storage: Pick<Storage, 'getItem'>): AiSettings {
-  const storedProvider = storage.getItem(PROVIDER_STORAGE_KEY);
   return {
     enabled: storage.getItem(ENABLED_STORAGE_KEY) === 'true',
-    provider: AI_PROVIDERS.includes(storedProvider as AiProvider)
-      ? storedProvider as AiProvider
-      : 'codex',
+    agyEnabled: storage.getItem(AGY_ENABLED_STORAGE_KEY) === 'true',
+    polishModel: storage.getItem(POLISH_MODEL_STORAGE_KEY) || null,
   };
 }
 
@@ -30,10 +28,16 @@ export function useAiSettings() {
     setSettings(current => ({ ...current, enabled }));
   }, []);
 
-  const setProvider = useCallback((provider: AiProvider) => {
-    localStorage.setItem(PROVIDER_STORAGE_KEY, provider);
-    setSettings(current => ({ ...current, provider }));
+  const setAgyEnabled = useCallback((agyEnabled: boolean) => {
+    localStorage.setItem(AGY_ENABLED_STORAGE_KEY, String(agyEnabled));
+    setSettings(current => ({ ...current, agyEnabled }));
   }, []);
 
-  return { settings, setEnabled, setProvider };
+  const setPolishModel = useCallback((polishModel: string | null) => {
+    if (polishModel) localStorage.setItem(POLISH_MODEL_STORAGE_KEY, polishModel);
+    else localStorage.removeItem(POLISH_MODEL_STORAGE_KEY);
+    setSettings(current => ({ ...current, polishModel }));
+  }, []);
+
+  return { settings, setEnabled, setAgyEnabled, setPolishModel };
 }

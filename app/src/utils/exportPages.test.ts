@@ -9,6 +9,8 @@ vi.mock('../i18n', () => ({
 }));
 
 import type { ProjectState } from '../project/model';
+import { createWorkspaceAssets } from '../project/instance';
+import { adoptPageRegionArtwork, setPageLayout } from '../project/pageComposition';
 import { buildExportPages } from './exportPages';
 
 const projectState: ProjectState = {
@@ -39,5 +41,27 @@ describe('export page selection', () => {
     const pages = buildExportPages(projectState, projectState.visible_images, 'print');
 
     expect(pages.filter(page => page.kind === 'story').map(page => page.story.index)).toEqual([0, 1, 2]);
+  });
+
+  it('uses the captured window and workspace address for original and composition-region artwork in both PDF targets', () => {
+    const book: ProjectState = { ...projectState, storyboard: {
+      page_ids: ['cover', 'print', 'body'], source: '', style: '', scenes: {}, references: [], characters: [],
+    } };
+    const split = { ...book, ...setPageLayout(book, 'body', 'columns') };
+    const composed = { ...split, ...adoptPageRegionArtwork(split, 'body', 'image-2', 'second region.png', 'A scene') };
+    const original = createWorkspaceAssets('http://127.0.0.1:49221', 'book-a');
+    const other = createWorkspaceAssets('http://127.0.0.1:49222', 'book-b');
+    for (const mode of ['print', 'electronic'] as const) {
+      const first = buildExportPages(composed, composed.visible_images.map(original.image), mode, original.image);
+      const second = buildExportPages(composed, composed.visible_images.map(other.image), mode, other.image);
+      const firstStories = first.flatMap(page => page.kind === 'story' ? [page.story] : []);
+      const secondStories = second.flatMap(page => page.kind === 'story' ? [page.story] : []);
+      expect(firstStories[0].image.source).toBe('http://127.0.0.1:49221/workspaces/book-a/images/cover.png');
+      expect(firstStories[firstStories.length - 1].imageLayers?.map(layer => layer.source)).toEqual([
+        'http://127.0.0.1:49221/workspaces/book-a/images/page-2.png',
+        'http://127.0.0.1:49221/workspaces/book-a/images/second%20region.png',
+      ]);
+      expect(secondStories[secondStories.length - 1].imageLayers?.[1].source).toBe('http://127.0.0.1:49222/workspaces/book-b/images/second%20region.png');
+    }
   });
 });

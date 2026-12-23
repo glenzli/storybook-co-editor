@@ -1,9 +1,14 @@
 //! The editor's transport-independent tool catalog. Both Codex DynamicToolSpec
 //! and local MCP expose these same sparse arguments and use this parser.
-use crate::storyboard_assets::is_reference_filename;
+use crate::editor_context::{
+    EditorContextPart, EditorContextRequest, EditorContextScope, DEFAULT_FONT_LIMIT, MAX_FONT_LIMIT,
+};
+use crate::storyboard_assets::{is_reference_filename, MAX_SOURCE_UNITS};
 use crate::storyboard_chat::valid_editor_page_edit;
 use crate::storyboard_jobs::valid_id;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 const INVALID: &str = "STUDIO_TOOL_ARGUMENTS_INVALID";
 const MAX_ARGUMENT_BYTES: usize = 1_536_000;
@@ -12,11 +17,30 @@ const REGION_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 const COLOR_PATTERN: &str = "^#[0-9A-Fa-f]{6}$";
 const REFERENCE_PATTERN: &str = "^style-ref-[0-9a-f]{64}\\.(png|jpg|webp|gif)$";
 const MAX_REFERENCES: usize = 6;
+const DEFAULT_HISTORY_LIMIT: usize = 10;
+const MAX_HISTORY_LIMIT: usize = 32;
+const DEFAULT_MANUSCRIPT_LIMIT: usize = 8_000;
+const MAX_MANUSCRIPT_LIMIT: usize = 20_000;
+const MAX_CURSOR: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EditorHistoryDetail {
+    #[default]
+    Compact,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ManuscriptSource {
+    Attached,
+    #[default]
+    Stored,
+}
 
 pub(crate) enum EditorToolCall {
-    Context {
-        page_ids: Option<Vec<String>>,
-    },
+    Context(EditorContextRequest),
     PageImages {
         page_ids: Vec<String>,
         rendered: bool,
@@ -26,7 +50,20 @@ pub(crate) enum EditorToolCall {
         region_id: String,
         candidate_id: Option<String>,
     },
-    Manuscript,
+    Manuscript {
+        source: ManuscriptSource,
+        offset: usize,
+        limit: usize,
+    },
+    DescribeTools {
+        names: Vec<String>,
+    },
+    History {
+        sequences: Option<Vec<u64>>,
+        after_sequence: Option<u64>,
+        limit: usize,
+        detail: EditorHistoryDetail,
+    },
     /// Internal typed operation envelope, shared by the native chat plan resolver
     /// and the frontend executor. It is never exposed as a model output schema.
     Plan(Value),
@@ -124,8 +161,8 @@ fn region_edit_schema() -> Value {
         json!({
             "id":region_id(),"kind":choice(&["image","text"]),"action":choice(&["create","update","remove"]),
             "name":text(120,true),"rect":region_rect_schema(),"language_rect":region_rect_schema(),
-            "clear_language_rect":{"type":"boolean","enum":[true]},"scene":text(4000,false),
-            "fit":choice(&["cover","contain"]),"adjustments":adjustments,"text":text(8000,false),
+            "clear_language_rect":{"type":"boolean","enum":[true]},"auto_height":{"type":"boolean"},"scene":text(4000,false),
+            "fit":choice(&["cover","contain"]),"adjustments":adjustments,"clear_artwork":{"type":"boolean","enum":[true]},"text":text(8000,false),
             "style":style,"role":choice(&["author"]),"slot":integer(0,9_007_199_254_740_991)
         }),
         &["id", "kind", "action"],
@@ -156,6 +193,12 @@ pub(crate) fn valid_region_edit(edit: &Value) -> bool {
     let Some(fields) = edit.as_object() else {
         return false;
     };
+    if fields.contains_key("clear_artwork") {
+        return fields.len() == 4
+            && edit["kind"] == "image"
+            && edit["action"] == "update"
+            && edit["clear_artwork"] == true;
+    }
     if edit["action"] == "remove" {
         return fields.len() == 3;
     }
@@ -181,6 +224,7 @@ pub(crate) fn valid_region_edit(edit: &Value) -> bool {
         return ![
             "language_rect",
             "clear_language_rect",
+            "auto_height",
             "text",
             "style",
             "role",
@@ -214,6 +258,8 @@ fn page_changes_schema() -> Value {
     object(
         json!({
             "text":text(8000,false), "scene":text(4000,true),
+            "clearContent":choice(&["artwork","all"]),
+            "hideText":{"type":"boolean"},
             "textLayer":choice(&["main","author"]), "typographyScope":choice(&["page","bodyDefault"]),
             "fontFamily":text(128,true), "fontSize":number(8.0,100.0),
             "fontWeight":{"type":"integer","enum":[300,400,700]}, "lineHeight":number(1.0,2.2),
@@ -237,8 +283,7 @@ fn spec(name: &str, description: &str, input_schema: Value) -> Value {
     json!({"type":"function","name":name,"description":description,"inputSchema":input_schema})
 }
 
-/// Flat FunctionDynamicToolSpec, as accepted by Codex App Server thread/start.
-pub(crate) fn tool_specs() -> Vec<Value> {
+fn build_full_tool_specs() -> Vec<Value> {
     let page = object(
         json!({"text":text(8000,false),"scene":text(4000,true)}),
         &["text", "scene"],
@@ -256,13 +301,36 @@ pub(crate) fn tool_specs() -> Vec<Value> {
         object(json!({"kind":choice(&["target"]),"label":text(120,true),"answer":text(4000,true),"target":target_schema()}), &["kind","label","answer","target"])
     ]});
     vec![
-        spec("get_editor_context", "Read the current book, selected page and region, stable page IDs, and each page's regions (stable ID, kind, name, normalized geometry, text or scene, fit, artwork source and style). Includes language, character cards, fonts and pending candidate IDs with page/region scope. All actual pages including print-only pages are editable. Omit pageIds or pass an empty array for the whole context. Use these IDs for later tools.", object(json!({"pageIds":page_ids(0,122)}), &[])),
+        spec("get_editor_context", concat!(
+            "Read selected live editor facts by part. Without pageIds the default scope is selection; scope=book selects every actual page. Explicit pageIds override scope. Empty pageIds is equivalent to omitting them. ",
+            "Default parts are text and scene, plus compact book page/character index (and candidate IDs) when no exact page IDs are supplied. Text and scene include the independent region IDs and applicable contents of composed pages. ",
+            "Use layout for page presets and normalized region geometry; format for text typography and styles; image for artwork facts, fit and adjustments; style for book art direction; characters for complete cards; draft for the current pagination proposal; candidates for pending review details; project for book identity; index for compact book IDs. ",
+            "Use fonts for available font families and weights, optionally with fontQuery (case-insensitive substring), fontOffset and fontLimit (default 40, maximum 100). Continue with fontPagination.nextOffset. Supplying font query or paging arguments also requests fonts. ",
+            "For complete editor context explicitly use scope=book and parts=[all]; that retains the complete font catalog unless font query or paging arguments are supplied. All actual pages including print-only pages are editable. Use the stable page/region/candidate IDs for later tools."
+        ), object(json!({
+            "pageIds":page_ids(0,122),"parts":array(choice(EditorContextPart::NAMES),1,EditorContextPart::NAMES.len(),true),
+            "scope":{"type":"string","enum":["selection","book"],"default":"selection"},
+            "fontQuery":text(128,true),"fontOffset":integer(0,1_000_000),
+            "fontLimit":{"type":"integer","minimum":1,"maximum":MAX_FONT_LIMIT,"default":DEFAULT_FONT_LIMIT}
+        }), &[])),
         spec("get_page_images", "Read up to six specified page images. rendered=true gives the complete composited editor preview with every image and text region. The default false reads original artwork only on legacy single-picture pages. For a composed page use rendered=true or get_region_image for one specific original. Any actual page can be previewed, including blank or print-only pages. Current revisions and exact page IDs only.", object(json!({"pageIds":page_ids(1,MAX_REFERENCES),"rendered":{"type":"boolean","default":false}}), &["pageIds"])),
         spec("get_region_image", "Read the actual original artwork of one exact image region, or the unadopted review candidate if candidateId is supplied. Copy the page ID, region ID and optional current candidate ID from editor context. The returned image is independent of other page regions and their text.", object(json!({"pageId":id(),"regionId":region_id(),"candidateId":id()}), &["pageId","regionId"])),
-        spec("get_manuscript", "Read the saved manuscript when required for the user's current task. An attached manuscript may already be in conversation context.", object(json!({}), &[])),
+        spec("get_manuscript", "Read a segment of the original manuscript when required. source=stored reads the project's saved manuscript (default); source=attached reads the current native turn's attached manuscript if available. Offsets count Unicode scalar characters from zero, default limit 8000 and maximum 20000. The result reports availability, totalChars, manuscript and nextOffset (null at the end). Use nextOffset to continue. An unavailable source has manuscript=null.", object(json!({
+            "source":{"type":"string","enum":["attached","stored"],"default":"stored"},
+            "offset":integer(0,MAX_SOURCE_UNITS as u64),
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_MANUSCRIPT_LIMIT,"default":DEFAULT_MANUSCRIPT_LIMIT}
+        }), &[])),
+        spec("describe_editor_tools", "Return the complete canonical function definitions, exact schemas, limits and detailed operation rules for the named tools. Supply exact tool names; use this when a compact tool definition lacks a needed detail.", object(json!({"names":array(text(80,true),1,21,true)}), &["names"])),
+        spec("get_editor_history", "Read retained native editor conversation exchanges by logical sequence number. Pass explicit sequences to retrieve those exact entries, or afterSequence for ascending entries strictly after that cursor; without either, returns the latest limit entries (default 10, maximum 32). Exact sequences are independent of limit and cannot be combined with afterSequence. detail=compact (default) gives concise exchange facts; detail=full expands the retained original exchange. Missing requested sequences are unavailable. External MCP clients do not have access to this internal thread.", object(json!({
+            "sequences":array(integer(1,MAX_CURSOR),1,MAX_HISTORY_LIMIT,true),"afterSequence":integer(0,MAX_CURSOR),
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_HISTORY_LIMIT,"default":DEFAULT_HISTORY_LIMIT},
+            "detail":{"type":"string","enum":["compact","full"],"default":"compact"}
+        }), &[])),
         spec("edit_pages", concat!(
             "Change existing pages in one undoable batch using stable page IDs. Each changes object is sparse: omit untouched fields. ",
             "Use text for reader text (including the separate title page), scene for storyboard direction alone, and reversible fields for typography/image filters. All actual pages, including a print-only or blank back cover, are editable regardless of their electronic-export flags. ",
+            "To clear a page, clearContent=artwork removes all artwork while preserving its layout, captions in every edition and scenes; clearContent=all makes an ordinary blank page, clearing artwork, every caption/byline, scenes, region layout and canvas background without deleting the page. Supply clearContent alone in changes. Use edit_page_regions clear_artwork for one image region. ",
+            "hideText=true hides all page captions and cover byline visually in every edition; false shows them. It preserves text, artwork, geometry, print-only status and typography; it is page-wide, independent of author or body-default typography scopes. ",
             "Author typography uses textLayer=author on the cover; default main. Use edit_cover for the cover title/byline wording. ",
             "typographyScope=bodyDefault changes shared body fontFamily, fontSize, fontWeight or lineHeight; page overrides take precedence. ",
             "Choose an available fontFamily/weight from context. Text offsets are canvas pixels (+X right, +Y down); image offsets are percent. ",
@@ -271,8 +339,8 @@ pub(crate) fn tool_specs() -> Vec<Value> {
         ), object(json!({"edits":array(object(json!({"pageId":id(),"changes":page_changes_schema()}), &["pageId","changes"]),1,120,false)}), &["edits"])),
         spec("edit_cover", "Change the reader-facing book title on the cover and/or author byline independently, without changing pagination or publication metadata. Use edit_pages for the separate title page. Supply only the fields to update; empty string clears a field.", object(json!({"cover":text(8000,false),"author":text(8000,false)}), &[])),
         spec("paginate", "Propose ordered body pages for review, with separate reader text and complete independent illustration scene. Include cover title and author. Omit title to preserve the existing title page and its text, or leave a book without one unchanged. Supply a string (including empty) to explicitly retain or create a title page. Supply null only when explicitly requested to remove or omit it. The editor assigns actual body page IDs when the proposal is adopted.", object(json!({"cover":text(8000,false),"author":text(8000,false),"title":nullable(text(8000,false)),"pages":array(page,1,120,false)}), &["cover","author","pages"])),
-        spec("set_page_layout", "Set the composition preset on an actual page. columns and rows provide two panels, grid provides four. diagonal-down starts with an upper-left illustration and a lower-right illustration, while diagonal-up mirrors them. Both diagonal presets alternate rectangular illustrations and opposite captions from top to bottom. free retains custom geometry, and single preserves existing regions and content. Initial presets assign deterministic region IDs image-1, image-2 and text-1, text-2, etc. Existing IDs are preserved and removed IDs are never reused. The receipt includes the projected regions so later calls in this turn may address them. Use edit_page_regions for individual changes.", object(json!({"pageId":id(),"preset":choice(&["single","columns","rows","grid","diagonal-down","diagonal-up","free"])}), &["pageId","preset"])),
-        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. language_rect or clear_language_rect=true changes geometry only in the active text edition. All art and default geometry are shared across editions. Image fields: scene, fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Remove affects only the exact region (including its text slot in editions); omit all other fields. The returned projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
+        spec("set_page_layout", "Set the composition preset on an actual page. single collapses to one full-page image and one primary caption, keeping a separate cover author region. Optional keepImageRegionId is only valid for single and must identify an existing image region; otherwise the first region with artwork is kept, then the first empty region or a new one. The other image regions are retired; all caption slots are combined in reading order within each edition, retaining the primary caption and retiring extras. single preserves the surviving IDs; removed IDs are never reused. Other presets retain existing content: columns/rows provide two panels, grid four, diagonal-down starts upper-left and diagonal-up mirrors it with opposing captions, and free retains custom geometry. Receipts include the projected regions for subsequent calls. Use edit_page_regions for individual changes.", object(json!({"pageId":id(),"preset":choice(&["single","columns","rows","grid","diagonal-down","diagonal-up","free"]),"keepImageRegionId":region_id()}), &["pageId","preset"])),
+        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Rectangles must fit within the page. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height is shared between editions. Other image fields: scene, fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
         spec("generate_page", "Request one illustration for an actual single-picture legacy page, including blank cover, title, or print-only back cover. Use generate_region for composed pages. Use its exact stable page ID. Include a complete proposed scene when changing the visual narrative and instructions for artwork. To refine an unadopted candidate, use its exact candidateId from current context for this page. The editor stages the image and scene for review by default. review=false may only be used for an initial missing illustration when immediate adoption is requested.", object(json!({"pageId":id(),"scene":text(4000,true),"instructions":text(8000,false),"candidateId":id(),"review":{"type":"boolean","default":true}}), &["pageId"])),
         spec("generate_region", "Stage creation/refinement of one independent image region, using its exact pageId and regionId. Regions created earlier in this same turn are valid. Explicitly requested distinct image regions on the same page may each be generated with separate calls; generation remains independent and each is normally reviewed. Optional scene is the complete candidate direction and is adopted only with the artwork; instructions are the requested visual changes. candidateId picks an exact current review candidate for this same region. review=false only for a missing illustration and immediate adoption requested.", object(json!({"pageId":id(),"regionId":region_id(),"scene":text(4000,true),"instructions":text(8000,false),"candidateId":id(),"review":{"type":"boolean","default":true}}), &["pageId","regionId"])),
         spec("edit_character", "Update the description of an existing reusable character card by stable character ID, preserving compatible identity details.", object(json!({"characterId":id(),"description":text(1000,false)}), &["characterId","description"])),
@@ -286,10 +354,143 @@ pub(crate) fn tool_specs() -> Vec<Value> {
     ]
 }
 
+fn full_catalog() -> &'static [Value] {
+    static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
+    CATALOG.get_or_init(build_full_tool_specs)
+}
+
+/// Complete transport-independent definitions. The same catalog validates every
+/// tool call and supplies on-demand definitions to the model.
+pub(crate) fn full_tool_specs() -> Vec<Value> {
+    full_catalog().to_vec()
+}
+
+pub(crate) fn compact_schema(schema: &mut Value) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    // Types, alternatives, enum choices, defaults, required members and
+    // additionalProperties remain visible. Mechanical bounds are enforced
+    // against the full schema when the call arrives.
+    for key in [
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    ] {
+        fields.remove(key);
+    }
+    if let Some(properties) = fields.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.values_mut().for_each(compact_schema);
+    }
+    if let Some(items) = fields.get_mut("items") {
+        compact_schema(items);
+    }
+    if let Some(alternatives) = fields.get_mut("anyOf").and_then(Value::as_array_mut) {
+        alternatives.iter_mut().for_each(compact_schema);
+    }
+}
+
+fn concise_description(name: &str) -> &'static str {
+    match name {
+        "get_editor_context" => "Read requested editor facts. Default: selection text/scene and compact index. Use pageIds or scope=book with parts; all/book explicitly expands the complete context. Fonts are read separately with query/paging.",
+        "get_page_images" => "Read up to six page images. rendered=true includes layout; false reads a legacy single-picture original. Use get_region_image for a composed original.",
+        "get_region_image" => "Read one exact image region's original or pending candidate by pageId, regionId and optional candidateId.",
+        "get_manuscript" => "Read attached or stored manuscript (stored default). Unicode-character offset/limit, default 8000, max 20000. Continue at nextOffset.",
+        "describe_editor_tools" => "Read complete schemas and detailed rules for named tools.",
+        "get_editor_history" => "Read retained dialogue by exact sequences or afterSequence cursor; default latest 10, limit 1–32; detail compact/full.",
+        "edit_pages" => "Sparse edits to actual page IDs. hideText true/false hides/shows captions and byline in every edition, preserving content. clearContent alone: artwork preserves layout/text/scenes; all clears content/layout/background but keeps page ID. Text and scene independent; region edits for composed geometry.",
+        "edit_cover" => "Set cover title and/or author wording. Omit unchanged fields; empty text clears. Separate title page uses edit_pages.",
+        "paginate" => "Draft ordered body pages for review with text and scene. title omitted preserves, null removes, string retains/creates. Editor assigns actual IDs.",
+        "set_page_layout" => "Set a page preset. single keeps one full-page image (optional exact keepImageRegionId; default first with art) and merges captions in each edition, retiring extras. Other presets retain content; diagonal-down starts upper-left, diagonal-up mirrors it. Receipts give projected IDs.",
+        "edit_page_regions" => "Create/update/remove exact regions. Text auto_height true sizes to content, false uses stored height; new defaults auto. Image/update clear_artwork=true alone detaches art. Create needs name+rect; remove retires exact ID and omits other fields.",
+        "generate_page" => "Request one legacy page illustration for review; use an exact candidateId to refine. Use scene for complete proposed direction; review=false only for immediate adoption of missing art.",
+        "generate_region" => "Request one image region's illustration for review by exact pageId/regionId. Each distinct region is independent; candidateId refines existing review.",
+        "edit_character" => "Update an existing reusable character description by exact characterId.",
+        "generate_character" => "Request a reusable character reference or turnaround. Use exact existing ID/name, or omit ID for a new card.",
+        "extract_characters" => "Extract depicted characters into reusable cards. Read page art before crop boxes (normalized 0–1000); reuse exact existing IDs/names.",
+        "set_style" => "Set complete book-wide art direction. Empty clears.",
+        "save_style_references" => "Save one to six attached reference filenames or illustrated body-page IDs as style references; optional style text.",
+        "generate_style" => "Request a standalone artwork style sample for review; optional reference IDs and complete proposedStyle.",
+        "show_target" => "Navigate to an actual page, region, character, style or script.",
+        "ask_user" => "Ask a concise question with optional choices; a target choice can pin the editor target.",
+        _ => unreachable!("catalog tool must have a visible description"),
+    }
+}
+
+/// Flat FunctionDynamicToolSpec accepted by Codex and advertised through AGY/MCP.
+pub(crate) fn tool_specs() -> Vec<Value> {
+    static VISIBLE: OnceLock<Vec<Value>> = OnceLock::new();
+    VISIBLE
+        .get_or_init(|| {
+            full_tool_specs()
+                .into_iter()
+                .map(|mut tool| {
+                    let description =
+                        concise_description(tool["name"].as_str().expect("catalog tool name"));
+                    tool["description"] = json!(description);
+                    compact_schema(&mut tool["inputSchema"]);
+                    tool
+                })
+                .collect()
+        })
+        .clone()
+}
+
+pub(crate) fn describe_editor_tools(names: &[String]) -> Result<Value, String> {
+    let tools = names
+        .iter()
+        .map(|name| {
+            full_catalog()
+                .iter()
+                .find(|tool| tool["name"].as_str() == Some(name.as_str()))
+                .cloned()
+                .ok_or_else(|| "STUDIO_TOOL_UNKNOWN".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({"tools":tools}))
+}
+
+pub(crate) fn manuscript_chunk(
+    source: ManuscriptSource,
+    text: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, String> {
+    if offset > MAX_SOURCE_UNITS || !(1..=MAX_MANUSCRIPT_LIMIT).contains(&limit) {
+        return Err("STORYBOARD_REQUEST_INVALID".into());
+    }
+    if text
+        .is_some_and(|text| text.contains('\0') || text.encode_utf16().count() > MAX_SOURCE_UNITS)
+    {
+        return Err("STORYBOARD_SOURCE_TOO_LARGE".into());
+    }
+    let Some(text) = text else {
+        return Ok(
+            json!({"source":source,"available":false,"offset":offset,"manuscript":null,"totalChars":0,"nextOffset":null}),
+        );
+    };
+    let total = text.chars().count();
+    let manuscript: String = text.chars().skip(offset).take(limit).collect();
+    let next = offset + manuscript.chars().count();
+    Ok(
+        json!({"source":source,"available":true,"offset":offset,"manuscript":manuscript,"totalChars":total,"nextOffset":(next < total).then_some(next)}),
+    )
+}
+
 pub(crate) fn is_read_tool(name: &str) -> bool {
     matches!(
         name,
-        "get_editor_context" | "get_page_images" | "get_region_image" | "get_manuscript"
+        "get_editor_context"
+            | "get_page_images"
+            | "get_region_image"
+            | "get_manuscript"
+            | "describe_editor_tools"
+            | "get_editor_history"
     )
 }
 
@@ -446,24 +647,59 @@ fn references(args: &Value, allow_empty: bool) -> Result<Value, String> {
     Ok(json!({"pageIds":pages,"attachmentFilenames":files}))
 }
 
+fn context_request(args: &Value) -> Result<EditorContextRequest, String> {
+    use EditorContextPart::*;
+    let page_ids = args
+        .get("pageIds")
+        .map(strings)
+        .filter(|ids| !ids.is_empty());
+    let font_page_requested = ["fontQuery", "fontOffset", "fontLimit"]
+        .iter()
+        .any(|key| args.get(*key).is_some());
+    let mut parts: Vec<EditorContextPart> = if let Some(parts) = args.get("parts") {
+        serde_json::from_value(parts.clone()).map_err(|_| INVALID)?
+    } else if font_page_requested {
+        vec![Fonts]
+    } else if page_ids.is_some() {
+        vec![Text, Scene]
+    } else {
+        EditorContextRequest::default().parts
+    };
+    if font_page_requested && !parts.contains(&All) && !parts.contains(&Fonts) {
+        parts.push(Fonts);
+    }
+    let scope: EditorContextScope = args
+        .get("scope")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|_| INVALID)?
+        .unwrap_or_default();
+    Ok(EditorContextRequest {
+        page_ids,
+        parts,
+        scope,
+        font_query: args["fontQuery"].as_str().map(str::to_owned),
+        font_offset: args["fontOffset"].as_u64().unwrap_or(0) as usize,
+        font_limit: args["fontLimit"]
+            .as_u64()
+            .unwrap_or(DEFAULT_FONT_LIMIT as u64) as usize,
+        font_page_requested,
+    })
+}
+
 /// Parse the model/client's sparse tool arguments using the catalog schema,
 /// then translate to the editor's existing typed operations. No user prose is matched.
 pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall, String> {
     if serde_json::to_vec(args).map_or(true, |encoded| encoded.len() > MAX_ARGUMENT_BYTES) {
         return Err(argument_error("$", "ARGUMENT_SIZE_LIMIT"));
     }
-    let specification = tool_specs()
-        .into_iter()
+    let specification = full_catalog()
+        .iter()
         .find(|tool| tool["name"] == name)
         .ok_or("STUDIO_TOOL_UNKNOWN")?;
     validate_schema(&specification["inputSchema"], args, "$")?;
     let call = match name {
-        "get_editor_context" => EditorToolCall::Context {
-            page_ids: args
-                .get("pageIds")
-                .map(strings)
-                .filter(|ids| !ids.is_empty()),
-        },
+        "get_editor_context" => EditorToolCall::Context(context_request(args)?),
         "get_page_images" => EditorToolCall::PageImages {
             page_ids: strings(&args["pageIds"]),
             rendered: args["rendered"].as_bool().unwrap_or(false),
@@ -473,7 +709,57 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
             region_id: args["regionId"].as_str().ok_or(INVALID)?.to_owned(),
             candidate_id: args["candidateId"].as_str().map(str::to_owned),
         },
-        "get_manuscript" => EditorToolCall::Manuscript,
+        "get_manuscript" => EditorToolCall::Manuscript {
+            source: args
+                .get("source")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| INVALID)?
+                .unwrap_or_default(),
+            offset: args["offset"].as_u64().unwrap_or(0) as usize,
+            limit: args["limit"]
+                .as_u64()
+                .unwrap_or(DEFAULT_MANUSCRIPT_LIMIT as u64) as usize,
+        },
+        "describe_editor_tools" => {
+            let names = strings(&args["names"]);
+            if names.iter().any(|name| {
+                !full_catalog()
+                    .iter()
+                    .any(|tool| tool["name"].as_str() == Some(name.as_str()))
+            }) {
+                return Err("STUDIO_TOOL_UNKNOWN".into());
+            }
+            EditorToolCall::DescribeTools { names }
+        }
+        "get_editor_history" => {
+            let sequences = args["sequences"]
+                .as_array()
+                .map(|sequences| {
+                    sequences
+                        .iter()
+                        .map(|value| value.as_u64().ok_or(INVALID))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let after_sequence = args["afterSequence"].as_u64();
+            if sequences.is_some() && after_sequence.is_some() {
+                return Err(argument_error("$", "HISTORY_CURSOR_CONFLICT"));
+            }
+            EditorToolCall::History {
+                sequences,
+                after_sequence,
+                limit: args["limit"]
+                    .as_u64()
+                    .unwrap_or(DEFAULT_HISTORY_LIMIT as u64) as usize,
+                detail: args
+                    .get("detail")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|_| INVALID)?
+                    .unwrap_or_default(),
+            }
+        }
         "edit_pages" => {
             let actions = args["edits"]
                 .as_array()
@@ -532,9 +818,20 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
             }
             plan_actions(vec![action])
         }
-        "set_page_layout" => plan_actions(vec![
-            json!({"type":"layout","pageId":args["pageId"],"preset":args["preset"]}),
-        ]),
+        "set_page_layout" => {
+            let mut action =
+                json!({"type":"layout","pageId":args["pageId"],"preset":args["preset"]});
+            if let Some(keep) = args.get("keepImageRegionId") {
+                if args["preset"] != "single" {
+                    return Err(argument_error(
+                        "$.keepImageRegionId",
+                        "SINGLE_LAYOUT_REQUIRED",
+                    ));
+                }
+                action["keepImageRegionId"] = keep.clone();
+            }
+            plan_actions(vec![action])
+        }
         "edit_page_regions" => {
             let edits = args["edits"].as_array().ok_or(INVALID)?;
             for (index, edit) in edits.iter().enumerate() {
@@ -728,6 +1025,165 @@ pub(crate) fn parse_legacy_batch(actions: &[Value]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_layout_keep_is_exact_optional_and_shared_with_legacy_batches() {
+        let expected = json!({"actions":[{"type":"layout","pageId":"p1","preset":"single","keepImageRegionId":"image-2"}]});
+        assert_eq!(
+            plan(
+                "set_page_layout",
+                json!({"pageId":"p1","preset":"single","keepImageRegionId":"image-2"})
+            ),
+            expected
+        );
+        assert_eq!(
+            parse_legacy_batch(expected["actions"].as_array().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            plan("set_page_layout", json!({"pageId":"p1","preset":"single"})),
+            json!({"actions":[{"type":"layout","pageId":"p1","preset":"single"}]})
+        );
+        for args in [
+            json!({"pageId":"p1","preset":"columns","keepImageRegionId":"image-2"}),
+            json!({"pageId":"p1","preset":"single","keepImageRegionId":"../asset"}),
+            json!({"pageId":"p1","preset":"single","keepImageRegionId":null}),
+            json!({"pageId":"p1","preset":"single","source":"injected.png"}),
+        ] {
+            assert!(parse_tool_call("set_page_layout", &args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn visibility_and_auto_height_have_shared_strict_boolean_tool_fields() {
+        for hidden in [true, false] {
+            let raw = json!({"edits":[{"pageId":"p1","changes":{"hideText":hidden}}]});
+            let expected = json!({"actions":[{"type":"edit","pageId":"p1","hideText":hidden}]});
+            assert_eq!(plan("edit_pages", raw), expected);
+            assert_eq!(
+                parse_legacy_batch(expected["actions"].as_array().unwrap()).unwrap(),
+                expected
+            );
+            let edit = json!({"id":"text-1","kind":"text","action":"update","auto_height":hidden,"language_rect":{"height":0.2}});
+            assert_eq!(
+                plan("edit_page_regions", json!({"pageId":"p1","edits":[edit]}))["actions"][0]
+                    ["edits"][0],
+                edit
+            );
+        }
+        for changes in [
+            json!({"hideText":"true"}),
+            json!({"hideText":null}),
+            json!({"hideText":true,"clearContent":"all"}),
+            json!({"hideText":true,"textLayer":"author","fontSize":12}),
+            json!({"hideText":false,"typographyScope":"bodyDefault","fontSize":20}),
+        ] {
+            assert!(
+                parse_tool_call(
+                    "edit_pages",
+                    &json!({"edits":[{"pageId":"p1","changes":changes}]})
+                )
+                .is_err(),
+                "{changes}"
+            );
+        }
+        for edit in [
+            json!({"id":"image-1","kind":"image","action":"update","auto_height":false}),
+            json!({"id":"text-1","kind":"text","action":"remove","auto_height":true}),
+            json!({"id":"text-1","kind":"text","action":"update","auto_height":"auto"}),
+            json!({"id":"text-1","kind":"text","action":"update","auto_height":null}),
+        ] {
+            assert!(
+                parse_tool_call("edit_page_regions", &json!({"pageId":"p1","edits":[edit]}))
+                    .is_err(),
+                "{edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_clear_operations_share_canonical_and_legacy_wire_validation() {
+        let region = json!({"id":"image-2","kind":"image","action":"update","clear_artwork":true});
+        let region_plan = plan("edit_page_regions", json!({"pageId":"p1","edits":[region]}));
+        assert_eq!(
+            region_plan["actions"][0],
+            json!({"type":"regions","pageId":"p1","edits":[region]})
+        );
+        for scope in ["artwork", "all"] {
+            let expected = json!({"actions":[{"type":"edit","pageId":"p1","clearContent":scope}]});
+            assert_eq!(
+                plan(
+                    "edit_pages",
+                    json!({"edits":[{"pageId":"p1","changes":{"clearContent":scope}}]})
+                ),
+                expected
+            );
+            assert_eq!(
+                parse_legacy_batch(expected["actions"].as_array().unwrap()).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_legacy_batch(region_plan["actions"].as_array().unwrap()).unwrap(),
+            region_plan
+        );
+        for edits in [
+            json!({"clearContent":"artwork","text":"Other"}),
+            json!({"clearContent":"all","scene":null}),
+            json!({"clearContent":"all","textLayer":"main"}),
+            json!({"clearContent":"artwork","resetImage":true}),
+            json!({"clearContent":"all","source":"injected.png"}),
+            json!({"clearContent":"page"}),
+            json!({"clearContent":true}),
+        ] {
+            assert!(
+                parse_tool_call(
+                    "edit_pages",
+                    &json!({"edits":[{"pageId":"p1","changes":edits}]})
+                )
+                .is_err(),
+                "{edits}"
+            );
+        }
+        assert!(parse_legacy_batch(&[
+            json!({"type":"edit","pageId":"p1","clearContent":"all","text":"Other"})
+        ])
+        .is_err());
+        for edit in [
+            json!({"id":"image-2","kind":"image","action":"update","clear_artwork":false}),
+            json!({"id":"image-2","kind":"image","action":"update","clear_artwork":null}),
+            json!({"id":"image-2","kind":"image","action":"update","clear_artwork":true,"source":"injected.png"}),
+            json!({"id":"image-2","kind":"image","action":"update","clear_artwork":true,"scene":"Other"}),
+            json!({"id":"image-2","kind":"image","action":"remove","clear_artwork":true}),
+            json!({"id":"image-2","kind":"image","action":"create","name":"New","rect":{"x":0,"y":0,"width":1,"height":1},"clear_artwork":true}),
+            json!({"id":"text-2","kind":"text","action":"update","clear_artwork":true}),
+        ] {
+            assert!(
+                parse_tool_call("edit_page_regions", &json!({"pageId":"p1","edits":[edit]}))
+                    .is_err(),
+                "{edit}"
+            );
+        }
+        let visible = tool_specs();
+        let page = visible
+            .iter()
+            .find(|tool| tool["name"] == "edit_pages")
+            .unwrap();
+        assert_eq!(
+            page["inputSchema"]["properties"]["edits"]["items"]["properties"]["changes"]
+                ["properties"]["clearContent"]["enum"],
+            json!(["artwork", "all"])
+        );
+        let regions = visible
+            .iter()
+            .find(|tool| tool["name"] == "edit_page_regions")
+            .unwrap();
+        assert_eq!(
+            regions["inputSchema"]["properties"]["edits"]["items"]["properties"]["clear_artwork"]
+                ["enum"],
+            json!([true])
+        );
+    }
     use std::collections::HashSet;
 
     fn plan(name: &str, args: Value) -> Value {
@@ -752,6 +1208,8 @@ mod tests {
                 "get_page_images",
                 "get_region_image",
                 "get_manuscript",
+                "describe_editor_tools",
+                "get_editor_history",
                 "edit_pages",
                 "edit_cover",
                 "paginate",
@@ -790,11 +1248,11 @@ mod tests {
         for args in [json!({}), json!({"pageIds":[]})] {
             assert!(matches!(
                 parse_tool_call("get_editor_context", &args),
-                Ok(EditorToolCall::Context { page_ids: None })
+                Ok(EditorToolCall::Context(request)) if request == EditorContextRequest::default()
             ));
         }
         assert!(
-            matches!(parse_tool_call("get_editor_context", &json!({"pageIds":["page-2"]})), Ok(EditorToolCall::Context {page_ids:Some(ids)}) if ids == ["page-2"])
+            matches!(parse_tool_call("get_editor_context", &json!({"pageIds":["page-2"]})), Ok(EditorToolCall::Context(request)) if request.page_ids == Some(vec!["page-2".to_owned()]) && request.parts == [EditorContextPart::Text,EditorContextPart::Scene])
         );
         assert!(parse_tool_call("get_page_images", &json!({"pageIds":[]})).is_err());
         assert!(
@@ -809,8 +1267,181 @@ mod tests {
         ));
         assert!(matches!(
             parse_tool_call("get_manuscript", &json!({})),
-            Ok(EditorToolCall::Manuscript)
+            Ok(EditorToolCall::Manuscript {
+                source: ManuscriptSource::Stored,
+                offset: 0,
+                limit: DEFAULT_MANUSCRIPT_LIMIT
+            })
         ));
+    }
+
+    #[test]
+    fn concise_definitions_keep_shapes_while_full_catalog_enforces_exact_bounds() {
+        let visible = tool_specs();
+        let full = full_tool_specs();
+        assert_eq!(visible.len(), full.len());
+        assert!(
+            serde_json::to_vec(&visible).unwrap().len() < serde_json::to_vec(&full).unwrap().len()
+        );
+        for (short, complete) in visible.iter().zip(&full) {
+            assert_eq!(short["name"], complete["name"]);
+            let mut schema = complete["inputSchema"].clone();
+            compact_schema(&mut schema);
+            assert_eq!(short["inputSchema"], schema);
+        }
+        let short = visible
+            .iter()
+            .find(|tool| tool["name"] == "edit_page_regions")
+            .unwrap();
+        let complete = full
+            .iter()
+            .find(|tool| tool["name"] == "edit_page_regions")
+            .unwrap();
+        let short_item = &short["inputSchema"]["properties"]["edits"]["items"];
+        let full_item = &complete["inputSchema"]["properties"]["edits"]["items"];
+        assert_eq!(short_item["required"], json!(["id", "kind", "action"]));
+        assert_eq!(short_item["additionalProperties"], false);
+        assert_eq!(
+            short_item["properties"]["kind"]["enum"],
+            json!(["image", "text"])
+        );
+        assert!(short_item["properties"]["id"].get("pattern").is_none());
+        assert_eq!(full_item["properties"]["id"]["pattern"], REGION_ID_PATTERN);
+        assert!(parse_tool_call(
+            "edit_page_regions",
+            &json!({"pageId":"p1","edits":[{"id":"../invalid","kind":"text","action":"remove"}]})
+        )
+        .is_err());
+        assert!(parse_tool_call(
+            "edit_pages",
+            &json!({"edits":[{"pageId":"p1","changes":{"fontSize":101}}]})
+        )
+        .is_err());
+        let details =
+            describe_editor_tools(&["edit_page_regions".into(), "get_editor_context".into()])
+                .unwrap();
+        assert_eq!(details["tools"][0], *complete);
+        assert_eq!(details["tools"][1]["name"], "get_editor_context");
+        assert!(describe_editor_tools(&["unknown".into()]).is_err());
+        assert!(
+            matches!(parse_tool_call("describe_editor_tools", &json!({"names":["get_manuscript"]})), Ok(EditorToolCall::DescribeTools {names}) if names == ["get_manuscript"])
+        );
+    }
+
+    #[test]
+    fn context_queries_parse_typed_parts_and_explicit_font_page() {
+        let EditorToolCall::Context(request) = parse_tool_call("get_editor_context", &json!({"scope":"book","pageIds":["p2","p1"],"parts":["scene","layout"],"fontQuery":"Noto","fontOffset":20,"fontLimit":5})).unwrap() else { panic!("context") };
+        assert_eq!(request.scope, EditorContextScope::Book);
+        assert_eq!(request.page_ids.unwrap(), ["p2", "p1"]);
+        assert_eq!(
+            request.parts,
+            [
+                EditorContextPart::Scene,
+                EditorContextPart::Layout,
+                EditorContextPart::Fonts
+            ]
+        );
+        assert_eq!(request.font_query.as_deref(), Some("Noto"));
+        assert_eq!(request.font_offset, 20);
+        assert_eq!(request.font_limit, 5);
+        assert!(request.font_page_requested);
+        assert!(
+            matches!(parse_tool_call("get_editor_context", &json!({"scope":"book","parts":["all"]})), Ok(EditorToolCall::Context(request)) if !request.font_page_requested)
+        );
+        assert!(
+            matches!(parse_tool_call("get_editor_context", &json!({"fontQuery":"Noto"})), Ok(EditorToolCall::Context(request)) if request.parts == [EditorContextPart::Fonts])
+        );
+        for args in [
+            json!({"parts":["Text"]}),
+            json!({"scope":"BOOK"}),
+            json!({"parts":[]}),
+            json!({"parts":["scene","scene"]}),
+            json!({"fontLimit":101}),
+            json!({"fontOffset":-1}),
+        ] {
+            assert!(
+                parse_tool_call("get_editor_context", &args).is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_and_manuscript_queries_keep_exact_sources_offsets_and_cursors() {
+        assert!(matches!(
+            parse_tool_call("get_editor_history", &json!({})),
+            Ok(EditorToolCall::History {
+                sequences: None,
+                after_sequence: None,
+                limit: DEFAULT_HISTORY_LIMIT,
+                detail: EditorHistoryDetail::Compact
+            })
+        ));
+        assert!(
+            matches!(parse_tool_call("get_editor_history", &json!({"sequences":[8,3],"detail":"full"})), Ok(EditorToolCall::History {sequences:Some(sequences),after_sequence:None,detail:EditorHistoryDetail::Full,..}) if sequences == [8,3])
+        );
+        assert!(matches!(
+            parse_tool_call("get_editor_history", &json!({"afterSequence":0,"limit":4})),
+            Ok(EditorToolCall::History {
+                sequences: None,
+                after_sequence: Some(0),
+                limit: 4,
+                ..
+            })
+        ));
+        for args in [
+            json!({"sequences":[1],"afterSequence":1}),
+            json!({"sequences":[0]}),
+            json!({"sequences":[1,1]}),
+            json!({"detail":"Full"}),
+            json!({"limit":33}),
+        ] {
+            assert!(
+                parse_tool_call("get_editor_history", &args).is_err(),
+                "{args}"
+            );
+        }
+        assert!(matches!(
+            parse_tool_call(
+                "get_manuscript",
+                &json!({"source":"attached","offset":1,"limit":2})
+            ),
+            Ok(EditorToolCall::Manuscript {
+                source: ManuscriptSource::Attached,
+                offset: 1,
+                limit: 2
+            })
+        ));
+        for args in [
+            json!({"source":"Attached"}),
+            json!({"offset":-1}),
+            json!({"limit":20001}),
+        ] {
+            assert!(parse_tool_call("get_manuscript", &args).is_err(), "{args}");
+        }
+        let manuscript = "A猫🐱e\u{301}尾";
+        assert_eq!(
+            manuscript_chunk(ManuscriptSource::Attached, Some(manuscript), 1, 2).unwrap(),
+            json!({"source":"attached","available":true,"offset":1,"manuscript":"猫🐱","totalChars":6,"nextOffset":3})
+        );
+        assert_eq!(
+            manuscript_chunk(ManuscriptSource::Attached, Some(manuscript), 3, 3).unwrap(),
+            json!({"source":"attached","available":true,"offset":3,"manuscript":"e\u{301}尾","totalChars":6,"nextOffset":null})
+        );
+        assert_eq!(
+            manuscript_chunk(ManuscriptSource::Stored, None, 0, 10).unwrap(),
+            json!({"source":"stored","available":false,"offset":0,"manuscript":null,"totalChars":0,"nextOffset":null})
+        );
+        for tool in [
+            "get_editor_context",
+            "get_page_images",
+            "get_region_image",
+            "get_manuscript",
+            "describe_editor_tools",
+            "get_editor_history",
+        ] {
+            assert!(is_read_tool(tool));
+        }
     }
 
     #[test]

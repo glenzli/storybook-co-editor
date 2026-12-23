@@ -1,7 +1,7 @@
 import type { PageComposition, ProjectLanguage, ProjectState } from './model';
 import { isProjectRecord, sameProjectValue } from './history';
 import { getStoryboard } from './storyboard';
-import { getArtworkTrashAfterChange, getPageComposition, synchronizePageCompositionSources } from './pageComposition';
+import { getActiveArtworkSources, getPageComposition, getProjectAssetSources, normalizeArtworkTrash, synchronizePageCompositionSources } from './pageComposition';
 import {
   clearStoryAuthorText, clearStoryRegionText, getStoryTags, hasStoryTitle, parseStoryScript,
   remapStoryBodyPages, replaceStoryAuthorText, replaceStoryRegionText,
@@ -138,7 +138,7 @@ function mergeComposedScript(prior: string, mine: string, theirs: string) {
 
 /** Keep unflushed edits and rebase older native entry points against their preceding snapshot. */
 export function reconcileExternalProject(base: ProjectState, local: ProjectState, external: ProjectState) {
-  if (sameProjectValue(base, local)) return { state: external, conflict: false };
+  if (sameProjectValue(base, local)) return { state: { ...external, ...synchronizePageCompositionSources(external) }, conflict: false };
   const baseIds = getStoryboard(base).page_ids;
   const localIds = getStoryboard(local).page_ids;
   const externalIds = getStoryboard(external).page_ids;
@@ -148,6 +148,7 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     ...Object.keys(external.page_compositions || {}),
   ]);
   const localStructureChanged = !sameProjectValue(baseIds, localIds);
+  const localDeletedPages = baseIds.some(id => !localIds.includes(id));
   let ids = externalIds;
   let conflict = false;
   if (localStructureChanged) {
@@ -175,6 +176,14 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
 
   const merge = (prior: unknown, mine: unknown, theirs: unknown, key?: string): unknown => {
     if (sameProjectValue(prior, theirs) || sameProjectValue(mine, theirs)) return mine;
+    // A page-only deletion deliberately leaves the raw manuscript in its
+    // original numbered order. Preserve independent manuscript edits on that
+    // order, without rebasing them to the new physical page collection.
+    if (localDeletedPages && (key === 'script' || key === 'global_script') && sameProjectValue(prior, mine)) {
+      if (sameProjectValue(baseIds, externalIds)) return theirs;
+      conflict = true;
+      return mine;
+    }
     if (tracked.size && (key === 'script' || key === 'global_script')
       && typeof prior === 'string' && typeof mine === 'string' && typeof theirs === 'string') {
       const before = normalizeComposedScript(prior, baseIds, ids);
@@ -272,8 +281,21 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     ))),
   };
   Object.assign(state, synchronizePageCompositionSources(state));
-  state.trashed_images = getArtworkTrashAfterChange(local, state);
-  state.trashed_images = getArtworkTrashAfterChange(external, state);
+  // Each branch already records its own discarded artwork (and may have
+  // expired older entries). Add only assets whose final owner was lost in the
+  // merge itself, such as a conflicting new illustration or shared last use.
+  const priorAssets = getProjectAssetSources(base);
+  const localAssets = getProjectAssetSources(local);
+  const externalAssets = getProjectAssetSources(external);
+  const retainedAssets = getProjectAssetSources(state);
+  const trash = new Set(state.trashed_images);
+  const candidates = new Set([...getActiveArtworkSources(base), ...getActiveArtworkSources(local), ...getActiveArtworkSources(external)]);
+  for (const source of candidates) {
+    if (!retainedAssets.has(source) && (!priorAssets.has(source) || localAssets.has(source) && externalAssets.has(source))) {
+      trash.add(source);
+    }
+  }
+  state.trashed_images = normalizeArtworkTrash({ ...state, trashed_images: [...trash] });
   return { state, conflict };
 }
 

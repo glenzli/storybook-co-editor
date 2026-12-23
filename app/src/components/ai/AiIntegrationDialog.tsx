@@ -1,38 +1,43 @@
 import { invoke } from '@tauri-apps/api/core';
 import { Check, Copy, Download, Eye, EyeOff, Loader2, Plug, RefreshCw, Sparkles, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
-import type { AiProvider } from './aiSettings';
+import type { useStudioModels } from '../studio/studioModels';
+import type { AiSettings } from './aiSettings';
+import { AiRuntimeSettings } from './AiRuntimeSettings';
 
 interface McpConnectionInfo {
   endpoint: string;
   access_token: string;
   codex_config: string;
+  brokerAvailable: boolean;
+  brokerStatus: 'available' | 'starting' | 'occupied' | 'unavailable';
 }
 
 interface AiIntegrationDialogProps {
   open: boolean;
   onClose: () => void;
-  aiEnabled: boolean;
-  aiProvider: AiProvider;
-  isAiProviderAvailable: boolean;
+  settings: AiSettings;
+  models: ReturnType<typeof useStudioModels>;
   onAiEnabledChange: (enabled: boolean) => void;
-  onAiProviderChange: (provider: AiProvider) => void;
+  onAgyEnabledChange: (enabled: boolean) => void;
+  onPolishModelChange: (model: string | null) => void;
 }
 
 export function AiIntegrationDialog({
   open,
   onClose,
-  aiEnabled,
-  aiProvider,
-  isAiProviderAvailable,
+  settings,
+  models,
   onAiEnabledChange,
-  onAiProviderChange,
+  onAgyEnabledChange,
+  onPolishModelChange,
 }: AiIntegrationDialogProps) {
   const { t } = useTranslation();
   const [info, setInfo] = useState<McpConnectionInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [isRotateConfirmOpen, setIsRotateConfirmOpen] = useState(false);
@@ -40,21 +45,46 @@ export function AiIntegrationDialog({
   const [isInstallConfirmOpen, setIsInstallConfirmOpen] = useState(false);
   const [isInstalling, setIsInstalling] = useState(false);
   const [isInstalledInCodex, setIsInstalledInCodex] = useState(false);
+  const sequence = useRef(0);
+  const brokerOperation = useRef(false);
 
+  const refreshConnection = useCallback(async () => {
+    const request = ++sequence.current;
+    try {
+      const next = await invoke<McpConnectionInfo>('get_mcp_connection_info');
+      if (request === sequence.current) {
+        setInfo(next);
+        setConnectionError(null);
+      }
+      return next;
+    } catch (reason) {
+      if (request === sequence.current) {
+        setInfo(null);
+        setConnectionError(localizeAppError(reason));
+      }
+      return null;
+    }
+  }, []);
   useEffect(() => {
     if (!open) return;
     setError(null);
     setIsInstalledInCodex(false);
-    invoke<McpConnectionInfo>('get_mcp_connection_info')
-      .then(setInfo)
-      .catch(reason => setError(localizeAppError(reason)));
-  }, [open]);
+    void refreshConnection();
+    const timer = window.setInterval(() => {
+      if (!brokerOperation.current) void refreshConnection();
+    }, 4000);
+    return () => { sequence.current += 1; window.clearInterval(timer); };
+  }, [open, refreshConnection]);
 
   if (!open) return null;
 
-  const copyValue = async (key: string, value: string) => {
+  const brokerAvailable = info?.brokerAvailable === true && info.brokerStatus === 'available';
+  const brokerStatus = info?.brokerStatus === 'starting' || info?.brokerStatus === 'occupied' ? info.brokerStatus : 'unavailable';
+  const copyValue = async (key: 'endpoint' | 'token' | 'config') => {
     try {
-      await navigator.clipboard.writeText(value);
+      const fresh = await refreshConnection();
+      if (!fresh?.brokerAvailable || fresh.brokerStatus !== 'available') return;
+      await navigator.clipboard.writeText(key === 'endpoint' ? fresh.endpoint : key === 'token' ? fresh.access_token : fresh.codex_config);
       setCopied(key);
       window.setTimeout(() => setCopied(current => current === key ? null : current), 1500);
     } catch (reason) {
@@ -67,9 +97,13 @@ export function AiIntegrationDialog({
   );
 
   const rotateToken = async () => {
+    if (!brokerAvailable || brokerOperation.current) return;
+    brokerOperation.current = true;
     setIsRotating(true);
     setError(null);
     try {
+      const fresh = await refreshConnection();
+      if (!fresh?.brokerAvailable || fresh.brokerStatus !== 'available') return;
       const nextInfo = await invoke<McpConnectionInfo>('rotate_mcp_access_token');
       setInfo(nextInfo);
       setShowToken(true);
@@ -79,20 +113,26 @@ export function AiIntegrationDialog({
     } catch (reason) {
       setError(t('ai.rotateTokenFailed', { error: localizeAppError(reason) }));
     } finally {
+      brokerOperation.current = false;
       setIsRotating(false);
     }
   };
 
   const installIntoCodex = async () => {
+    if (!brokerAvailable || brokerOperation.current) return;
+    brokerOperation.current = true;
     setIsInstalling(true);
     setError(null);
     try {
+      const fresh = await refreshConnection();
+      if (!fresh?.brokerAvailable || fresh.brokerStatus !== 'available') return;
       await invoke('install_mcp_into_codex');
       setIsInstallConfirmOpen(false);
       setIsInstalledInCodex(true);
     } catch (reason) {
       setError(t('ai.installCodexFailed', { error: localizeAppError(reason) }));
     } finally {
+      brokerOperation.current = false;
       setIsInstalling(false);
     }
   };
@@ -141,7 +181,7 @@ export function AiIntegrationDialog({
               <label className="flex shrink-0 cursor-pointer items-center gap-2 text-xs">
                 <input
                   type="checkbox"
-                  checked={aiEnabled}
+                  checked={settings.enabled}
                   onChange={event => onAiEnabledChange(event.target.checked)}
                   className="h-4 w-4 accent-primary"
                 />
@@ -149,25 +189,8 @@ export function AiIntegrationDialog({
               </label>
             </div>
 
-            <label className="mt-4 flex flex-col gap-1.5">
-              <span className="text-xs font-medium">{t('ai.provider')}</span>
-              <select
-                value={aiProvider}
-                onChange={event => onAiProviderChange(event.target.value as AiProvider)}
-                disabled={!aiEnabled}
-                className="h-9 rounded border border-border bg-card px-2.5 text-sm outline-none focus:ring-1 focus:ring-primary disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <option value="codex">Codex</option>
-              </select>
-            </label>
-
-            <p className={`mt-2 text-xs ${aiEnabled && !isAiProviderAvailable ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground'}`}>
-              {!aiEnabled
-                ? t('ai.supportDisabled')
-                : isAiProviderAvailable
-                  ? t('ai.providerAvailable', { provider: 'Codex' })
-                  : t('ai.providerUnavailable', { provider: 'Codex' })}
-            </p>
+            <AiRuntimeSettings settings={settings} models={models} onAgyEnabledChange={onAgyEnabledChange}
+              onPolishModelChange={onPolishModelChange} />
           </section>
 
           <section className="border-t border-border pt-5">
@@ -179,26 +202,38 @@ export function AiIntegrationDialog({
               </div>
             </div>
 
-            {!info && !error && (
+            {!info && !connectionError && (
               <div className="h-24 flex items-center justify-center text-muted-foreground">
                 <Loader2 size={20} className="animate-spin" />
               </div>
             )}
 
-            {error && (
+            {(connectionError || error) && (
               <div className="text-xs text-red-500 border border-red-500/30 bg-red-500/10 rounded p-3">
-                {t('ai.connectionFailed', { error })}
+                {t('ai.connectionFailed', { error: connectionError || error })}
               </div>
             )}
 
-            {info && (
-              <div className="space-y-5">
+            {(!brokerAvailable && (info || connectionError)) && (
+              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-3 py-2"
+                role="status" data-mcp-broker-status={brokerStatus}>
+                <p className="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">{t(`ai.brokerStatus.${brokerStatus}`)}</p>
+                <button type="button" className="flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-muted"
+                  data-mcp-refresh onClick={() => { void refreshConnection(); }}>
+                  <RefreshCw size={12} />{t('studio.retry')}
+                </button>
+              </div>
+            )}
+
+            {info && brokerAvailable && (
+              <div className="space-y-5" data-mcp-broker-status="available">
+              <p className="text-xs leading-5 text-muted-foreground">{t('ai.multiProjectMcp')}</p>
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-xs font-medium">{t('ai.endpoint')}</label>
                   <button
                     type="button"
-                    onClick={() => copyValue('endpoint', info.endpoint)}
+                    onClick={() => { void copyValue('endpoint'); }}
                     className="p-1.5 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
                     title={t('ai.copy')}
                   >
@@ -226,7 +261,7 @@ export function AiIntegrationDialog({
                     </button>
                     <button
                       type="button"
-                      onClick={() => copyValue('token', info.access_token)}
+                      onClick={() => { void copyValue('token'); }}
                       className="p-1.5 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
                       title={t('ai.copy')}
                     >
@@ -266,7 +301,7 @@ export function AiIntegrationDialog({
                     </button>
                     <button
                       type="button"
-                      onClick={() => copyValue('config', info.codex_config)}
+                      onClick={() => { void copyValue('config'); }}
                       className="p-1.5 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
                       title={t('ai.copy')}
                     >
@@ -326,7 +361,7 @@ export function AiIntegrationDialog({
               <button
                 type="button"
                 onClick={rotateToken}
-                disabled={isRotating}
+                disabled={isRotating || !brokerAvailable}
                 className="h-8 px-3 rounded bg-destructive text-destructive-foreground text-xs font-medium flex items-center gap-1.5 hover:bg-destructive/90 disabled:opacity-50"
               >
                 {isRotating ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
@@ -367,7 +402,7 @@ export function AiIntegrationDialog({
               <button
                 type="button"
                 onClick={installIntoCodex}
-                disabled={isInstalling}
+                disabled={isInstalling || !brokerAvailable}
                 className="h-8 px-3 rounded bg-primary text-primary-foreground text-xs font-medium flex items-center gap-1.5 hover:bg-primary/90 disabled:opacity-50"
               >
                 {isInstalling ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}

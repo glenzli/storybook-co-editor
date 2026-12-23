@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyPageRegionEdits, adoptPageRegionArtwork, getPageComposition, setPageLayout } from '../project/pageComposition';
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectState } from '../project/model';
-import { buildStoryPages, drawStoryPageText, getStoryImageDrawRect, layoutStoryPageText, renderStoryPageArtworkToCanvas } from './storyPageRenderer';
+import { buildStoryPages, drawStoryPageText, getStoryImageDrawRect, getStoryTextRegionRects, layoutStoryPageText, renderStoryPageArtworkToCanvas } from './storyPageRenderer';
 
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));
 afterEach(() => vi.unstubAllGlobals());
@@ -20,7 +20,7 @@ const base: ProjectState = {
 };
 const url = (source: string) => `asset://${encodeURIComponent(source)}`;
 
-function makeComposition() {
+function makeComposition(automatic = false) {
   let state = { ...base, ...setPageLayout(base, 'body', 'columns') };
   const composition = getPageComposition(state, 'body')!;
   const secondImage = composition.image_regions[1].id;
@@ -30,6 +30,17 @@ function makeComposition() {
   state = { ...state, ...applyPageRegionEdits(state, 'body', 'en-US', [{ id: secondText, kind: 'text', action: 'update',
     text: 'A bird in the trees.', style: { font_size: 42, text_color: '#112233', text_align: 'right' },
     language_rect: { x: .55, y: .7, width: .4, height: .25 } }]) };
+  // The existing tests model older explicitly saved boxes with no auto-height
+  // field. New tests opt into the current automatic geometry.
+  const saved = state.page_compositions!.body;
+  state = { ...state, page_compositions: { ...state.page_compositions, body: {...saved,
+    text_regions: saved.text_regions.map(region => {
+      const next = { ...region };
+      if (automatic && !region.legacy_layout) next.auto_height = true;
+      else delete next.auto_height;
+      return next;
+    }),
+  } } };
   return { state, secondImage, secondText, zh: buildStoryPages(resolveProjectLanguageState(state, 'zh-CN'), state.visible_images.map(url), url),
     en: buildStoryPages(resolveProjectLanguageState(state, 'en-US'), state.visible_images.map(url), url) };
 }
@@ -89,6 +100,228 @@ describe('shared region rendering', () => {
     expect(half.lines[0].y).toBeCloseTo(20 + full.lines[0].y / 2);
     expect(full.bounds.x).toBeGreaterThanOrEqual(full.region!.x);
     expect(full.bounds.y).toBeGreaterThanOrEqual(full.region!.y);
+  });
+
+  it('keeps yummy and ordinary words intact in narrow and wide multi-image captions', () => {
+    const { en } = makeComposition();
+    const page = en[1];
+    const layer = page.textLayers[1];
+    layer.text = 'and—munch, munch!—yummy breakfast is here!';
+    layer.fontSize = 42;
+    layer.maxWidthPercent = 90;
+    layer.readabilityMode = 'none';
+    layer.effects = undefined;
+    layer.rect = { x: .05, y: .1, width: .26, height: .8 };
+    const { context } = measuringContext();
+    const narrow = layoutStoryPageText(context, page)[1];
+    expect(narrow.fontSize).toBe(42);
+    expect(narrow.regionOverflow).toBeUndefined();
+    expect(narrow.lines.map(line => line.text)).toEqual(['and—munch,', 'munch!—', 'yummy', 'breakfast', 'is here!']);
+    expect(layoutStoryPageText(context, page, { x: 0, y: 0, width: 500, height: 400 })[1].lines.map(line => line.text))
+      .toEqual(narrow.lines.map(line => line.text));
+    layer.rect = { ...layer.rect, width: .5 };
+    const wide = layoutStoryPageText(context, page)[1];
+    expect(wide.lines.map(line => line.text)).toEqual(['and—munch, munch!—', 'yummy breakfast is', 'here!']);
+    layer.text = 'small umbrella opens';
+    layer.rect = { ...layer.rect, width: .19 };
+    const ordinary = layoutStoryPageText(context, page)[1];
+    expect(ordinary.fontSize).toBe(42);
+    expect(ordinary.lines.map(line => line.text)).toEqual(['small', 'umbrella', 'opens']);
+  });
+
+  it('reduces the font for a truly long word in an explicit box and reports overflow without splitting it at minimum size', () => {
+    const { en } = makeComposition();
+    const page = en[1];
+    const layer = page.textLayers[1];
+    layer.text = 'Supercalifragilisticexpialidocious';
+    layer.fontSize = 42;
+    layer.maxWidthPercent = 90;
+    layer.readabilityMode = 'none';
+    layer.effects = undefined;
+    layer.rect = { x: .05, y: .1, width: .18, height: .3 };
+    const { context } = measuringContext();
+    const fitted = layoutStoryPageText(context, page)[1];
+    expect(fitted.fontSize).toBeLessThan(42);
+    expect(fitted.fontSize).toBeGreaterThan(1);
+    expect(fitted.lines.map(line => line.text)).toEqual([layer.text]);
+    expect(fitted.regionOverflow).toBeUndefined();
+    layer.rect = { ...layer.rect, width: .01 };
+    const overflow = layoutStoryPageText(context, page)[1];
+    expect(overflow.fontSize).toBe(1);
+    expect(overflow.lines.map(line => line.text)).toEqual([layer.text]);
+    expect(overflow.regionOverflow).toBe(true);
+  });
+
+  it('grows and shrinks automatic boxes from their top edge at normal size with consistent viewport geometry', () => {
+    const { en, secondText } = makeComposition(true);
+    const page = en[1];
+    const layer = page.textLayers[1];
+    expect(layer.autoHeight).toBe(true);
+    layer.rect = { x: .52, y: .16, width: .4, height: .02 };
+    layer.fontSize = 40;
+    layer.lineHeightFactor = 1.5;
+    layer.maxWidthPercent = 90;
+    layer.readabilityMode = 'none';
+    layer.effects = undefined;
+    layer.text = 'One line';
+    const original = { ...layer.rect };
+    const { context } = measuringContext();
+    const short = layoutStoryPageText(context, page)[1];
+    const shortRect = getStoryTextRegionRects(context, page)[secondText];
+    expect(short.fontSize).toBe(40);
+    expect(short.regionOverflow).toBeUndefined();
+    expect(shortRect).toMatchObject({ x: original.x, y: original.y, width: original.width });
+    expect(shortRect.height).toBeGreaterThan(original.height);
+    expect(short.region!.height).toBeCloseTo(shortRect.height * page.height);
+    layer.text = 'One line\nTwo lines\n\nFourth line';
+    const long = layoutStoryPageText(context, page)[1];
+    expect(long.lines.map(line => line.text)).toEqual(['One line', 'Two lines', '', 'Fourth line']);
+    expect(long.fontSize).toBe(40);
+    expect(long.region!.height - short.region!.height).toBeCloseTo(3 * long.lineHeight);
+    expect(long.lines[0].y).toBeCloseTo(short.lines[0].y);
+    expect(long.bounds.y).toBeCloseTo(short.bounds.y);
+    expect(getStoryTextRegionRects(context, page)[secondText].height * page.height).toBeCloseTo(long.region!.height);
+    const half = layoutStoryPageText(context, page, { x: 10, y: 15, width: 500, height: 400 })[1];
+    expect(half.region!.height).toBeCloseTo(long.region!.height / 2);
+    expect(half.lines.map(line => line.text)).toEqual(long.lines.map(line => line.text));
+    expect(half.lines[0].y).toBeCloseTo(15 + long.lines[0].y / 2);
+    layer.text = 'One line';
+    expect(getStoryTextRegionRects(context, page)[secondText]).toEqual(shortRect);
+    expect(layer.rect).toEqual(original);
+  });
+
+  it('remeasures auto height for width and readability, including a visible editing extent for empty boxes', () => {
+    const { en, secondText } = makeComposition(true);
+    const page = en[1];
+    const layer = page.textLayers[1];
+    layer.rect = { x: .1, y: .1, width: .5, height: .5 };
+    layer.fontSize = 32;
+    layer.maxWidthPercent = 90;
+    layer.readabilityMode = 'none';
+    layer.effects = undefined;
+    layer.text = 'Trees bend as the wind moves past the river and the moon shines';
+    const { context } = measuringContext();
+    const wide = layoutStoryPageText(context, page)[1];
+    layer.rect = { ...layer.rect, width: .2 };
+    const narrow = layoutStoryPageText(context, page)[1];
+    expect(narrow.fontSize).toBe(32);
+    expect(narrow.lines.length).toBeGreaterThan(wide.lines.length);
+    expect(narrow.region!.height).toBeGreaterThan(wide.region!.height);
+    expect(narrow.lines.map(line => line.text).join(' ')).toBe(layer.text);
+    layer.readabilityMode = 'panel';
+    const withPanel = layoutStoryPageText(context, page)[1];
+    expect(withPanel.region!.height).toBeGreaterThan(narrow.region!.height);
+    expect(withPanel.backdrop!.y).toBeGreaterThanOrEqual(withPanel.region!.y);
+    expect(withPanel.backdrop!.y + withPanel.backdrop!.height).toBeLessThanOrEqual(withPanel.region!.y + withPanel.region!.height + .000001);
+    layer.text = '';
+    const empty = getStoryTextRegionRects(context, page)[secondText];
+    expect(empty.height).toBeGreaterThanOrEqual(.01);
+    expect(empty.height).toBeLessThan(.5);
+    expect(layoutStoryPageText(context, page).some(item => item.id === secondText)).toBe(false);
+  });
+
+  it('reserves real bottom-baseline font extents at tight line spacing without changing fixed regions', () => {
+    const { en, secondText } = makeComposition(true);
+    const layer = en[1].textLayers[1];
+    const page = { ...en[1], textLayers: [layer] };
+    Object.assign(layer, { rect: { x: .1, y: .15, width: .8, height: .13 }, fontSize: 42,
+      text: 'First\nSecond', lineHeightFactor: 1, readabilityMode: 'none', effects: undefined });
+    const mock = {
+      font: '', textBaseline: 'alphabetic', save: vi.fn(), restore: vi.fn(),
+      measureText(text: string) {
+        const size = Number(this.font.match(/([\d.]+)px/)?.[1] ?? 20);
+        const bottom = this.textBaseline === 'bottom';
+        return { width: text.length * size / 2, fontBoundingBoxAscent: size * (bottom ? 60 / 42 : 1),
+          fontBoundingBoxDescent: 0, actualBoundingBoxAscent: size, actualBoundingBoxDescent: size * 5 / 42 };
+      },
+    };
+    const context = mock as unknown as CanvasRenderingContext2D;
+    const [auto] = layoutStoryPageText(context, page);
+    const inset = 42 * .08;
+    expect(auto.fontSize).toBe(42);
+    expect(auto.lines[1].y - auto.lines[0].y).toBe(42);
+    expect(auto.lines[0].y - 60).toBeCloseTo(auto.region!.y + inset);
+    expect(auto.lines[1].y + 5).toBeCloseTo(auto.region!.y + auto.region!.height - inset);
+    expect(auto.bounds).toMatchObject({ height: 107 });
+    expect(auto.region!.height).toBeCloseTo(107 + inset * 2);
+    expect(getStoryTextRegionRects(context, page)[secondText].height * page.height).toBeCloseTo(auto.region!.height);
+    layer.rect = { ...layer.rect!, y: .87 };
+    const [fitted] = layoutStoryPageText(context, page);
+    expect(fitted.fontSize).toBeLessThan(42);
+    expect(fitted.regionOverflow).toBeUndefined();
+    expect(fitted.region!.y + fitted.region!.height).toBeLessThanOrEqual(page.height + .000001);
+    layer.autoHeight = false;
+    const [fixed] = layoutStoryPageText(context, page);
+    expect(fixed.fontSize).toBe(42);
+    expect(fixed.region!.height).toBeCloseTo(.13 * page.height);
+    expect(fixed.lines[1].y).toBeCloseTo(page.height - inset);
+    expect(fixed.bounds.height).toBe(84);
+  });
+
+  it('only reduces auto-size for actual width or page-bottom pressure and marks impossible overflow at the top anchor', () => {
+    const { en, secondText } = makeComposition(true);
+    const page = en[1];
+    const layer = page.textLayers[1];
+    const { context } = measuringContext();
+    layer.rect = { x: .1, y: .1, width: .18, height: .02 };
+    layer.fontSize = 42;
+    layer.maxWidthPercent = 90;
+    layer.readabilityMode = 'none';
+    layer.effects = undefined;
+    layer.text = 'Supercalifragilisticexpialidocious';
+    const fitted = layoutStoryPageText(context, page)[1];
+    expect(fitted.fontSize).toBeLessThan(42);
+    expect(fitted.lines.map(line => line.text)).toEqual([layer.text]);
+    expect(fitted.regionOverflow).toBeUndefined();
+    layer.rect = { x: .1, y: .94, width: .8, height: .02 };
+    layer.text = 'First\nSecond\nThird';
+    const bottomFit = layoutStoryPageText(context, page)[1];
+    expect(bottomFit.fontSize).toBeLessThan(42);
+    expect(bottomFit.fontSize).toBeGreaterThan(1);
+    expect(bottomFit.regionOverflow).toBeUndefined();
+    expect(bottomFit.lines.map(line => line.text)).toEqual(['First', 'Second', 'Third']);
+    expect(bottomFit.region!.y + bottomFit.region!.height).toBeLessThanOrEqual(page.height + .000001);
+    layer.rect = { ...layer.rect, y: .99, height: .01 };
+    layer.text = Array.from({ length: 20 }, (_, i) => `Line ${i}`).join('\n');
+    const overflow = layoutStoryPageText(context, page)[1];
+    expect(overflow.fontSize).toBe(1);
+    expect(overflow.regionOverflow).toBe(true);
+    expect(overflow.lines.map(line => line.text)).toEqual(layer.text.split('\n'));
+    expect(overflow.bounds.y).toBeGreaterThanOrEqual(overflow.region!.y - .000001);
+    expect(overflow.region!.y + overflow.region!.height).toBeCloseTo(page.height);
+    expect(getStoryTextRegionRects(context, page)[secondText].height).toBeCloseTo(.01);
+    expect(() => drawStoryPageText(context, page, undefined, true)).toThrow('PUBLICATION_TEXT_REGION_TOO_SMALL');
+  });
+
+  it('keeps older fixed rects exactly, measures empty auto layers and hides every language without removing any text content', () => {
+    const fixed = makeComposition();
+    const { state, secondText } = makeComposition(true);
+    const { context, mock } = measuringContext();
+    expect(fixed.en[1].textLayers[1].autoHeight).toBeUndefined();
+    expect(getStoryTextRegionRects(context, fixed.en[1])[secondText]).toEqual(fixed.en[1].textLayers[1].rect);
+    const blanked = { ...state, ...applyPageRegionEdits(state, 'body', 'en-US', [{ id: secondText, kind: 'text', action: 'update', text: '' }]) };
+    const before = structuredClone(blanked);
+    const visible = buildStoryPages(resolveProjectLanguageState(blanked, 'en-US'), blanked.visible_images.map(url), url);
+    expect(visible[1].textLayers.find(layer => layer.id === secondText)).toMatchObject({ text: '', autoHeight: true });
+    expect(getStoryTextRegionRects(context, visible[1])[secondText].height).toBeGreaterThanOrEqual(.01);
+    expect(layoutStoryPageText(context, visible[1]).some(item => item.id === secondText)).toBe(false);
+    const hidden = {...blanked, page_settings: { ...blanked.page_settings, '0': { hide_text: true }, '1': { hide_text: true } } };
+    for (const language of ['en-US', 'zh-CN']) {
+      const shown = buildStoryPages(resolveProjectLanguageState(blanked, language), blanked.visible_images.map(url), url);
+      const pages = buildStoryPages(resolveProjectLanguageState(hidden, language), hidden.visible_images.map(url), url);
+      expect(pages[0].textLayers).toEqual([]);
+      expect(pages[0].hiddenTextLayers).toEqual(shown[0].textLayers);
+      expect(pages[1].textLayers).toEqual([]);
+      expect(pages[1].hiddenTextLayers).toEqual(shown[1].textLayers);
+      expect(getStoryTextRegionRects(context, pages[1])).toEqual(getStoryTextRegionRects(context, shown[1]));
+      expect(pages[1].imageLayers).toEqual(shown[1].imageLayers);
+      expect(layoutStoryPageText(context, pages[1])).toEqual([]);
+      mock.fillText.mockClear();
+      drawStoryPageText(context, pages[1], undefined, true);
+      expect(mock.fillText).not.toHaveBeenCalled();
+    }
+    expect(blanked).toEqual(before);
+    expect(hidden.languages).toEqual(blanked.languages);
   });
 
   it('clips each explicit box, but fails export if it cannot contain all text at the minimum readable size', () => {

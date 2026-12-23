@@ -1,11 +1,11 @@
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectState } from '../project/model';
+import type { WorkspaceImageResolver } from '../project/instance';
 import { getStoryboard } from '../project/storyboard';
 import { sampleNaturalBackdropTint } from '../text-design/backdropTint';
 import { buildStoryPages, type StoryPage, type StoryTextLayer } from '../utils/storyPageRenderer';
 import type { StudioAction, StudioPageEdit } from './contract';
 import { applyStudioBatch } from './operations';
-import { workspaceImageUrl } from './preview';
 
 export const STUDIO_STYLE_SAMPLING_TIMEOUT_MS = 1750;
 const MAX_CONCURRENT_SAMPLES = 2;
@@ -81,7 +81,7 @@ async function sampleRequests(actions: StudioAction[], requests: TintRequest[], 
 
 /** Keep ordinary Studio edits synchronous. Sample only new, surviving, untinted soft washes. */
 export function prepareStudioStyleActions(project: ProjectState, language: string, actions: StudioAction[],
-  options: StylePreparationOptions = {}): StudioAction[] | Promise<StudioAction[]> {
+  resolveImageSource: WorkspaceImageResolver, options: StylePreparationOptions = {}): StudioAction[] | Promise<StudioAction[]> {
   options.signal?.throwIfAborted();
   if (options.deadlineMs !== undefined && options.deadlineMs <= 0) return actions;
   const candidates = finalWashEdits(actions);
@@ -90,7 +90,7 @@ export function prepareStudioStyleActions(project: ProjectState, language: strin
   const predicted = applyStudioBatch(project, language, actions, options.allowRepagination, options.systemFonts).state;
   const state = resolveProjectLanguageState(predicted, language);
   const board = getStoryboard(predicted);
-  const pages = buildStoryPages(state, predicted.visible_images.map(workspaceImageUrl), workspaceImageUrl);
+  const pages = buildStoryPages(state, predicted.visible_images.map(resolveImageSource), resolveImageSource);
   const requests: TintRequest[] = [];
   for (const { index, action } of candidates) {
     const page = pages[board.page_ids.indexOf(action.pageId)];

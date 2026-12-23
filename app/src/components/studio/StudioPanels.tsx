@@ -2,12 +2,15 @@ import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRe
 import type { TFunction } from 'i18next';
 import { BookOpen, Check, ChevronDown, ChevronRight, Clipboard, Ellipsis, FileText, ImagePlus, Plus, RefreshCw, Sparkles, Trash2, X, ZoomIn } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useEditorMenuFlag } from '../../editor/editorMenus';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
+import type { WorkspaceAssets } from '../../project/instance';
 import { MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH, type StudioContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import type { CharacterExtractionSummary } from './studioCharacterExtraction';
-import { describeStudioPage, studioImageUrl, type Pagination } from './studioRequests';
+import { describeStudioPage, type Pagination } from './studioRequests';
 import { studioChatProgressKey, type StudioChatPhase, type StudioPaginationProposal, type StudioTurn } from './useStudioChat';
 import type { useStudioMaterials } from './useStudioMaterials';
+import { StudioTurnUsage } from './StudioTurnUsage';
 
 export type StudioDirectionDraft = { base: string; text: string };
 
@@ -167,7 +170,7 @@ function StudioStyleMenu({ label, title = label, icon, items, className, data }:
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const focusLast = useRef(false);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useEditorMenuFlag('studio');
 
   useLayoutEffect(() => {
     if (!open || !menu.current || !trigger.current) return;
@@ -191,13 +194,15 @@ function StudioStyleMenu({ label, title = label, icon, items, className, data }:
     const dismiss = (event: Event) => {
       if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
     };
-    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('pointerdown', dismiss, true);
+    document.addEventListener('contextmenu', dismiss, true);
     document.addEventListener('focusin', dismiss);
     return () => {
-      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('pointerdown', dismiss, true);
+      document.removeEventListener('contextmenu', dismiss, true);
       document.removeEventListener('focusin', dismiss);
     };
-  }, [open]);
+  }, [open, setOpen]);
 
   const close = () => {
     setOpen(false);
@@ -240,7 +245,8 @@ function StudioStyleMenu({ label, title = label, icon, items, className, data }:
   </div>;
 }
 
-function StudioStyleDesignCandidate({ candidate, adopt, discard }: {
+function StudioStyleDesignCandidate({ assets, candidate, adopt, discard }: {
+  assets: WorkspaceAssets;
   candidate: StyleDesignCandidate;
   adopt: (id: string) => Promise<boolean>;
   discard: (id: string) => void;
@@ -250,7 +256,7 @@ function StudioStyleDesignCandidate({ candidate, adopt, discard }: {
   const [attempt, setAttempt] = useState(0);
   const [zoomed, setZoomed] = useState(false);
   const label = t('studio.styleCandidateImage');
-  const src = studioImageUrl(candidate.filename, true);
+  const src = assets.generated(candidate.filename);
   const proposedStyle = candidate.proposedStyle?.trim() ? candidate.proposedStyle : undefined;
   const description = proposedStyle ?? candidate.description;
   const imageDescription = proposedStyle && candidate.description.trim() !== proposedStyle.trim() ? candidate.description : undefined;
@@ -294,7 +300,8 @@ function StudioStyleDesignCandidate({ candidate, adopt, discard }: {
   </li>;
 }
 
-export function StudioStylePanel({ style, references, materials, save, ready, usePageArt, requestDesign, candidates, adopt, discard }: {
+export function StudioStylePanel({ assets, style, references, materials, save, ready, usePageArt, requestDesign, candidates, adopt, discard }: {
+  assets: WorkspaceAssets;
   style: string;
   references: string[];
   materials: ReturnType<typeof useStudioMaterials>;
@@ -339,7 +346,7 @@ export function StudioStylePanel({ style, references, materials, save, ready, us
           </div>
         </div>
         {candidates.length > 0 && <ul className="studio-style-candidates">
-          {candidates.map(candidate => <StudioStyleDesignCandidate key={candidate.id} candidate={candidate} adopt={adopt} discard={discard} />)}
+          {candidates.map(candidate => <StudioStyleDesignCandidate key={candidate.id} assets={assets} candidate={candidate} adopt={adopt} discard={discard} />)}
         </ul>}
         {references.length > 0 && (
           <ul className="studio-reference-list" data-studio-style-gallery>
@@ -349,7 +356,7 @@ export function StudioStylePanel({ style, references, materials, save, ready, us
                 <li key={reference} className="studio-reference">
                   <button type="button" className="studio-reference-open" aria-label={t('studio.enlargeImage', { image: label })}
                     title={label} onClick={() => setPreview({ filename: reference, label })}>
-                    <img src={studioImageUrl(reference)} alt="" loading="lazy" />
+                    <img src={assets.image(reference)} alt="" loading="lazy" />
                   </button>
                   <StudioStyleMenu label={t('studio.styleReferenceOptions', { name: label })}
                     icon={<Ellipsis size={16} aria-hidden="true" />} className="studio-style-image-menu"
@@ -363,7 +370,7 @@ export function StudioStylePanel({ style, references, materials, save, ready, us
             })}
           </ul>
         )}
-        {preview && <StudioImageZoomDialog src={studioImageUrl(preview.filename)} label={preview.label} onClose={() => setPreview(null)} />}
+        {preview && <StudioImageZoomDialog src={assets.image(preview.filename)} label={preview.label} onClose={() => setPreview(null)} />}
       </section>
     </div>
   );
@@ -456,8 +463,18 @@ interface StudioTurnControls {
 }
 
 function studioTurnStatus(t: TFunction, turn: StudioTurn) {
+  const outcome = turn.illustrationOutcome;
+  const illustrations = outcome ? ([
+    outcome.applied && t('studio.historyIllustrationsApplied', { count: outcome.applied }),
+    outcome.declined && t('studio.historyIllustrationsDeclined', { count: outcome.declined }),
+    outcome.failed && t('studio.historyIllustrationsFailed', { count: outcome.failed }),
+    !turn.archiveInterrupted && outcome.review && t('studio.historyIllustrationsReview', { count: outcome.review }),
+    !turn.archiveInterrupted && outcome.queued && t('studio.historyIllustrationsQueued', { count: outcome.queued }),
+  ].filter(Boolean)).join(' · ') : '';
+  if (turn.archiveInterrupted) return [illustrations, t('studio.archivedInterrupted')].filter(Boolean).join(' · ');
   if (turn.status === 'failed') return t('studio.chatFailed', { error: turn.error ?? '' });
-  if (turn.status === 'stopped') return t('studio.stopped');
+  if (turn.status === 'stopped') return turn.error ? t('studio.chatFailed', { error: turn.error }) : t('studio.stopped');
+  if (turn.paginationDecision === 'discarded') return t('studio.paginationDiscarded');
   if (turn.characterDesign && (turn.status === 'review' || turn.status === 'replied' || turn.status === 'applied')) {
     return t(turn.characterDesign.decision === 'adopted' ? 'studio.characterDesignAdopted'
       : turn.characterDesign.decision === 'discarded' ? 'studio.characterDesignDiscarded' : 'studio.characterDesignReady',
@@ -467,9 +484,19 @@ function studioTurnStatus(t: TFunction, turn: StudioTurn) {
     return t(turn.styleDesign.decision === 'adopted' ? 'studio.styleDesignAdopted'
       : turn.styleDesign.decision === 'discarded' ? 'studio.styleDesignDiscarded' : 'studio.styleDesignReady');
   }
+  if (illustrations) return illustrations;
   if (turn.enqueued) return t('studio.illustrationRequested');
   if (turn.status === 'applied') return t('studio.updated');
   return '';
+}
+
+function studioReplyProvider(turn: StudioTurn) {
+  return turn.external ? 'mcp' : turn.selection?.provider ?? 'codex';
+}
+
+function studioReplyLabel(t: TFunction, turn: StudioTurn) {
+  if (turn.external) return t('studio.mcpReply');
+  return turn.selection?.provider === 'agy' ? t('studio.agyReply', { model: turn.modelLabel ?? turn.selection.model }) : t('studio.codex');
 }
 
 function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, language, latestClarificationId,
@@ -479,7 +506,9 @@ function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, 
 }) {
   const { t } = useTranslation();
   const awaitingClarification = turn.status === 'clarify' && !turn.clarificationAnswered && turn.id === latestClarificationId;
-  const canRetry = canRespond && !turn.external && (turn.status === 'failed' || turn.status === 'stopped');
+  const canRetry = canRespond && !turn.external && !turn.archiveInterrupted
+    && !(turn.restored && (turn.retryRestricted || turn.unavailableAttachments?.length))
+    && (turn.status === 'failed' || turn.status === 'stopped');
   return <>
     {action && <button type="button" className="studio-turn-action" data-studio-result-action
       data-studio-view-character-design={turn.characterDesign ? turn.id : undefined}
@@ -493,7 +522,7 @@ function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, 
       aria-controls={clarificationOpen ? clarificationId : undefined}
       title={turn.language !== language ? t('studio.retryLanguage', { language: turn.language }) : undefined}
       onClick={() => reopenClarification(turn)}>{t('studio.clarificationReopen')}<ChevronRight size={13} aria-hidden="true" /></button>
-      : turn.status === 'clarify' && !turn.external && <p className={turn.clarificationAnswered ? 'studio-turn-confirmed' : 'studio-help'}
+      : turn.status === 'clarify' && !turn.external && !turn.archiveInterrupted && <p className={turn.clarificationAnswered ? 'studio-turn-confirmed' : 'studio-help'}
         data-studio-clarification-answered={turn.clarificationAnswered || undefined}>
         {turn.clarificationAnswered && <Check size={13} aria-hidden="true" />}
         {t(turn.clarificationAnswered ? 'studio.clarificationAnswered' : 'studio.clarificationInactive')}
@@ -502,6 +531,8 @@ function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, 
     {canRetry && <button type="button" className="studio-turn-action" onClick={() => retry(turn)}>
       <RefreshCw size={13} aria-hidden="true" />{retryLabel?.(turn) ?? t('studio.retry')}
     </button>}
+    {turn.restored && !turn.archiveInterrupted && !turn.external && (turn.status === 'failed' || turn.status === 'stopped')
+      && (turn.retryRestricted || Boolean(turn.unavailableAttachments?.length)) && <p className="studio-help">{t('studio.archivedRetryUnavailable')}</p>}
   </>;
 }
 
@@ -515,16 +546,22 @@ export function StudioRecentResult({ turn, action, ...controls }: StudioTurnCont
   const reply = controls.latestClarificationId === turn.id ? undefined : turn.clarification?.question ?? turn.reply;
   const failed = turn.status === 'failed';
   return <div className="studio-recent-result" data-studio-recent-result={turn.status}
+    data-studio-archived-interrupted={turn.archiveInterrupted || undefined}
+    data-studio-reply-provider={studioReplyProvider(turn)} data-studio-reply-model={turn.selection?.model}
+    data-studio-reply-effort={turn.selection?.effort}
     data-studio-page-feedback-status={turn.target?.kind === 'page' ? turn.status : undefined}>
-    {reply && <p className="studio-help" role="status" title={reply}>{reply}</p>}
+    {reply && <p className="studio-help" role="status" title={reply}>
+      {turn.selection?.provider === 'agy' && <strong>{studioReplyLabel(t, turn)} · </strong>}{reply}</p>}
     {turn.characterExtraction ? <StudioCharacterExtractionStatus summary={turn.characterExtraction} />
       : status && status !== reply && <p className={failed ? 'studio-error-text' : 'studio-help'}
         role={failed ? 'alert' : 'status'} title={status}>{status}</p>}
+    {!turn.external && <StudioTurnUsage usage={turn.usage} />}
     <StudioTurnActions {...controls} turn={turn} action={action} />
   </div>;
 }
 
-function StudioTurnAttachments({ filenames, names, reuse }: {
+function StudioTurnAttachments({ assets, filenames, names, reuse }: {
+  assets: WorkspaceAssets;
   filenames: string[];
   names: Record<string, string>;
   reuse: (filename: string) => boolean;
@@ -537,16 +574,17 @@ function StudioTurnAttachments({ filenames, names, reuse }: {
         const label = names[filename] || t('studio.attachment', { number: index + 1 });
         return <li key={filename}><button type="button" className="studio-composer-reference" data-studio-sent-attachment={filename}
           aria-label={t('studio.enlargeImage', { image: label })} title={label} onClick={() => setPreview({ filename, label })}>
-          <img src={studioImageUrl(filename)} alt="" loading="lazy" />
+          <img src={assets.image(filename)} alt="" loading="lazy" />
         </button></li>;
       })}
     </ul>
-    {preview && <StudioImageZoomDialog src={studioImageUrl(preview.filename)} label={preview.label} onClose={() => setPreview(null)}
+    {preview && <StudioImageZoomDialog src={assets.image(preview.filename)} label={preview.label} onClose={() => setPreview(null)}
       action={{ label: t('studio.reuseAttachment'), run: () => reuse(preview.filename) }} />}
   </div>;
 }
 
-export function StudioHistory({ turns, phase, action, attachmentNames, reuseAttachment, ...controls }: StudioTurnControls & {
+export function StudioHistory({ assets, turns, phase, action, attachmentNames, reuseAttachment, ...controls }: StudioTurnControls & {
+  assets: WorkspaceAssets;
   turns: StudioTurn[];
   phase: StudioChatPhase;
   action: (turn: StudioTurn) => StudioResultAction | undefined;
@@ -563,23 +601,31 @@ export function StudioHistory({ turns, phase, action, attachmentNames, reuseAtta
         const subject = (target && controls.targetLabel(target)) || turn.characterDesign?.name || describeStudioPage(t, turn.page);
         const status = studioTurnStatus(t, turn);
         const failed = turn.status === 'failed';
-        const applied = turn.status === 'applied';
+        const applied = turn.status === 'applied' && !turn.archiveInterrupted;
         const reply = turn.status === 'clarify' ? turn.clarification?.question || turn.reply : turn.reply;
+        const showReply = reply && turn.id !== controls.latestClarificationId;
+        const files = turn.intent.attachments?.filter(filename => !turn.unavailableAttachments?.includes(filename)) ?? [];
         return (
-          <li key={turn.id} className="studio-turn">
+          <li key={turn.id} className="studio-turn" data-studio-turn-id={turn.id} data-studio-archived-interrupted={turn.archiveInterrupted || undefined}>
             <p className="studio-turn-context"><strong>{t('studio.you')}</strong><span>{subject} · {turn.language}</span></p>
             <p className="studio-turn-text studio-turn-text--request">{turn.intent.userLabel ?? turn.intent.message}</p>
-            {turn.intent.attachments && turn.intent.attachments.length > 0 && <StudioTurnAttachments filenames={turn.intent.attachments}
+            {files.length > 0 && <StudioTurnAttachments assets={assets} filenames={files}
               names={attachmentNames} reuse={reuseAttachment} />}
-            {reply && turn.id !== controls.latestClarificationId && <div className="studio-turn-reply">
-              <strong>{t('studio.codex')}</strong><p className="studio-turn-text">{reply}</p></div>}
+            {Boolean(turn.unavailableAttachments?.length) && <p className="studio-help" data-studio-archived-attachments-unavailable>
+              {t('studio.archivedAttachmentsUnavailable', { count: turn.unavailableAttachments?.length })}
+            </p>}
+            {(showReply || (turn.selection?.provider === 'agy' && turn.status !== 'pending')) && <div className="studio-turn-reply"
+              data-studio-reply-provider={studioReplyProvider(turn)} data-studio-reply-model={turn.selection?.model} data-studio-reply-effort={turn.selection?.effort}>
+              <strong title={[turn.modelLabel ?? turn.selection?.model, turn.selection?.effort].filter(Boolean).join(' · ') || undefined}>
+                {studioReplyLabel(t, turn)}</strong>{showReply && <p className="studio-turn-text">{reply}</p>}</div>}
             {turn.status === 'pending' && <p className="studio-help">
-              {t(studioChatProgressKey(phase), { name: turn.characterDesign?.name ?? '' })}
+              {t(studioChatProgressKey(phase), { name: turn.characterDesign?.name ?? '', provider: turn.selection?.provider === 'agy' ? turn.modelLabel || turn.selection.model : t('studio.codex') })}
             </p>}
             {turn.characterExtraction ? <StudioCharacterExtractionStatus summary={turn.characterExtraction} />
               : status && status !== turn.reply && <p className={failed ? 'studio-error-text' : applied ? 'studio-turn-confirmed' : 'studio-help'}>
                 {applied && <Check size={13} aria-hidden="true" />}{status}
               </p>}
+            {!turn.external && turn.status !== 'pending' && <StudioTurnUsage usage={turn.usage} />}
             <StudioTurnActions {...controls} canRespond={controls.canRespond && turn.id === last.id} turn={turn} action={action(turn)} />
           </li>
         );

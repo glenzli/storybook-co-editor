@@ -9,7 +9,7 @@ import {
   getStudioImageRegion, isStudioAttachments, isStudioGeneratedImageFilename, isStudioImageFilename, isStudioSceneText,
   type StudioAction, type StudioContext, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext,
 } from '../../storyboard/contract';
-import type { StudioModelSelection } from './studioModels';
+import { codexModelParams, type CodexStudioSelection } from './studioModels';
 import { storyIllustrationReferences, type IllustrationRequest } from './studioRequests';
 import { buildStoryPages, layoutStoryPageText } from '../../utils/storyPageRenderer';
 
@@ -34,7 +34,7 @@ export interface IllustrationJob {
   decisionRevision?: string;
   attachments?: string[];
   variant: number;
-  selection?: StudioModelSelection;
+  selection?: CodexStudioSelection;
   plannedScene?: string;
   refinement?: { scene: string; candidateId?: string; candidateImage?: string; preparedScene?: string; preparedSceneIsDraft?: boolean };
   status: JobStatus;
@@ -76,7 +76,7 @@ function readStudioContext(props: Pick<StudioDockProps, 'context'>) {
 }
 
 function captureJob(
-  project: ProjectState, context: StudioContext, request: IllustrationRequest, selection: StudioModelSelection,
+  project: ProjectState, context: StudioContext, request: IllustrationRequest, selection: CodexStudioSelection,
 ): Omit<IllustrationJob, 'variant'> | null {
   const page = context.pages.find(candidate => candidate.id === request.pageId);
   if (!page || (request.attachments !== undefined && !isStudioAttachments(request.attachments))) return null;
@@ -228,7 +228,7 @@ function pageTextReadingRegions(project: ProjectState, language: string, pageInd
 }
 
 export async function drawStudioIllustration(
-  job: IllustrationJob & { selection: StudioModelSelection }, snapshot: IllustrationSnapshot,
+  job: IllustrationJob & { selection: CodexStudioSelection }, snapshot: IllustrationSnapshot,
   pageIndex: number, requestId: string, invalidReply: string,
 ): Promise<IllustrationCandidate> {
   const { project, context } = snapshot;
@@ -243,7 +243,7 @@ export async function drawStudioIllustration(
     workspaceId: job.workspaceId,
     requestId,
     pageId: job.page.id,
-    ...job.selection,
+    ...codexModelParams(job.selection),
     language: job.language,
     width: frame ? Math.max(1, Math.round(context.canvasWidth * frame.rect.width)) : context.canvasWidth,
     height: frame ? Math.max(1, Math.round(context.canvasHeight * frame.rect.height)) : context.canvasHeight,
@@ -316,7 +316,7 @@ export async function promoteStudioIllustration(
 }
 
 export function useIllustrationQueue(
-  getProps: () => StudioDockProps, selection: StudioModelSelection, connected: boolean, snapshot: IllustrationSnapshot,
+  getProps: () => StudioDockProps, selection: CodexStudioSelection, connected: boolean, snapshot: IllustrationSnapshot,
 ) {
   const { t } = useTranslation();
   const [jobs, setJobs] = useState<IllustrationJob[]>([]);
@@ -372,10 +372,10 @@ export function useIllustrationQueue(
     return { ...job, variant };
   }, []);
 
-  const enqueue = useCallback((actions: IllustrationRequest[], selection: StudioModelSelection) => {
+  const enqueue = useCallback((actions: IllustrationRequest[], selection: CodexStudioSelection) => {
     const live = getProps();
     setNotice({ text: '' });
-    if (!live.enabled || !live.available || !selection.model) {
+    if (!live.enabled || !live.models.canUse(selection)) {
       setNotice({ text: t('studio.unavailableQueue') });
       return 0;
     }
@@ -416,11 +416,11 @@ export function useIllustrationQueue(
   }, [getProps]);
 
   const refine = useCallback((pageId: string, feedback: string, base?: IllustrationJob, preparedScene?: string, attachments?: string[],
-    options?: { regionId?: string; originRequestId?: string; selection?: StudioModelSelection; capturedBasis?: boolean; preparedSceneIsDraft?: boolean }) => {
+    options?: { regionId?: string; originRequestId?: string; selection?: CodexStudioSelection; capturedBasis?: boolean; preparedSceneIsDraft?: boolean }) => {
     const live = getProps();
     const chosen = options?.selection ?? selection;
     setNotice({ text: '' });
-    if (!live.enabled || !live.available || !chosen.model) {
+    if (!live.enabled || !live.models.canUse(chosen)) {
       setNotice({ text: t('studio.unavailableQueue') });
       return false;
     }
@@ -473,14 +473,14 @@ export function useIllustrationQueue(
     return findReviewCandidate(liveJobs.current, base, { project: project.state, context });
   }, [getProps]);
 
-  const prepareRequests = useCallback((actions: IllustrationRequest[], chosen: StudioModelSelection, projected?: IllustrationSnapshot): (() => number) | null => {
+  const prepareRequests = useCallback((actions: IllustrationRequest[], chosen: CodexStudioSelection, projected?: IllustrationSnapshot): (() => number) | null => {
     if (!actions.length) return () => 0;
     if (actions.every(action => action.regionId !== undefined)) {
       if (actions.some(action => action.pageId !== actions[0].pageId)
           || new Set(actions.map(action => action.regionId)).size !== actions.length) return null;
       const live = getProps();
       const current = readIllustrationSnapshot(live);
-      if (!live.enabled || !live.available || !chosen.model || !current) return null;
+      if (!live.enabled || !live.models.canUse(chosen) || !current) return null;
       const draft = projected ?? current;
       const retained = liveJobs.current;
       const additions: Omit<IllustrationJob, 'variant'>[] = [];
@@ -503,7 +503,7 @@ export function useIllustrationQueue(
         const fresh = getProps();
         const actual = readIllustrationSnapshot(fresh);
         const outstanding = liveJobs.current;
-        if (!actual || !fresh.enabled || !fresh.available || additions.some(job => !illustrationTargetMatches(job, actual)
+        if (!actual || !fresh.enabled || !fresh.models.canUse(chosen) || additions.some(job => !illustrationTargetMatches(job, actual)
             || outstanding.some(item => targetKey(item) === targetKey(job) && blocksPage(item, actual, outstanding, !job.refinement))
             || (job.refinement && !outstanding.some(item => item.id === job.refinement?.candidateId
               && item.candidate === job.refinement?.candidateImage && item.status === 'review')))) return 0;
@@ -519,7 +519,7 @@ export function useIllustrationQueue(
     const live = getProps();
     const context = readStudioContext(live);
     const project = live.getProjectSnapshot();
-    if (!live.enabled || !live.available || !chosen.model || !context || project?.workspace_id !== context.workspaceId
+    if (!live.enabled || !live.models.canUse(chosen) || !context || project?.workspace_id !== context.workspaceId
         || project.state.last_modified !== context.lastModified || !captureJob(project.state, context, request, chosen)) return null;
     const snapshot = { project: project.state, context };
     const retained = liveJobs.current;
@@ -623,7 +623,10 @@ export function useIllustrationQueue(
       && !promoting.current.has(targetKey(item)));
     if (!queued) return;
     const chosen = queued.selection ?? selection;
-    if (!chosen.model) return;
+    if (!live.models.canUse(chosen)) {
+      updateJob(queued.id, { status: 'failed', error: localizeAppError('CODEX_MODEL_INVALID') });
+      return;
+    }
     const pageIndex = context.pages.find(page => page.id === queued.page.id)!.index;
     const job = { ...queued, selection: chosen, appearance: illustrationAppearance(queued, drawingSnapshot, pageIndex) };
     const current: RunningJob = { id: job.id, requestId: crypto.randomUUID(), cancelled: false, sent: false, phase: 'drawing' };
@@ -679,8 +682,9 @@ export function useIllustrationQueue(
     if (!job) return;
     const live = getProps();
     const current = readIllustrationSnapshot(live);
-    if (!live.enabled || !live.available || !selection.model) {
-      setNotice({ text: t('studio.unavailableQueue') });
+    const chosen = job.selection ?? selection;
+    if (!live.enabled || !live.models.canUse(chosen)) {
+      setNotice({ text: t(live.enabled && live.models.codexAvailable ? 'studio.illustrationModelUnavailable' : 'studio.unavailableQueue', { model: chosen.model }) });
       return;
     }
     if (!current || current.context.workspaceId !== job.workspaceId || current.context.language !== job.language
@@ -704,7 +708,7 @@ export function useIllustrationQueue(
       type: 'illustrate', pageId: job.page.id, regionId: job.region?.id, instructions: job.instructions, review: rebased || job.review,
       proposedScene: !rebased || directionUnchanged ? job.plannedScene : undefined,
       attachments: job.attachments, originRequestId: job.originRequestId,
-    }, selection);
+    }, chosen);
     if (!next) {
       updateJob(job.id, { error: t('studio.discardedImage') });
       return;

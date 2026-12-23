@@ -10,10 +10,14 @@ import { localizeAppError } from './i18n';
 import type { ProjectInfo, ProjectState } from './project/model';
 import type { NewStorybookOptions } from './project/newStorybook';
 import { migrateProjectState } from './project/migrate';
+import { getArtworkTrashAfterChange, normalizeArtworkTrash } from './project/pageComposition';
 import { ProjectHistory, sameProjectContent, sameProjectValue } from './project/history';
 import { dispatchExternalProjectUpdate, type ExternalProjectUpdate } from './project/externalUpdates';
 import { nextProjectRevision } from './project/reconcile';
 import { needsNativeMigration, reconcileNativeSnapshot, synchronizeProject, type ActiveProject } from './project/nativeSync';
+import { getStorybookInstance, openStorybookWindow, type StorybookInstance } from './project/instance';
+import { canDispatchAppShortcut, readShortcutDispatchContext, shortcutActionForEvent } from './editor/keyboardShortcuts';
+import { useKeyboardShortcuts } from './components/shortcuts/KeyboardShortcutProvider';
 import {
     loadRecentProjects,
     rememberRecentProject,
@@ -27,15 +31,21 @@ interface ProjectGuard {
 }
 
 type ProjectUpdate = Partial<ProjectState> | ((state: ProjectState) => Partial<ProjectState>);
+type ConversationFlush = (mode: 'switch' | 'save-as') => Promise<() => void>;
 
 interface ProjectContextType {
+    instance: StorybookInstance | null;
+    instanceError: string | null;
+    retryInstance: () => void;
     activeWorkspaceId: string | null;
     projectState: ProjectState | null;
     getProjectSnapshot: () => ProjectInfo | null;
     prepareGeneration: (workspaceId: string, expectedLastModified: string) => Promise<{ workspaceId: string }>;
+    registerConversationFlush: (workspaceId: string, flush: ConversationFlush) => () => void;
     recentProjects: RecentProject[];
     createNewProject: (options: NewStorybookOptions) => Promise<void>;
     openProject: () => Promise<void>;
+    openNewWindow: () => Promise<void>;
     openRecentProject: (path: string) => Promise<void>;
     removeRecentProject: (path: string) => Promise<void>;
     saveProjectAs: () => Promise<void>;
@@ -56,7 +66,13 @@ const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
 
 export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const { t } = useTranslation();
+    const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
     const navigate = useNavigate();
+    const [instance, setInstance] = useState<StorybookInstance | null>(null);
+    const [instanceError, setInstanceError] = useState<string | null>(null);
+    const [bootstrapGeneration, setBootstrapGeneration] = useState(0);
+    const startupHandled = useRef(false);
+    const windowAction = useRef(false);
     const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
     const [projectState, setProjectState] = useState<ProjectState | null>(null);
     const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
@@ -70,6 +86,21 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const syncTail = useRef<Promise<unknown>>(Promise.resolve());
     const saving = useRef(false);
     const changingWorkspace = useRef(false);
+    const conversationFlush = useRef<{ workspaceId: string; flush: ConversationFlush } | null>(null);
+
+    const registerConversationFlush = useCallback((workspaceId: string, flush: ConversationFlush) => {
+        const registration = { workspaceId, flush };
+        conversationFlush.current = registration;
+        return () => {
+            if (conversationFlush.current === registration) conversationFlush.current = null;
+        };
+    }, []);
+
+    const flushConversation = useCallback(async (mode: 'switch' | 'save-as') => {
+        const registration = conversationFlush.current;
+        return registration?.workspaceId === active.current?.workspaceId && registration
+            ? registration.flush(mode) : undefined;
+    }, []);
 
     const refreshHistoryAvailability = useCallback(() => setHistoryAvailability({
         canUndo: history.current.canUndo,
@@ -108,6 +139,8 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         const current = project.state;
         const patch = typeof update === 'function' ? update(current) : update;
         const state = { ...current, ...patch };
+        state.trashed_images = patch.trashed_images === undefined
+            ? getArtworkTrashAfterChange(current, state) : normalizeArtworkTrash(state);
         if (sameProjectValue(current, state)) return current;
         state.last_modified = sameProjectContent(current, state) ? current.last_modified : nextProjectRevision(current.last_modified);
         project.state = state;
@@ -159,7 +192,13 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     }, [getProjectSnapshot, synchronize]);
 
     useEffect(() => {
-        loadRecentProjects().then(setRecentProjects).catch(console.error);
+        let disposed = false;
+        const refresh = () => { void loadRecentProjects().then(projects => {
+            if (!disposed) setRecentProjects(projects);
+        }).catch(console.error); };
+        refresh();
+        window.addEventListener('focus', refresh);
+        return () => { disposed = true; window.removeEventListener('focus', refresh); };
     }, []);
 
     useEffect(() => {
@@ -200,45 +239,112 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         setRecentProjects(await forgetRecentProject(path));
     };
 
-    const transitionWorkspace = async (action: () => Promise<void>) => {
+    const transitionWorkspace = useCallback(async (action: () => Promise<void>) => {
         if (changingWorkspace.current || saving.current) return;
         changingWorkspace.current = true;
+        let release: (() => void) | undefined;
         try {
+            release = await flushConversation('switch');
             await action();
         } finally {
             changingWorkspace.current = false;
+            release?.();
         }
-    };
+    }, [flushConversation]);
 
     const createNewProject = async (options: NewStorybookOptions) => {
         if (changingWorkspace.current || saving.current) throw new Error(t('newStorybook.workspaceBusy'));
         await transitionWorkspace(async () => {
+            await getStorybookInstance();
             const info = await invoke<ProjectInfo>('create_project', { options });
             installProject(info, null);
             navigate('/editor');
         });
     };
 
-    const loadProject = async (path: string) => transitionWorkspace(async () => {
+    const loadProject = useCallback(async (path: string) => transitionWorkspace(async () => {
+        await getStorybookInstance();
         const info = await invoke<ProjectInfo>('open_project', { archivePath: path });
         installProject(info, path);
         navigate('/editor');
         await addRecentProject(path, info.state.project_name);
-    });
+    }), [addRecentProject, installProject, navigate, transitionWorkspace]);
 
-    const openProject = async () => {
+    useEffect(() => {
+        let disposed = false;
+        void getStorybookInstance().then(async info => {
+            if (disposed) return;
+            setInstance(info);
+            setInstanceError(null);
+            if (startupHandled.current) return;
+            startupHandled.current = true;
+            if (info.startupProject) {
+                try {
+                    await loadProject(info.startupProject);
+                } catch (error) {
+                    alert(t('project.openFailure', { error: localizeAppError(error) }));
+                }
+            }
+        }).catch(error => {
+            if (!disposed) setInstanceError(localizeAppError(error));
+        });
+        return () => { disposed = true; };
+    }, [bootstrapGeneration, loadProject, t]);
+
+    const retryInstance = () => {
+        setInstanceError(null);
+        setBootstrapGeneration(generation => generation + 1);
+    };
+
+    const openProject = useCallback(async () => {
+        if (windowAction.current) return;
+        windowAction.current = true;
+        const inEditor = Boolean(active.current);
         try {
+            await getStorybookInstance();
             const path = await open({ filters: [{ name: t('common.projectFile'), extensions: ['scproj'] }] });
-            if (typeof path === 'string') await loadProject(path);
+            if (typeof path === 'string') {
+                if (inEditor) await openStorybookWindow(path);
+                else await loadProject(path);
+            }
         } catch (error) {
             console.error('Failed to open project', error);
             alert(t('project.openFailure', { error: localizeAppError(error) }));
+        } finally {
+            windowAction.current = false;
         }
-    };
+    }, [loadProject, t]);
+
+    const openNewWindow = useCallback(async () => {
+        if (windowAction.current) return;
+        windowAction.current = true;
+        try {
+            await getStorybookInstance();
+            await openStorybookWindow(null);
+        } catch (error) {
+            alert(t('project.windowOpenFailure', { error: localizeAppError(error) }));
+        } finally {
+            windowAction.current = false;
+        }
+    }, [t]);
+
+    useEffect(() => {
+        const keydown = (event: KeyboardEvent) => {
+            if (shortcutsOpen) return;
+            const shortcut = shortcutActionForEvent(shortcuts, event);
+            if ((shortcut !== 'newWindow' && shortcut !== 'openProject') || !canDispatchAppShortcut(shortcut, readShortcutDispatchContext(event), event)) return;
+            event.preventDefault();
+            if (!event.repeat) void (shortcut === 'newWindow' ? openNewWindow() : openProject());
+        };
+        window.addEventListener('keydown', keydown);
+        return () => window.removeEventListener('keydown', keydown);
+    }, [openNewWindow, openProject, shortcuts, shortcutsOpen]);
 
     const openRecentProject = async (path: string) => {
         try {
-            await loadProject(path);
+            await getStorybookInstance();
+            if (active.current) await openStorybookWindow(path);
+            else await loadProject(path);
         } catch (error) {
             console.error('Failed to open recent project', error);
             alert(t('project.openRecentFailure', { error: localizeAppError(error) }));
@@ -251,10 +357,12 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         saving.current = true;
         setIsSaving(true);
         setSaveProgress({ current: 0, total: 1 });
+        let releaseConversation: (() => void) | undefined;
         try {
             const targetPath = options?.choosePath ? null : (path || project.path);
             const chosenPath = targetPath || await save({ filters: [{ name: t('common.projectFile'), extensions: ['scproj'] }] });
             if (!chosenPath || active.current !== project) return;
+            if (chosenPath !== project.path) releaseConversation = await flushConversation('save-as');
             const filename = chosenPath.split(/[/\\]/).pop() || 'Untitled';
             const projectName = filename.replace(/\.scproj$/i, '');
             if (project.state.project_name !== projectName) {
@@ -274,20 +382,27 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
                 alert(t(options?.choosePath ? 'project.saveAsFailure' : 'project.saveFailure', { error: localizeAppError(error) }));
             }
         } finally {
+            releaseConversation?.();
             saving.current = false;
             setIsSaving(false);
             setSaveProgress(null);
         }
-    }, [addRecentProject, synchronize, t]);
+    }, [addRecentProject, flushConversation, synchronize, t]);
 
     const saveProjectAs = useCallback(() => saveCurrent(undefined, { choosePath: true }), [saveCurrent]);
     const saveProject = useCallback((path?: string) => saveCurrent(path), [saveCurrent]);
 
-    const closeProject = async () => transitionWorkspace(async () => {
-        await invoke('close_project');
-        installProject(null, null);
-        navigate('/');
-    });
+    const closeProject = async () => {
+        try {
+            await transitionWorkspace(async () => {
+                await invoke('close_project');
+                installProject(null, null);
+                navigate('/');
+            });
+        } catch (error) {
+            alert(localizeAppError(error));
+        }
+    };
 
     const stepHistory = useCallback((direction: 'undo' | 'redo') => {
         const project = active.current;
@@ -299,6 +414,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             project_name: project.state.project_name,
             last_modified: nextProjectRevision(project.state.last_modified),
         };
+        state.trashed_images = normalizeArtworkTrash(state);
         project.state = state;
         setProjectState(state);
         setIsDirty(true);
@@ -318,13 +434,18 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
 
     return (
         <ProjectContext.Provider value={{
+            instance,
+            instanceError,
+            retryInstance,
             activeWorkspaceId,
             projectState,
             getProjectSnapshot,
             prepareGeneration,
+            registerConversationFlush,
             recentProjects,
             createNewProject,
             openProject,
+            openNewWindow,
             openRecentProject,
             removeRecentProject,
             saveProjectAs,

@@ -32,6 +32,110 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
+  it('admits a single-layout survivor through the typed batch and rejects stale generation to retired regions', () => {
+    let state = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = state.storyboard!.page_ids[2];
+    state = applyStudioBatch(state, 'en-US', [
+      { type: 'layout', pageId, preset: 'columns' },
+      { type: 'regionArtwork', pageId, regionId: 'image-1', filename: 'left.png' },
+      { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'right.png' },
+      { type: 'regions', pageId, edits: [{ id: 'text-2', kind: 'text', action: 'update', text: 'Second caption' }] },
+    ]).state;
+    const collapse = { type: 'layout', pageId, preset: 'single', keepImageRegionId: 'image-2' } as const;
+    expect(parseStudioActions([collapse])).toEqual([collapse]);
+    for (const change of [{ preset: 'columns', keepImageRegionId: 'image-2' }, { keepImageRegionId: '../image' }, { keepImageRegionId: null }]) {
+      expect(() => parseStudioActions([{ ...collapse, ...change }])).toThrow('STUDIO_INVALID_ACTION');
+    }
+    expect(() => applyStudioBatch(state, 'en-US', [{ ...collapse, keepImageRegionId: 'text-1' }])).toThrow('REGION_NOT_FOUND');
+    const result = applyStudioBatch(state, 'en-US', [collapse]);
+    expect(result.state.visible_images[2]).toBe('right.png');
+    expect(buildStudioContext({ workspace_id: 'book', state: result.state }, 'en-US', pageId).pages[2]).toMatchObject({
+      layoutPreset: 'single', text: 'Mica crossed the river.\nSecond caption', retiredRegionIds: expect.arrayContaining(['image-1', 'text-2']),
+    });
+    expect(() => applyStudioBatch(state, 'en-US', [collapse, { type: 'illustrate', pageId, regionId: 'image-1', instructions: 'Draw' }])).toThrow('STUDIO_REGION_MISSING');
+    expect(applyStudioBatch(state, 'en-US', [collapse, { type: 'illustrate', pageId, regionId: 'image-2', instructions: 'Draw' }]).illustrations).toHaveLength(1);
+  });
+
+  it('uses the shared edit batch for page visibility and region auto height without changing text or print flags', () => {
+    let state = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = state.storyboard!.page_ids[2];
+    state = { ...state, page_settings: { '2': { print_only: true } }, languages: { ...state.languages,
+      'zh-CN': createProjectLanguage('zh-CN', '[Cover]\n灯笼\n[Author]\n作者\n[Title]\n书名\n[1]\n河流\n[2]\n灯光'),
+    } };
+    for (const hideText of [true, false]) {
+      const action = { type: 'edit', pageId, hideText } as const;
+      expect(parseStudioActions([action])).toEqual([action]);
+    }
+    for (const fields of [{ hideText: 'true' }, { hideText: true, clearContent: 'all' },
+      { hideText: true, textLayer: 'author', fontSize: 12 }, { hideText: false, typographyScope: 'bodyDefault', fontSize: 20 }]) {
+      expect(() => parseStudioActions([{ type: 'edit', pageId, ...fields }])).toThrow('STUDIO_INVALID_ACTION');
+    }
+    for (const edit of [{ id: 'image-1', kind: 'image', action: 'update', auto_height: false },
+      { id: 'text-1', kind: 'text', action: 'remove', auto_height: true }]) {
+      expect(() => parseStudioActions([{ type: 'regions', pageId, edits: [edit] }])).toThrow('STUDIO_INVALID_ACTION');
+    }
+    const hidden = applyStudioBatch(state, 'en-US', parseStudioActions([
+      { type: 'layout', pageId, preset: 'columns' },
+      { type: 'edit', pageId, hideText: true },
+      { type: 'regions', pageId, edits: [{ id: 'text-1', kind: 'text', action: 'update', auto_height: false }] },
+    ])).state;
+    expect(hidden.page_settings).toEqual({ '2': { print_only: true, hide_text: true } });
+    expect(hidden.languages).toEqual(state.languages);
+    expect(hidden.visible_images).toEqual(state.visible_images);
+    const en = buildStudioContext({ workspace_id: 'workspace', state: hidden }, 'en-US', pageId).pages[2];
+    const zh = buildStudioContext({ workspace_id: 'workspace', state: hidden }, 'zh-CN', pageId).pages[2];
+    expect(en).toMatchObject({ hideText: true, printOnly: true, text: 'Mica crossed the river.' });
+    expect(zh).toMatchObject({ hideText: true, text: '河流' });
+    expect(en.textStyle).toBeDefined();
+    expect(en.regions?.find(region => region.id === 'text-1')).toMatchObject({ auto_height: false, text: 'Mica crossed the river.' });
+    const visible = applyStudioBatch(hidden, 'zh-CN', [{ type: 'edit', pageId, hideText: false }]).state;
+    expect(visible.page_settings).toEqual(state.page_settings);
+    expect(visible.languages).toEqual(state.languages);
+    expect(visible.page_compositions).toEqual(hidden.page_compositions);
+  });
+
+  it('accepts exclusive page and region clearing actions and rejects mixed changes or injected artwork', () => {
+    const pageId = 'legacy-2';
+    const edit = (changes: object) => ({ type: 'edit', pageId, ...changes });
+    const region = (changes: object) => ({ type: 'regions', pageId, edits: [{ id: 'image-1', kind: 'image', action: 'update', ...changes }] });
+    for (const action of [edit({ clearContent: 'artwork' }), edit({ clearContent: 'all' }), region({ clear_artwork: true })]) {
+      expect(parseStudioActions([action])).toEqual([action]);
+    }
+    for (const action of [edit({ clearContent: 'all', text: 'mixed' }), edit({ clearContent: 'artwork', resetImage: true }),
+      edit({ clearContent: 'artwork', typographyScope: 'page' }), edit({ clearContent: true }),
+      region({ clear_artwork: false }), region({ clear_artwork: true, scene: 'mixed' }),
+      region({ clear_artwork: true, action: 'remove' }), region({ clear_artwork: true, kind: 'text' }),
+      region({ clear_artwork: true, action: 'create' }), region({ source: 'arbitrary.png' }),
+    ]) expect(() => parseStudioActions([action])).toThrow('STUDIO_INVALID_ACTION');
+  });
+
+  it('executes clearing through the shared batch and admits new generation after clearing without a stale candidate basis', () => {
+    let state = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = state.storyboard!.page_ids[2];
+    state = applyStudioBatch(state, 'en-US', [{ type: 'artwork', pageId, filename: 'drawn.png' }]).state;
+    const direct = { type: 'illustrate', pageId, instructions: 'Draw fresh art', review: false } as const;
+    expect(() => applyStudioBatch(state, 'en-US', [direct])).toThrow('STUDIO_INVALID_ACTION');
+    expect(applyStudioBatch(state, 'en-US', [{ type: 'edit', pageId, clearContent: 'artwork' }, direct]).illustrations).toEqual([direct]);
+    state = applyStudioBatch(state, 'en-US', [{ type: 'layout', pageId, preset: 'columns' },
+      { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'right.png' }]).state;
+    const clearRegion = { type: 'regions', pageId, edits: [{ id: 'image-1', kind: 'image', action: 'update', clear_artwork: true }] } as const;
+    const clearPage = { type: 'edit', pageId, clearContent: 'artwork' } as const;
+    const fresh = { type: 'illustrate', pageId, regionId: 'image-1', instructions: 'Draw a fresh image', review: false } as const;
+    const stale = { ...fresh, candidateId: 'old-candidate', review: true } as const;
+    for (const clearing of [clearRegion, clearPage]) {
+      const result = applyStudioBatch(state, 'en-US', parseStudioActions([clearing, fresh]));
+      expect(result.state.page_compositions![pageId].image_regions[0].source).toBeUndefined();
+      expect(result.illustrations).toEqual([fresh]);
+      expect(() => applyStudioBatch(state, 'en-US', parseStudioActions([clearing, stale]))).toThrow('STUDIO_INVALID_ACTION');
+    }
+    const all = applyStudioBatch(state, 'en-US', parseStudioActions([{ type: 'edit', pageId, clearContent: 'all' }])).state;
+    expect(all.visible_images[2]).toBe(`blank://empty-${pageId}`);
+    expect(all.page_compositions![pageId].image_regions).toEqual([]);
+    expect(parseStoryScript(all.languages!['en-US'].script).pageText.get(2)).toBe('');
+    expect(() => applyStudioBatch(state, 'en-US', parseStudioActions([{ type: 'edit', pageId, clearContent: 'all' }, fresh]))).toThrow('STUDIO_REGION_MISSING');
+    expect(state.page_compositions![pageId].image_regions[0].source).toBe('drawn.png');
+  });
+
   it.each(['diagonal-down', 'diagonal-up'] as const)('admits and projects %s before subsequent region edits and independent illustration requests', preset => {
     const original = applyStudioBatch(initial(), 'en-US', [plan]).state;
     const pageId = original.storyboard!.page_ids[2];
@@ -359,6 +463,9 @@ describe('storybook editor operations', () => {
     });
     const repaginable = { ...legacy, page_settings: { '1': { print_only: true } } };
     expect(canPaginateStudio(repaginable, buildStudioContext({ workspace_id: 'legacy', state: repaginable }, 'en-US', titleId))).toBe(true);
+    const configuredBack: ProjectState = { ...repaginable, print_settings: { ...repaginable.print_settings, has_back_cover: true } as ProjectState['print_settings'] };
+    expect(canPaginateStudio(configuredBack, buildStudioContext({ workspace_id: 'legacy', state: configuredBack }, 'en-US', titleId))).toBe(false);
+    expect(() => applyStudioBatch(configuredBack, 'en-US', [plan], true)).toThrow('STUDIO_PAGINATION_WOULD_REPLACE_PAGES');
     const repaginated = applyStudioBatch(repaginable, 'en-US', [plan], true).state;
     expect(getStoryboard(repaginated).page_ids[1]).toBe(titleId);
     expect(repaginated.visible_images[1]).toBe('blank://old-title');

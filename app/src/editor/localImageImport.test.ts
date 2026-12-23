@@ -4,9 +4,9 @@ import { migrateProjectState } from '../project/migrate';
 import { createProjectLanguage } from '../project/languages';
 import { ProjectHistory, sameProjectContent } from '../project/history';
 import { getStoryboard } from '../project/storyboard';
-import { getPageComposition, setPageLayout } from '../project/pageComposition';
+import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, setPageLayout } from '../project/pageComposition';
 import { parseStoryScript } from '../story/script';
-import { movePage, setStoryPageBlank } from './pageCollection';
+import { clearPageArtwork, movePage, setStoryPageBlank } from './pageCollection';
 import { planAnchoredImageImport, planImageImport, type ImportedImage } from './localImageImport';
 
 const image = (filename: string, status: ImportedImage['status'] = 'new'): ImportedImage => (
@@ -33,6 +33,65 @@ function project(): ProjectState {
 }
 
 describe('local image import projection', () => {
+  it('explicit artwork replacement accepts reused and recovered root images without inserting or altering page content', () => {
+    const original = project();
+    const pageId = getStoryboard(original).page_ids[1];
+    const anchor = { pageId, source: 'page.png' };
+    const reused = planAnchoredImageImport(original, [image('cover.png', 'duplicate')], anchor, 'artwork');
+    const state = { ...original, ...reused.updates };
+    expect(reused).toMatchObject({ added: 1, duplicates: 0, trashed: 0, selectedIndex: 1 });
+    expect(state.visible_images).toEqual(['cover.png', 'cover.png']);
+    expect(state.languages).toEqual(original.languages);
+    expect(state.storyboard).toEqual(original.storyboard);
+    expect(state.trashed_images).toContain('page.png');
+    expect(planAnchoredImageImport(state, [image('cover.png', 'duplicate')], { pageId, source: 'cover.png' }, 'artwork'))
+      .toMatchObject({ added: 0, duplicates: 1, updates: {} });
+    expect(() => planAnchoredImageImport(state, [image('x.png')], anchor, 'artwork')).toThrow('STALE_PROJECT_STATE');
+    expect(() => planAnchoredImageImport(state, [image('x.png')], { pageId: 'missing' }, 'artwork')).toThrow('PAGE_NOT_FOUND');
+    expect(() => planAnchoredImageImport(state, [image('x.png'), image('y.png')], { pageId, source: 'cover.png' }, 'artwork')).toThrow('IMAGE_IMPORT_REGION_SINGLE');
+    const cleared = { ...state, ...clearPageArtwork(state, 1) };
+    const recovered = planAnchoredImageImport(cleared, [image('page.png', 'duplicate')], { pageId }, 'artwork');
+    expect(recovered.updates.visible_images).toEqual(['cover.png', 'page.png']);
+    expect(recovered.updates.trashed_images).not.toContain('page.png');
+    const columns = { ...cleared, ...setPageLayout(cleared, pageId, 'columns') };
+    expect(() => planAnchoredImageImport(columns, [image('x.png')], { pageId }, 'artwork')).toThrow('PAGE_REGION_TARGET_REQUIRED');
+    const regionPaste = planAnchoredImageImport(columns, [image('cover.png', 'duplicate')], { pageId, regionId: 'image-2' }, 'artwork');
+    expect(getPageComposition({ ...columns, ...regionPaste.updates }, pageId)?.image_regions[1].source).toBe('cover.png');
+  });
+
+  it('explicit new-page clipboard insertion accepts repeated root assets and restores a logical-trash source', () => {
+    const state = project();
+    const pageId = getStoryboard(state).page_ids[1];
+    const result = planAnchoredImageImport(state, [image('page.png', 'duplicate'), image('page.png', 'duplicate'),
+      image('trash.png', 'duplicate'), image('physical.png', 'trashed')], { pageId, source: 'page.png' }, 'new-pages');
+    const next = { ...state, ...result.updates };
+    expect(result).toMatchObject({ added: 3, duplicates: 0, trashed: 1, selectedIndex: 2 });
+    expect(next.visible_images).toEqual(['cover.png', 'page.png', 'page.png', 'page.png', 'trash.png']);
+    expect(new Set(getStoryboard(next).page_ids).size).toBe(5);
+    expect(next.trashed_images).not.toContain('trash.png');
+    expect(parseStoryScript(next.languages!['en-US'].script).pageText.get(1)).toBe('Page');
+    expect(parseStoryScript(next.languages!['en-US'].script).pageText.get(2)).toBeUndefined();
+    expect(() => planAnchoredImageImport(next, [image('x.png')], { pageId: 'missing' }, 'new-pages')).toThrow('PAGE_NOT_FOUND');
+  });
+  it('pastes an existing root asset back into a cleared region without reviving legacy physical trash or bulk imports', () => {
+    const original = project();
+    const pageId = getStoryboard(original).page_ids[1];
+    let state = { ...original, ...setPageLayout(original, pageId, 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, pageId, 'image-2', 'repeat.png') };
+    const cleared = { ...state, ...applyPageRegionEdits(state, pageId, 'en-US', [
+      { id: 'image-2', kind: 'image', action: 'update', clear_artwork: true },
+    ]) };
+    expect(cleared.trashed_images).toContain('repeat.png');
+    const anchor = { pageId, regionId: 'image-2' };
+    const restored = planAnchoredImageImport(cleared, [image('repeat.png', 'duplicate')], anchor, 'region');
+    const next = { ...cleared, ...restored.updates };
+    expect(restored).toMatchObject({ added: 1, duplicates: 0, trashed: 0 });
+    expect(getPageComposition(next, pageId)?.image_regions[1].source).toBe('repeat.png');
+    expect(next.trashed_images).not.toContain('repeat.png');
+    expect(planAnchoredImageImport(cleared, [image('repeat.png', 'trashed')], anchor, 'region')).toMatchObject({ added: 0, trashed: 1, updates: {} });
+    expect(planImageImport(cleared, [image('repeat.png', 'duplicate')], 1)).toMatchObject({ added: 0, trashed: 1, updates: {} });
+    expect(() => planAnchoredImageImport(cleared, [image('other.png')], { ...anchor, source: 'repeat.png' }, 'region')).toThrow('REGION_IMAGE_SOURCE_CHANGED');
+  });
   it('imports into the precise selected region, supports intentional asset reuse and rejects stale or multiple targets', () => {
     const original = project();
     const pageId = getStoryboard(original).page_ids[1];

@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../project/instance';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProjectLanguage } from '../project/languages';
 import type { ProjectState } from '../project/model';
@@ -43,7 +44,7 @@ function setup() {
   };
   let selected = pageId;
   const host: BridgeHost = {
-    workspaceId, language: 'en-US', prepareGeneration: vi.fn(async workspace => ({ workspaceId: workspace })),
+    workspaceId, assets: createWorkspaceAssets('http://127.0.0.1:18644', workspaceId), language: 'en-US', prepareGeneration: vi.fn(async workspace => ({ workspaceId: workspace })),
     getProjectSnapshot: () => ({ workspace_id: workspaceId, state }),
     getSelectedPageId: () => selected,
     selectPageId: id => { selected = id; },
@@ -132,7 +133,7 @@ describe('selected-page character reference import', () => {
     mocks.loadRaw.mockResolvedValueOnce(original);
     await expect(extractWorkspaceCharacterReferences(() => host, workspaceId, 'page-b', [box], revision, undefined, 'artwork'))
       .resolves.toEqual([reference]);
-    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:14320/images/b.png', expect.any(AbortSignal));
+    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:18644/workspaces/character-workspace/images/b.png', expect.any(AbortSignal));
     expect(host.getProjectSnapshot()?.state.page_settings?.['1']?.print_only).toBe(true);
   });
 
@@ -143,7 +144,7 @@ describe('selected-page character reference import', () => {
     await expect(extractWorkspaceCharacterReferences(() => host, workspaceId, pageId, [box, null, box], revision))
       .resolves.toEqual([undefined, undefined, reference]);
     expect(mocks.renderArtwork).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      width: 1280, height: 6, image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/a.png', scale: 1.5, offsetX: 12 }),
+      width: 1280, height: 6, image: expect.objectContaining({ source: 'http://127.0.0.1:18644/workspaces/character-workspace/images/a.png', scale: 1.5, offsetX: 12 }),
     }), 1280, expect.any(AbortSignal));
     expect(drawImage.mock.calls).toEqual([[artwork, 128, 1, 640, 5, 0, 0, 512, 4], [artwork, 128, 1, 640, 5, 0, 0, 512, 4]]);
     expect(cropSizes).toEqual([[512, 4], [512, 4]]);
@@ -159,7 +160,7 @@ describe('selected-page character reference import', () => {
     mocks.loadRaw.mockResolvedValueOnce(original);
     await expect(extractWorkspaceCharacterReferences(() => host, workspaceId, 'page-b', [box], revision, undefined, 'artwork'))
       .resolves.toEqual([reference]);
-    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:14320/images/b.png', expect.any(AbortSignal));
+    expect(mocks.loadRaw).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:18644/workspaces/character-workspace/images/b.png', expect.any(AbortSignal));
     expect(mocks.renderArtwork).not.toHaveBeenCalled();
     expect(drawImage).toHaveBeenCalledExactlyOnceWith(original, 400, 500, 2000, 1500, 0, 0, 512, 384);
     expect(cropSizes).toEqual([[512, 384]]);
@@ -185,7 +186,7 @@ describe('selected-page character reference import', () => {
     release(artwork);
     await expect(pending).resolves.toEqual([reference]);
     expect(mocks.renderArtwork).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/a.png' }),
+      image: expect.objectContaining({ source: 'http://127.0.0.1:18644/workspaces/character-workspace/images/a.png' }),
     }), 1280, expect.any(AbortSignal));
   });
 

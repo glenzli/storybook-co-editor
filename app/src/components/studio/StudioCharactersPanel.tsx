@@ -3,11 +3,11 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sameProjectValue } from '../../project/history';
 import type { StoryCharacter } from '../../project/model';
+import type { WorkspaceAssets } from '../../project/instance';
 import {
   isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS,
 } from '../../project/storyboard';
 import { StudioImageZoomDialog } from './StudioPanels';
-import { studioImageUrl } from './studioRequests';
 import type { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import type { useStudioMaterials } from './useStudioMaterials';
 
@@ -18,7 +18,8 @@ interface CharacterDraft {
 
 type CharacterDesignReview = Pick<ReturnType<typeof useStudioCharacterDesign>, 'candidates' | 'adopt' | 'discard'>;
 
-function StudioCharacterCandidate({ candidate, adopt, discard }: {
+function StudioCharacterCandidate({ assets, candidate, adopt, discard }: {
+  assets: WorkspaceAssets;
   candidate: CharacterDesignReview['candidates'][number];
   adopt: CharacterDesignReview['adopt'];
   discard: CharacterDesignReview['discard'];
@@ -31,7 +32,7 @@ function StudioCharacterCandidate({ candidate, adopt, discard }: {
   const { design } = candidate.target;
   const label = t(design.layout === 'front-side-back' ? 'studio.characterDesignThreeViewPreview' : 'studio.characterDesignPreview',
     { name: candidate.name });
-  const src = studioImageUrl(candidate.image, true);
+  const src = assets.generated(candidate.image);
 
   return (
     <li className="studio-character-candidate" data-studio-character-candidate={candidate.id}
@@ -65,7 +66,8 @@ function StudioCharacterCandidate({ candidate, adopt, discard }: {
   );
 }
 
-export function StudioCharactersPanel({ characters, active, canExtract, canDesign, requestDesign, materials, save, candidates, adopt, discard }: {
+export function StudioCharactersPanel({ assets, characters, active, canExtract, canDesign, requestDesign, materials, save, candidates, adopt, discard }: {
+  assets: WorkspaceAssets;
   characters: StoryCharacter[];
   active: boolean;
   canExtract: boolean;
@@ -117,7 +119,7 @@ export function StudioCharactersPanel({ characters, active, canExtract, canDesig
   return (
     <section className="studio-characters" aria-label={t('studio.characters')} data-studio-characters>
       {candidates.length > 0 && <ul className="studio-character-list">
-        {candidates.map(candidate => <StudioCharacterCandidate key={candidate.id} candidate={candidate} adopt={adopt} discard={discard} />)}
+        {candidates.map(candidate => <StudioCharacterCandidate key={candidate.id} assets={assets} candidate={candidate} adopt={adopt} discard={discard} />)}
       </ul>}
       {draft ? (
         <form className="studio-field studio-character-editor" data-studio-character-form
@@ -142,7 +144,7 @@ export function StudioCharactersPanel({ characters, active, canExtract, canDesig
           <textarea id={`${id}-description`} rows={3} maxLength={MAX_CHARACTER_DESCRIPTION_LENGTH} value={draft.value.description}
             placeholder={t('studio.characterDescriptionHint')} onChange={event => change({ description: event.target.value })} />
           {draft.value.reference && <figure className="studio-reference-preview">
-            <img src={studioImageUrl(draft.value.reference)} alt={t('studio.characterImage')} />
+            <img src={assets.image(draft.value.reference)} alt={t('studio.characterImage')} />
           </figure>}
           <div className="studio-actions">
             <button type="button" className="studio-button" disabled={materials.loading} onClick={() => void chooseImage()}>
@@ -187,7 +189,7 @@ export function StudioCharactersPanel({ characters, active, canExtract, canDesig
               <button type="button" className="studio-character-card" data-character-id={character.id}
                 aria-label={t('studio.editCharacter', { name: character.name })} onClick={() => begin(character)}>
                 <span className="studio-character-thumb">{character.reference
-                  ? <img src={studioImageUrl(character.reference)} alt="" loading="lazy" />
+                  ? <img src={assets.image(character.reference)} alt="" loading="lazy" />
                   : <UserRound size={18} aria-hidden="true" />}</span>
                 <span className="studio-character-caption">
                   <strong>{character.name}</strong>

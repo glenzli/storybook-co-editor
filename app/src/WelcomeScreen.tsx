@@ -1,15 +1,21 @@
 import { useRef, useState } from 'react';
-import { BookOpen, FolderOpen, Plus, Clock, X } from 'lucide-react';
+import { BookOpen, FolderOpen, Plus, Clock, SquarePlus, X, Keyboard } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
 import { LicenseNoticeButton } from './components/LicenseNoticeButton';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { NewStorybookDialog } from './components/NewStorybookDialog';
+import { useKeyboardShortcuts } from './components/shortcuts/KeyboardShortcutProvider';
+import { shortcutAria, shortcutTitle } from './editor/keyboardShortcuts';
+import { isMacOSDesktop } from './components/titlebar/platform';
 
 
 export default function WelcomeScreen() {
     const { t } = useTranslation();
-    const { createNewProject, openProject, openRecentProject, removeRecentProject, recentProjects } = useProject();
+    const overlayTitlebar = isMacOSDesktop();
+    const { overrides: shortcuts, openDialog: openShortcutDialog } = useKeyboardShortcuts();
+    const { instance, instanceError, retryInstance, createNewProject, openProject, openNewWindow,
+        openRecentProject, removeRecentProject, recentProjects } = useProject();
     const [isNewStorybookOpen, setIsNewStorybookOpen] = useState(false);
     const newProjectButton = useRef<HTMLButtonElement>(null);
     const [removingPath, setRemovingPath] = useState<string | null>(null);
@@ -37,7 +43,7 @@ export default function WelcomeScreen() {
     };
 
     return (
-        <div className="relative flex flex-col h-screen bg-background text-foreground items-center justify-center p-8">
+        <div className={`relative flex flex-col h-screen bg-background text-foreground items-center justify-center p-8 ${overlayTitlebar ? 'pt-16' : ''}`}>
             <div className="max-w-4xl w-full grid grid-cols-1 md:grid-cols-2 gap-12 items-start">
                 
                 {/* Left Side: Actions */}
@@ -55,8 +61,9 @@ export default function WelcomeScreen() {
                             type="button"
                             ref={newProjectButton}
                             aria-haspopup="dialog"
+                            disabled={!instance}
                             onClick={() => setIsNewStorybookOpen(true)}
-                            className="flex items-center gap-4 bg-primary text-primary-foreground p-4 rounded-xl hover:bg-primary/90 transition-all shadow-lg hover:shadow-xl hover:-translate-y-0.5 group"
+                            className="flex items-center gap-4 bg-primary text-primary-foreground p-4 rounded-xl hover:bg-primary/90 transition-all shadow-lg hover:shadow-xl hover:-translate-y-0.5 group disabled:opacity-50 disabled:cursor-default"
                         >
                             <div className="bg-primary-foreground/20 p-2 rounded-lg group-hover:scale-110 transition-transform">
                                 <Plus size={24} />
@@ -67,9 +74,12 @@ export default function WelcomeScreen() {
                             </div>
                         </button>
 
-                        <button 
+                        <button type="button" data-storybook-open-project
                             onClick={openProject}
-                            className="flex items-center gap-4 bg-card border border-border p-4 rounded-xl hover:bg-muted transition-all shadow-sm hover:shadow-md group"
+                            title={shortcutTitle(t('welcome.openProject'), shortcuts, 'openProject')}
+                            aria-keyshortcuts={shortcutAria(shortcuts, 'openProject')}
+                            disabled={!instance}
+                            className="flex items-center gap-4 bg-card border border-border p-4 rounded-xl hover:bg-muted transition-all shadow-sm hover:shadow-md group disabled:opacity-50 disabled:cursor-default"
                         >
                             <div className="bg-muted p-2 rounded-lg group-hover:bg-background transition-colors">
                                 <FolderOpen size={24} className="text-foreground/80" />
@@ -79,6 +89,10 @@ export default function WelcomeScreen() {
                                 <p className="text-muted-foreground text-sm">{t('welcome.openProjectDescription')}</p>
                             </div>
                         </button>
+                        {instanceError && <div className="flex items-start gap-2 text-xs text-destructive" data-storybook-window-error role="alert">
+                            <span className="min-w-0 flex-1">{t('project.instanceFailed', { error: instanceError })}</span>
+                            <button type="button" onClick={retryInstance} className="rounded-md border border-border px-2 py-1 hover:bg-muted">{t('studio.retry')}</button>
+                        </div>}
                     </div>
                 </div>
 
@@ -103,7 +117,7 @@ export default function WelcomeScreen() {
                                     className="flex items-center rounded-lg hover:bg-muted transition-colors group border border-transparent hover:border-border"
                                 >
                                     <button type="button" onClick={() => handleOpenRecent(project.path)}
-                                        disabled={removingPath !== null}
+                                        disabled={removingPath !== null || !instance}
                                         className="flex flex-1 min-w-0 flex-col items-start p-3 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60">
                                         <span className="font-medium text-foreground group-hover:text-primary transition-colors truncate w-full">
                                             {project.name || t('common.untitled')}
@@ -126,9 +140,26 @@ export default function WelcomeScreen() {
                 </div>
 
             </div>
-            <div className="absolute right-5 top-5">
+            <header data-storybook-titlebar="welcome" data-titlebar-native-overlay={overlayTitlebar || undefined}
+                data-tauri-drag-region={overlayTitlebar ? 'deep' : undefined}
+                className={overlayTitlebar
+                    ? 'absolute inset-x-0 top-0 z-10 flex h-12 items-center justify-end bg-background pl-[88px] pr-4'
+                    : 'absolute right-5 top-5'}>
+              <div data-titlebar-controls className="flex items-center gap-2">
+                <button type="button" data-storybook-new-window disabled={!instance}
+                    title={shortcutTitle(t('header.newWindow'), shortcuts, 'newWindow')} aria-label={t('header.newWindow')}
+                    aria-keyshortcuts={shortcutAria(shortcuts, 'newWindow')}
+                    onClick={openNewWindow} className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50">
+                    <SquarePlus size={17} />
+                </button>
+                <button type="button" data-storybook-shortcuts data-keyboard-shortcuts-trigger aria-haspopup="dialog"
+                    title={t('shortcuts.title')} aria-label={t('shortcuts.title')} onClick={openShortcutDialog}
+                    className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
+                    <Keyboard size={17} />
+                </button>
                 <LanguageSwitcher />
-            </div>
+              </div>
+            </header>
             <div className="absolute bottom-5 right-5">
                 <LicenseNoticeButton className="text-muted-foreground hover:bg-muted hover:text-foreground" />
             </div>

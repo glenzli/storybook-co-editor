@@ -1,8 +1,9 @@
+import { createWorkspaceAssets } from '../../project/instance';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
+import { clearPageArtwork, insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
-import { getPageComposition } from '../../project/pageComposition';
+import { applyPageRegionEdits, getPageComposition } from '../../project/pageComposition';
 import type { StudioDockProps } from '../../storyboard/contract';
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
@@ -82,6 +83,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
   if (artwork) project = applyStudioBatch(project, 'en-US', [{ type: 'artwork', pageId, filename: 'approved.png' }]).state;
   let revision = 0;
   let language = 'en-US';
+  let selectedModel = selection;
   const snapshot = () => ({ workspace_id: workspaceId, state: project });
   const context = () => buildStudioContext(snapshot(), language, pageId);
   const update = (patch: Partial<ProjectState>) => {
@@ -97,15 +99,17 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     return { workspaceId };
   });
   const getProps = (): StudioDockProps => ({
-    workspaceId, language, enabled: true, available: true, project, getProjectSnapshot: snapshot, context, apply, prepareGeneration,
+    workspaceId, assets: createWorkspaceAssets('http://127.0.0.1:18642', workspaceId), language, enabled: true,
+    available: true, project, getProjectSnapshot: snapshot, context, apply, prepareGeneration,
     selectedIndex: project.storyboard!.page_ids.indexOf(pageId), panelActive: true, focusRequest: 0, openManuscriptRequest: 0,
-    onActivityChange: vi.fn(), models: { selection, efforts: ['high'], catalog: [], loading: false, error: null,
-      setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
+    onActivityChange: vi.fn(), models: { selection: selectedModel, codexSelection: selectedModel, catalog: [],
+      codex: { rows: [], loading: false, error: null, runtimeRevision: 0 }, agy: { rows: [], loading: false, error: null, runtimeRevision: 0 },
+      agyEnabled: false, codexAvailable: true, canUse: () => true, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
     onSettings: vi.fn(), onImportImages: vi.fn(), selectPage: vi.fn(), preview: vi.fn(), extractCharacterReferences: vi.fn(),
     undo: vi.fn(), canUndo: false, registerStudioTools: vi.fn(),
   });
   function QueueSession() {
-    return useIllustrationQueue(getProps, selection, true, { project, context: context() });
+    return useIllustrationQueue(getProps, selectedModel, true, { project, context: context() });
   }
   const render = () => {
     hooks.begin();
@@ -114,6 +118,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     return result;
   };
   return { render, pageId, otherPageId, getProject: () => project, context, update, apply, prepareGeneration,
+    chooseModel: (next: typeof selection) => { selectedModel = next; },
     switchLanguage: (next: string) => { language = next; } };
 }
 
@@ -319,6 +324,44 @@ describe('illustration queue recovery from a changed current page', () => {
     expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, scene: 'Forest from blank' },
       { type: 'artwork', pageId, filename: candidateB }], expect.any(String));
     expect(getProject().visible_images[index]).toBe(candidateB);
+  });
+
+  it.each(['page', 'region'] as const)('never adopts an in-flight old %s candidate after its artwork is cleared', async target => {
+    const { render, pageId, getProject, context, update, apply } = setup();
+    const regionId = target === 'region' ? 'image-1' : undefined;
+    if (regionId) apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    let resolveDrawing!: (value: { filename: string }) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { resolveDrawing = resolve; }));
+    const request = { type: 'illustrate' as const, pageId, ...(regionId && { regionId }), instructions: 'Refine the old artwork', review: true };
+    expect(render().prepareRequests([request], selection)?.()).toBe(1);
+    await waitForJob(render, live => live.jobs.some(job => job.status === 'drawing') && transport.invoke.mock.calls.length === 1);
+    const index = getProject().storyboard!.page_ids.indexOf(pageId);
+    update(regionId ? applyPageRegionEdits(getProject(), pageId, 'en-US', [{ id: regionId, kind: 'image', action: 'update', clear_artwork: true }])
+      : clearPageArtwork(getProject(), index));
+    resolveDrawing({ filename: candidateA });
+    const stale = await waitForJob(render, live => live.jobs.some(job => job.stale));
+    const old = stale.jobs.find(job => job.stale)!;
+    expect(stale.getReviewCandidate(pageId, old.id, regionId)).toBeUndefined();
+    expect(stale.getPendingJobs()).toEqual([]);
+    await stale.accept(old);
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(getProject().visible_images[index]).toMatch(/^blank:\/\/story-/);
+    if (regionId) expect(getPageComposition(getProject(), pageId)?.image_regions[0].source).toBeUndefined();
+    expect(stale.prepareRequests([{ ...request, instructions: 'Draw fresh artwork', review: false }], selection)).toBeTypeOf('function');
+  });
+
+  it('retains the originally queued Codex model when the picker changes before a retry', async () => {
+    const { render, pageId, chooseModel } = setup();
+    transport.invoke.mockRejectedValueOnce('CODEX_TIMEOUT');
+    expect(render().refine(pageId, 'Repaint the lantern.')).toBe(true);
+    const failed = await waitForJob(render, live => live.jobs.some(job => job.status === 'failed'));
+    const original = failed.jobs[0];
+    chooseModel({ model: 'another-codex-model', effort: 'max' });
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA, scene: originalScene });
+    render().retry(original);
+    await waitForJob(render, live => live.jobs.some(job => job.status === 'review'));
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_refine_page', { request: expect.objectContaining(selection) }]);
+    expect(transport.invoke.mock.calls[1][1].request).not.toHaveProperty('provider');
   });
 
   it('does not reroute an unavailable language and permits dismissing its request', async () => {

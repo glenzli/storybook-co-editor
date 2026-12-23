@@ -1,9 +1,10 @@
 use super::{ImageAdjustments, PageTextOverride, ProjectState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_REGIONS: usize = 16;
 const MAX_SLOT: u64 = 9_007_199_254_740_991;
+pub const ARTWORK_TRASH_LIMIT: usize = 30;
 const FULL_PAGE: RegionRect = RegionRect {
     x: 0.0,
     y: 0.0,
@@ -125,6 +126,13 @@ pub enum PageRegionAction {
     Remove,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PageClearContent {
+    Artwork,
+    All,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageImageRegion {
     pub id: String,
@@ -150,6 +158,17 @@ pub struct PageTextRegion {
     pub role: Option<PageTextRole>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub legacy_layout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_height: Option<bool>,
+}
+
+impl PageTextRegion {
+    fn make_geometry_explicit(&mut self, was_stored: bool) {
+        if self.auto_height.is_none() && (self.legacy_layout || !was_stored) {
+            self.auto_height = Some(true);
+        }
+        self.legacy_layout = false;
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -194,11 +213,15 @@ pub struct PageRegionEdit {
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_language_rect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_height: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<PageImageFit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjustments: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_artwork: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +291,7 @@ fn new_text(id: String, slot: u64, rect: RegionRect) -> PageTextRegion {
         slot,
         role: None,
         legacy_layout: false,
+        auto_height: Some(true),
     }
 }
 
@@ -279,6 +303,7 @@ fn author_region(id: String, legacy_layout: bool) -> PageTextRegion {
         slot: 0,
         role: Some(PageTextRole::Author),
         legacy_layout,
+        auto_height: (!legacy_layout).then_some(true),
     }
 }
 
@@ -410,6 +435,37 @@ fn story_tags(script: &str) -> Vec<StoryTag<'_>> {
             })
         })
         .collect()
+}
+
+/// Open one body slot before an existing page, preserving the raw caption blocks.
+fn shift_body_tags_for_insertion(script: &str, index: usize) -> Result<String, String> {
+    let tags = story_tags(script);
+    let has_title = tags.iter().any(|tag| tag.is_title());
+    let mut result = script.to_owned();
+    for tag in tags.into_iter().rev() {
+        let Ok(number) = tag.label.parse::<u64>() else {
+            continue;
+        };
+        if number == 0 || !tag.page_index(has_title).is_some_and(|page| page >= index) {
+            continue;
+        }
+        if number >= MAX_SLOT - u64::from(has_title) {
+            return Err("INVALID_STORY_PAGE_NUMBER".into());
+        }
+        result.replace_range(
+            tag.start + 1..tag.start + 1 + tag.label.len(),
+            &(number + 1).to_string(),
+        );
+    }
+    Ok(result)
+}
+
+fn move_last_page_field<T>(fields: &mut HashMap<String, T>, index: usize) {
+    let target = (index + 1).to_string();
+    fields.remove(&target);
+    if let Some(value) = fields.remove(&index.to_string()) {
+        fields.insert(target, value);
+    }
 }
 
 pub(super) fn story_has_title(script: &str) -> bool {
@@ -583,6 +639,66 @@ fn clear_region_text(script: &str, index: usize, slot: u64) -> String {
     result
 }
 
+fn blank_page_script(script: &str, index: usize) -> String {
+    let tags = story_tags(script);
+    let has_title = tags.iter().any(|tag| tag.is_title());
+    let mut cleared = script.to_owned();
+    let mut seen = HashSet::new();
+    for tag in tags {
+        if tag.slot > 1 && tag.page_index(has_title) == Some(index) && seen.insert(tag.slot) {
+            cleared = clear_region_text(&cleared, index, tag.slot);
+        }
+    }
+    cleared = clear_region_text(&cleared, index, 1);
+    if index == 0 {
+        cleared = clear_region_text(&cleared, index, 0);
+    }
+    cleared
+}
+
+fn consolidate_page_captions(script: &str, index: usize) -> String {
+    let tags = story_tags(script);
+    let has_title = tags.iter().any(|tag| tag.is_title());
+    let mut slots = BTreeMap::new();
+    for (i, tag) in tags.iter().enumerate() {
+        if tag.page_index(has_title) == Some(index) {
+            let end = tags.get(i + 1).map_or(script.len(), |next| next.start);
+            slots.insert(tag.slot, script[tag.end..end].trim());
+        }
+    }
+    if !slots.keys().any(|slot| *slot > 1) {
+        return script.to_owned();
+    }
+    let merged = slots
+        .values()
+        .copied()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut result = replace_region_text(script, index, 1, &merged);
+    for slot in slots.keys().filter(|slot| **slot > 1) {
+        result = clear_region_text(&result, index, *slot);
+    }
+    result
+}
+
+fn collapse_region_overrides(
+    overrides: &mut HashMap<String, RegionTextOverride>,
+    page_id: &str,
+    retired: &[String],
+    primary_id: &str,
+) {
+    for id in retired {
+        overrides.remove(&region_text_key(page_id, id));
+    }
+    let key = region_text_key(page_id, primary_id);
+    if let Some(primary) = overrides.get_mut(&key) {
+        if primary.rect.take().is_some() && primary.style.is_none() {
+            overrides.remove(&key);
+        }
+    }
+}
+
 fn layout_cell(preset: PageLayoutPreset, count: usize, position: usize) -> RegionRect {
     let columns = match preset {
         PageLayoutPreset::Columns => count,
@@ -702,6 +818,53 @@ impl ProjectState {
             .chain(self.global_script.as_deref())
     }
 
+    /// The older append-image command must keep a configured back cover last.
+    pub(crate) fn insert_generated_image_page(
+        &mut self,
+        filename: String,
+    ) -> Result<usize, String> {
+        let count = self.visible_images.len();
+        let before_back = self.print_settings.has_back_cover && count > 1;
+        let index = if before_back { count - 1 } else { count };
+        if before_back {
+            if index == 1 && self.scripts().any(story_has_title) {
+                return Err("PAGE_REGION_TARGET_REQUIRED".into());
+            }
+            let language_scripts = self
+                .languages
+                .iter()
+                .map(|(tag, language)| {
+                    shift_body_tags_for_insertion(&language.script, index)
+                        .map(|script| (tag.clone(), script))
+                })
+                .collect::<Result<HashMap<_, _>, _>>()?;
+            let global = self
+                .global_script
+                .as_deref()
+                .map(|script| shift_body_tags_for_insertion(script, index))
+                .transpose()?;
+            for (tag, script) in language_scripts {
+                let language = self.languages.get_mut(&tag).expect("existing language");
+                language.script = script;
+                move_last_page_field(&mut language.page_text_overrides, index);
+            }
+            self.global_script = global;
+            if let Some(overrides) = &mut self.page_text_overrides {
+                move_last_page_field(overrides, index);
+            }
+            move_last_page_field(&mut self.image_adjustments, index);
+            move_last_page_field(&mut self.page_settings, index);
+        }
+        let mut ids = crate::storyboard_assets::project_page_ids(self);
+        ids.insert(index, format!("page-{}", uuid::Uuid::new_v4()));
+        self.storyboard
+            .get_or_insert_with(Default::default)
+            .page_ids = ids;
+        self.visible_images.insert(index, filename);
+        self.normalize_artwork_trash();
+        Ok(index)
+    }
+
     pub fn has_page_composition(&self, page_id: &str) -> bool {
         self.page_compositions.contains_key(page_id)
     }
@@ -741,6 +904,7 @@ impl ProjectState {
         };
         let mut captions = vec![PageTextRegion {
             legacy_layout: true,
+            auto_height: None,
             ..new_text("text-1".into(), 1, CAPTION_RECT)
         }];
         if index == 0 {
@@ -806,11 +970,10 @@ impl ProjectState {
                 width: width * 0.96,
                 height: height * 0.94,
             };
-            composition.text_regions.push(new_text(
-                composition.available_id("text", slot),
-                slot,
-                rect,
-            ));
+            composition.text_regions.push(PageTextRegion {
+                auto_height: None,
+                ..new_text(composition.available_id("text", slot), slot, rect)
+            });
         }
         if has_author
             && !composition
@@ -823,7 +986,10 @@ impl ProjectState {
             } else {
                 "author".into()
             };
-            composition.text_regions.push(author_region(id, false));
+            composition.text_regions.push(PageTextRegion {
+                auto_height: None,
+                ..author_region(id, false)
+            });
         }
         Some(composition)
     }
@@ -863,8 +1029,27 @@ impl ProjectState {
         Ok(story_region_text(self.story_script(language)?, index, region.slot).unwrap_or(""))
     }
 
-    pub fn active_artwork_sources(&self) -> HashSet<String> {
-        let mut sources = HashSet::new();
+    pub(crate) fn project_page_caption(
+        &mut self,
+        page_id: &str,
+        language: Option<&str>,
+        slot: u64,
+        text: &str,
+    ) -> Result<(), String> {
+        let index = self
+            .composition_page_index(page_id)
+            .ok_or("PAGE_NOT_FOUND")?;
+        let script = replace_region_text(self.story_script(language)?, index, slot, text);
+        if self.languages.is_empty() {
+            self.global_script = Some(script);
+        } else {
+            self.language_mut(language)?.script = script;
+        }
+        Ok(())
+    }
+
+    fn ordered_artwork_sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
         for (id, source) in crate::storyboard_assets::project_page_ids(self)
             .iter()
             .zip(&self.visible_images)
@@ -879,10 +1064,16 @@ impl ProjectState {
                         .map(str::to_owned),
                 );
             } else if is_artwork(source) {
-                sources.insert(source.clone());
+                sources.push(source.clone());
             }
         }
+        let mut seen = HashSet::new();
+        sources.retain(|source| seen.insert(source.clone()));
         sources
+    }
+
+    pub fn active_artwork_sources(&self) -> HashSet<String> {
+        self.ordered_artwork_sources().into_iter().collect()
     }
 
     pub fn project_asset_sources(&self) -> HashSet<String> {
@@ -900,18 +1091,27 @@ impl ProjectState {
     }
 
     pub(crate) fn synchronize_composition_sources(&mut self) {
-        if self.page_compositions.is_empty() {
-            return;
-        }
-        let ids = crate::storyboard_assets::project_page_ids(self);
-        for (id, source) in ids.iter().zip(&mut self.visible_images) {
-            if let Some(composition) = self.page_compositions.get(id) {
-                *source = composition.representative_source(id, source);
+        if !self.page_compositions.is_empty() {
+            let ids = crate::storyboard_assets::project_page_ids(self);
+            for (id, source) in ids.iter().zip(&mut self.visible_images) {
+                if let Some(composition) = self.page_compositions.get(id) {
+                    *source = composition.representative_source(id, source);
+                }
             }
         }
+        self.normalize_artwork_trash();
+    }
+
+    pub(crate) fn normalize_artwork_trash(&mut self) {
         let active = self.project_asset_sources();
-        self.trashed_images
-            .retain(|source| !active.contains(source));
+        let mut seen = HashSet::new();
+        // Retain the last occurrence of an asset and remove the oldest entries.
+        self.trashed_images.reverse();
+        self.trashed_images.retain(|source| {
+            is_artwork(source) && !active.contains(source) && seen.insert(source.clone())
+        });
+        self.trashed_images.truncate(ARTWORK_TRASH_LIMIT);
+        self.trashed_images.reverse();
     }
 
     pub(crate) fn validate_page_compositions(&self) -> Result<(), String> {
@@ -980,7 +1180,7 @@ impl ProjectState {
             .iter()
             .position(|id| id == page_id)
             .ok_or("PAGE_NOT_FOUND")?;
-        let previous = self.active_artwork_sources();
+        let previous = self.ordered_artwork_sources();
         self.storyboard
             .get_or_insert_with(Default::default)
             .page_ids = ids;
@@ -988,14 +1188,136 @@ impl ProjectState {
             composition.representative_source(page_id, &self.visible_images[index]);
         self.image_adjustments.remove(&index.to_string());
         self.page_compositions.insert(page_id.into(), composition);
+        self.reconcile_artwork_trash(previous);
+        Ok(())
+    }
+
+    fn reconcile_artwork_trash(&mut self, previous: Vec<String>) {
         let active = self.project_asset_sources();
-        self.trashed_images
-            .retain(|source| !active.contains(source));
-        for source in previous {
-            if !active.contains(&source) && !self.trashed_images.contains(&source) {
-                self.trashed_images.push(source);
+        self.trashed_images.extend(
+            previous
+                .into_iter()
+                .filter(|source| !active.contains(source)),
+        );
+        self.normalize_artwork_trash();
+    }
+
+    /// Clear a page without deleting its stable identity or changing pagination.
+    pub fn clear_page_content(
+        &mut self,
+        page_id: &str,
+        content: PageClearContent,
+    ) -> Result<(), String> {
+        let ids = crate::storyboard_assets::project_page_ids(self);
+        let index = ids
+            .iter()
+            .position(|id| id == page_id)
+            .ok_or("PAGE_NOT_FOUND")?;
+        let composition = if self.requires_page_composition(page_id) {
+            Some(
+                self.base_page_composition(page_id)
+                    .ok_or("PAGE_NOT_FOUND")?,
+            )
+        } else {
+            None
+        };
+        if content == PageClearContent::Artwork {
+            if let Some(mut composition) = composition {
+                if !composition
+                    .image_regions
+                    .iter()
+                    .any(|region| region.source.is_some())
+                {
+                    return Ok(());
+                }
+                for region in &mut composition.image_regions {
+                    region.source = None;
+                }
+                self.apply_page_composition(page_id, composition)?;
+                self.visible_images[index] = format!("blank://story-{page_id}");
+                return Ok(());
             }
+            if !is_artwork(&self.visible_images[index]) {
+                return Ok(());
+            }
+            let previous = self.ordered_artwork_sources();
+            self.storyboard
+                .get_or_insert_with(Default::default)
+                .page_ids = ids;
+            self.visible_images[index] = format!("blank://story-{page_id}");
+            self.reconcile_artwork_trash(previous);
+            return Ok(());
         }
+
+        let source = &self.visible_images[index];
+        let draft = source.starts_with("blank://story-")
+            || index == 1
+                && self.scripts().any(story_has_title)
+                && source.starts_with("blank://")
+                && !source.starts_with("blank://empty-");
+        let region_prefix = format!("{page_id}/");
+        let has_content = is_artwork(source)
+            || draft
+            || composition.as_ref().is_some_and(|page| {
+                !page.image_regions.is_empty()
+                    || !page.text_regions.is_empty()
+                    || page.background_color.is_some()
+                    || page
+                        .preset
+                        .is_some_and(|preset| preset != PageLayoutPreset::Free)
+            })
+            || self
+                .storyboard
+                .as_ref()
+                .is_some_and(|board| board.scenes.contains_key(page_id))
+            || self
+                .image_adjustments
+                .get(&index.to_string())
+                .is_some_and(|adjustments| adjustments.bg_color.is_some())
+            || self
+                .languages
+                .values()
+                .map(|language| &language.region_text_overrides)
+                .chain(self.region_text_overrides.as_ref())
+                .any(|overrides| overrides.keys().any(|key| key.starts_with(&region_prefix)))
+            || self
+                .scripts()
+                .any(|script| blank_page_script(script, index) != script);
+        if !has_content {
+            return Ok(());
+        }
+        let previous = self.ordered_artwork_sources();
+        if let Some(mut composition) = composition {
+            composition
+                .retired_region_ids
+                .extend(composition.image_regions.drain(..).map(|region| region.id));
+            composition
+                .retired_region_ids
+                .extend(composition.text_regions.drain(..).map(|region| region.id));
+            composition.background_color = None;
+            composition.preset = None;
+            self.page_compositions.insert(page_id.into(), composition);
+        }
+        for language in self.languages.values_mut() {
+            language.script = blank_page_script(&language.script, index);
+            language
+                .region_text_overrides
+                .retain(|key, _| !key.starts_with(&region_prefix));
+        }
+        if let Some(script) = &mut self.global_script {
+            *script = blank_page_script(script, index);
+        }
+        if let Some(overrides) = &mut self.region_text_overrides {
+            overrides.retain(|key, _| !key.starts_with(&region_prefix));
+        }
+        if let Some(adjustments) = self.image_adjustments.get_mut(&index.to_string()) {
+            adjustments.bg_color = None;
+        }
+        let board = self.storyboard.get_or_insert_with(Default::default);
+        board.page_ids = ids;
+        board.scenes.remove(page_id);
+        self.visible_images[index] = format!("blank://empty-{page_id}");
+        self.reconcile_artwork_trash(previous);
         Ok(())
     }
 
@@ -1004,10 +1326,53 @@ impl ProjectState {
         page_id: &str,
         preset: PageLayoutPreset,
     ) -> Result<(), String> {
+        self.set_page_layout_with_keep(page_id, preset, None)
+    }
+
+    pub fn set_page_layout_with_keep(
+        &mut self,
+        page_id: &str,
+        preset: PageLayoutPreset,
+        keep_image_region_id: Option<&str>,
+    ) -> Result<(), String> {
+        if keep_image_region_id
+            .is_some_and(|id| preset != PageLayoutPreset::Single || !valid_page_region_id(id))
+        {
+            return Err("INVALID_PAGE_LAYOUT".into());
+        }
         let mut composition = self
             .base_page_composition(page_id)
             .ok_or("PAGE_NOT_FOUND")?;
+        if keep_image_region_id.is_some_and(|id| {
+            !composition
+                .image_regions
+                .iter()
+                .any(|region| region.id == id)
+        }) {
+            return Err("REGION_NOT_FOUND".into());
+        }
         composition.preset = Some(preset);
+        if preset == PageLayoutPreset::Single
+            && (composition.image_regions.len() > 1
+                || composition
+                    .text_regions
+                    .iter()
+                    .filter(|region| region.role.is_none())
+                    .count()
+                    > 1
+                || composition
+                    .text_regions
+                    .iter()
+                    .any(|region| region.role.is_none() && region.slot != 1))
+        {
+            return self.collapse_single_layout(page_id, composition, keep_image_region_id);
+        }
+        let stored_text_ids: HashSet<_> = self
+            .page_compositions
+            .get(page_id)
+            .into_iter()
+            .flat_map(|page| page.text_regions.iter().map(|region| region.id.as_str()))
+            .collect();
         if preset == PageLayoutPreset::Free {
             return self.apply_page_composition(page_id, composition);
         }
@@ -1043,10 +1408,6 @@ impl ProjectState {
             .filter(|region| region.role.is_none())
             .count();
         let cells = composition.image_regions.len().max(captions);
-        if preset == PageLayoutPreset::Single && cells > 1 {
-            composition.preset = Some(PageLayoutPreset::Free);
-            return self.apply_page_composition(page_id, composition);
-        }
         let has_author = composition
             .text_regions
             .iter()
@@ -1076,7 +1437,7 @@ impl ProjectState {
             } else {
                 caption_in_cell(layout_cell(preset, cells, i), has_author)
             };
-            region.legacy_layout = false;
+            region.make_geometry_explicit(stored_text_ids.contains(region.id.as_str()));
         }
         if preset != PageLayoutPreset::Single {
             if let Some(author) = composition
@@ -1085,10 +1446,118 @@ impl ProjectState {
                 .find(|region| region.role.is_some())
             {
                 author.rect = AUTHOR_RECT;
-                author.legacy_layout = false;
+                author.make_geometry_explicit(stored_text_ids.contains(author.id.as_str()));
             }
         }
         self.apply_page_composition(page_id, composition)
+    }
+
+    fn collapse_single_layout(
+        &mut self,
+        page_id: &str,
+        mut composition: PageComposition,
+        keep_image_region_id: Option<&str>,
+    ) -> Result<(), String> {
+        let page_index = self
+            .composition_page_index(page_id)
+            .ok_or("PAGE_NOT_FOUND")?;
+        let image_index = keep_image_region_id
+            .and_then(|id| {
+                composition
+                    .image_regions
+                    .iter()
+                    .position(|region| region.id == id)
+            })
+            .or_else(|| {
+                composition
+                    .image_regions
+                    .iter()
+                    .position(|region| region.source.as_deref().is_some_and(is_artwork))
+            })
+            .or_else(|| (!composition.image_regions.is_empty()).then_some(0));
+        let mut image = if let Some(index) = image_index {
+            composition.image_regions.remove(index)
+        } else {
+            new_image(
+                composition.available_id("image", 1),
+                "Image 1".into(),
+                FULL_PAGE,
+            )
+        };
+        let pending_art = image
+            .source
+            .as_deref()
+            .is_none_or(|source| !is_artwork(source))
+            && composition
+                .image_regions
+                .iter()
+                .any(|region| region.source.as_deref().is_some_and(is_artwork));
+        let mut retired: Vec<_> = composition
+            .image_regions
+            .drain(..)
+            .map(|region| region.id)
+            .collect();
+        image.rect = FULL_PAGE;
+        composition.image_regions.push(image);
+
+        let primary_index = composition
+            .text_regions
+            .iter()
+            .enumerate()
+            .filter(|(_, region)| region.role.is_none())
+            .min_by_key(|(_, region)| region.slot)
+            .map(|(index, _)| index);
+        let mut primary = if let Some(index) = primary_index {
+            composition.text_regions.remove(index)
+        } else {
+            new_text(composition.available_id("text", 1), 1, CAPTION_RECT)
+        };
+        let mut remaining = std::mem::take(&mut composition.text_regions);
+        remaining.sort_by_key(|region| region.slot);
+        let author = remaining
+            .iter()
+            .position(|region| region.role == Some(PageTextRole::Author))
+            .map(|index| remaining.remove(index));
+        retired.extend(remaining.into_iter().map(|region| region.id));
+        let was_stored = self.page_compositions.get(page_id).is_some_and(|page| {
+            page.text_regions
+                .iter()
+                .any(|region| region.id == primary.id)
+        });
+        primary.slot = 1;
+        primary.rect = caption_in_cell(FULL_PAGE, author.is_some());
+        primary.make_geometry_explicit(was_stored);
+        let primary_id = primary.id.clone();
+        composition.text_regions.push(primary);
+        if let Some(author) = author {
+            composition.text_regions.push(author);
+        }
+        composition
+            .retired_region_ids
+            .extend(retired.iter().cloned());
+
+        let mut next = self.clone();
+        for language in next.languages.values_mut() {
+            language.script = consolidate_page_captions(&language.script, page_index);
+            collapse_region_overrides(
+                &mut language.region_text_overrides,
+                page_id,
+                &retired,
+                &primary_id,
+            );
+        }
+        if let Some(script) = &mut next.global_script {
+            *script = consolidate_page_captions(script, page_index);
+        }
+        if let Some(overrides) = &mut next.region_text_overrides {
+            collapse_region_overrides(overrides, page_id, &retired, &primary_id);
+        }
+        next.apply_page_composition(page_id, composition)?;
+        if pending_art {
+            next.visible_images[page_index] = format!("blank://story-{page_id}");
+        }
+        *self = next;
+        Ok(())
     }
 
     fn clear_text_region(&mut self, page_id: &str, index: usize, region: &PageTextRegion) {
@@ -1108,7 +1577,6 @@ impl ProjectState {
     fn edit_text_region(
         &mut self,
         page_id: &str,
-        index: usize,
         language: Option<&str>,
         region: &PageTextRegion,
         edit: &PageRegionEdit,
@@ -1123,21 +1591,9 @@ impl ProjectState {
         if edit.clear_language_rect && edit.language_rect.is_some() {
             return Err("INVALID_REGION_RECT".into());
         }
-        let text = edit.text.as_ref().map(|text| {
-            replace_region_text(
-                self.story_script(language).unwrap_or_default(),
-                index,
-                region.slot,
-                text,
-            )
-        });
         let legacy = self.languages.is_empty();
-        if legacy {
-            if let Some(text) = text {
-                self.global_script = Some(text);
-            }
-        } else if let Some(text) = text {
-            self.language_mut(language)?.script = text;
+        if let Some(text) = &edit.text {
+            self.project_page_caption(page_id, language, region.slot, text)?;
         }
         if edit.style.is_none() && edit.language_rect.is_none() && !edit.clear_language_rect {
             return Ok(());
@@ -1178,11 +1634,41 @@ impl ProjectState {
         let mut composition = self
             .base_page_composition(page_id)
             .ok_or("PAGE_NOT_FOUND")?;
+        let stored_text_ids: HashSet<_> = self
+            .page_compositions
+            .get(page_id)
+            .into_iter()
+            .flat_map(|page| page.text_regions.iter().map(|region| region.id.as_str()))
+            .collect();
         self.story_script(language)?;
         let mut next = self.clone();
+        let mut cleared_artwork = false;
         for edit in edits {
             if !valid_page_region_id(&edit.id) {
                 return Err("INVALID_REGION_EDIT".into());
+            }
+            if edit.auto_height.is_some()
+                && (edit.kind != PageRegionKind::Text || edit.action == PageRegionAction::Remove)
+            {
+                return Err("INVALID_REGION_EDIT".into());
+            }
+            if edit.clear_artwork
+                && (edit.kind != PageRegionKind::Image
+                    || edit.action != PageRegionAction::Update
+                    || edit.name.is_some()
+                    || edit.rect.is_some()
+                    || edit.language_rect.is_some()
+                    || edit.clear_language_rect
+                    || edit.auto_height.is_some()
+                    || edit.scene.is_some()
+                    || edit.fit.is_some()
+                    || edit.adjustments.is_some()
+                    || edit.text.is_some()
+                    || edit.style.is_some()
+                    || edit.role.is_some()
+                    || edit.slot.is_some())
+            {
+                return Err("INVALID_IMAGE_REGION_EDIT".into());
             }
             let image = composition
                 .image_regions
@@ -1202,6 +1688,11 @@ impl ProjectState {
                 }
             } else if existing.is_none() {
                 return Err("REGION_NOT_FOUND".into());
+            }
+            if edit.clear_artwork {
+                let region = &mut composition.image_regions[image.ok_or("REGION_NOT_FOUND")?];
+                cleared_artwork |= region.source.take().is_some();
+                continue;
             }
             if edit.action == PageRegionAction::Remove {
                 if let Some(image) = image {
@@ -1308,16 +1799,31 @@ impl ProjectState {
                     }
                     if let Some(rect) = edit.rect {
                         region.rect = region.rect.edited(rect)?;
+                        region.make_geometry_explicit(stored_text_ids.contains(region.id.as_str()));
+                    }
+                    if let Some(auto_height) = edit.auto_height {
+                        region.auto_height = Some(auto_height);
                         region.legacy_layout = false;
                     }
-                    next.edit_text_region(page_id, index, language, region, edit)?;
+                    next.edit_text_region(page_id, language, region, edit)?;
                 }
             }
             if edit.action == PageRegionAction::Create || edit.rect.is_some() {
                 composition.preset = Some(PageLayoutPreset::Free);
             }
         }
+        if !cleared_artwork && !edits.is_empty() && edits.iter().all(|edit| edit.clear_artwork) {
+            return Ok(());
+        }
+        let artwork_empty = cleared_artwork
+            && composition
+                .image_regions
+                .iter()
+                .all(|region| region.source.is_none());
         next.apply_page_composition(page_id, composition)?;
+        if artwork_empty {
+            next.visible_images[index] = format!("blank://story-{page_id}");
+        }
         *self = next;
         Ok(())
     }
@@ -1376,6 +1882,91 @@ mod tests {
             .scenes
             .insert("body".into(), "Original scene".into());
         state
+    }
+
+    #[test]
+    fn native_trash_keeps_last_thirty_unique_and_removes_only_final_artwork_owners() {
+        let mut state = book();
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork("body", "image-2", "right.png", None)
+            .unwrap();
+        state
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .references
+            .push("style.png".into());
+        state.trashed_images = (0..35).map(|index| format!("old-{index}.png")).collect();
+        state.trashed_images.extend([
+            "old-10.png".into(),
+            "body.png".into(),
+            "right.png".into(),
+            "style.png".into(),
+            "blank://empty-old".into(),
+        ]);
+        state.normalize_artwork_trash();
+        assert_eq!(state.trashed_images.len(), ARTWORK_TRASH_LIMIT);
+        assert_eq!(state.trashed_images.last().unwrap(), "old-10.png");
+        assert!(!state.trashed_images.iter().any(|source| matches!(
+            source.as_str(),
+            "body.png" | "right.png" | "style.png" | "blank://empty-old"
+        )));
+        state
+            .clear_page_content("body", PageClearContent::Artwork)
+            .unwrap();
+        assert_eq!(state.trashed_images.len(), ARTWORK_TRASH_LIMIT);
+        assert_eq!(
+            &state.trashed_images[state.trashed_images.len() - 2..],
+            ["body.png", "right.png"]
+        );
+    }
+
+    #[test]
+    fn legacy_generated_append_inserts_before_back_and_remaps_all_physical_page_owners() {
+        let mut state = book();
+        state.print_settings.has_back_cover = true;
+        state.language_mut(None).unwrap().script =
+            "[封面]\r\n绘本\n[扉页]\n标题\n[1]\n封底\n[1.2]\n第二框\n[3]\n未配图".into();
+        state.global_script =
+            Some("[Cover]\nTitle\n[Title]\nHalf\n[1]\nBack\n[2]\nUnplaced".into());
+        state.page_settings.insert(
+            "2".into(),
+            crate::project_model::PageSettings {
+                print_only: true,
+                hide_text: true,
+            },
+        );
+        state.image_adjustments.insert(
+            "2".into(),
+            serde_json::from_value(json!({"brightness": 12})).unwrap(),
+        );
+        state.trashed_images.push("new.png".into());
+        let index = state.insert_generated_image_page("new.png".into()).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(state.visible_images[3], "body.png");
+        assert_eq!(state.storyboard.as_ref().unwrap().page_ids[3], "body");
+        assert_eq!(
+            state.storyboard.as_ref().unwrap().scenes["body"],
+            "Original scene"
+        );
+        assert!(state.is_back_cover(3) && !state.is_back_cover(2));
+        assert!(state.page_settings["3"].print_only && state.page_settings["3"].hide_text);
+        assert!(!state.page_settings.contains_key("2"));
+        assert!(
+            state.image_adjustments.contains_key("3") && !state.image_adjustments.contains_key("2")
+        );
+        assert_eq!(
+            state.story_script(None).unwrap(),
+            "[封面]\r\n绘本\n[扉页]\n标题\n[2]\n封底\n[2.2]\n第二框\n[4]\n未配图"
+        );
+        assert_eq!(
+            state.global_script.as_deref().unwrap(),
+            "[Cover]\nTitle\n[Title]\nHalf\n[2]\nBack\n[3]\nUnplaced"
+        );
+        assert!(!state.trashed_images.contains(&"new.png".to_owned()));
     }
 
     fn assert_rect(actual: RegionRect, expected: RegionRect) {
@@ -1642,11 +2233,644 @@ mod tests {
         state
             .set_page_layout("body", PageLayoutPreset::Single)
             .unwrap();
+        let single = state.page_composition("body", None).unwrap();
+        assert_eq!(single.preset, Some(PageLayoutPreset::Single));
+        assert_eq!(single.image_regions.len(), 1);
+        assert_eq!(single.image_regions[0].source.as_deref(), Some("body.png"));
+        assert_eq!(single.image_regions[0].rect, FULL_PAGE);
+        assert_eq!(single.text_regions.len(), 1);
         assert_eq!(
-            state.page_composition("body", None).unwrap().preset,
-            Some(PageLayoutPreset::Free)
+            state
+                .page_region_text("body", &single.text_regions[0], None)
+                .unwrap(),
+            "正文\n第二段"
+        );
+        assert!(single.retired_region_ids.contains(&"image-2".to_owned()));
+        assert!(state.trashed_images.contains(&"other.png".to_owned()));
+        assert!(state.validate_page_compositions().is_ok());
+    }
+
+    #[test]
+    fn single_layout_keeps_selected_image_and_merges_captions_in_all_editions_with_owner_safe_trash(
+    ) {
+        let mut state = book();
+        state.visible_images[0] = "cover.png".into();
+        state
+            .set_page_layout("body", PageLayoutPreset::Grid)
+            .unwrap();
+        for (id, source) in [
+            ("image-2", "right.png"),
+            ("image-3", "cover.png"),
+            ("image-4", "discard.png"),
+        ] {
+            state
+                .adopt_page_region_artwork("body", id, source, None)
+                .unwrap();
+        }
+        state
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .references
+            .push("body.png".into());
+        state.page_settings.insert(
+            "2".into(),
+            super::super::PageSettings {
+                print_only: true,
+                hide_text: true,
+            },
+        );
+        state.language_mut(None).unwrap().script = "[封面]\n绘本\n[作者]\n林\n[扉页]\n标题\n[1.3]\n第三\n[1]\n第一\n[1.2]\n第二\n[2]\n下一页".into();
+        let mut english = state.language(None).unwrap().clone();
+        english.script = "[Cover]\nBook\n[Author]\nLin\n[Title]\nTitle\n[1.3]\nThird\n[1]\nFirst\n[1.2]\nSuperseded\n[1.2]\nSecond\n[2]\nLast".into();
+        state.languages.insert("en-US".into(), english);
+        state.global_script = Some(
+            "[Cover]\nLegacy\n[Title]\nTitle\n[1.3]\nThird\n[1]\nBase\n[1.2]\nSecond\n[2]\nLast"
+                .into(),
+        );
+        state.apply_page_region_edits("body", Some("en-US"), &[
+            edit(json!({"id":"image-2","kind":"image","action":"update","scene":"Right scene","fit":"contain","adjustments":{"scale":1.3}})),
+            edit(json!({"id":"text-1","kind":"text","action":"update","auto_height":false,"style":{"font_size":33},"language_rect":{"x":0.1,"width":0.3}})),
+            edit(json!({"id":"text-2","kind":"text","action":"update","style":{"font_size":41}})),
+        ]).unwrap();
+        state.apply_page_region_edits("body", None, &[edit(json!({"id":"text-1","kind":"text","action":"update","style":{"text_color":"#123456"},"language_rect":{"x":0.1,"width":0.3}}))]).unwrap();
+        let before =
+            serde_json::to_value(&state.page_compositions["body"].image_regions[1]).unwrap();
+        let mut default = state.clone();
+        default
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(
+                    json!({"id":"image-1","kind":"image","action":"update","clear_artwork":true}),
+                )],
+            )
+            .unwrap();
+        let mut empty = default.clone();
+        default
+            .set_page_layout("body", PageLayoutPreset::Single)
+            .unwrap();
+        assert_eq!(default.visible_images[2], "right.png");
+        empty
+            .set_page_layout_with_keep("body", PageLayoutPreset::Single, Some("image-1"))
+            .unwrap();
+        assert_eq!(empty.visible_images[2], "blank://story-body");
+        assert!(empty.trashed_images.contains(&"right.png".to_owned()));
+
+        state
+            .set_page_layout_with_keep("body", PageLayoutPreset::Single, Some("image-2"))
+            .unwrap();
+        let composition = state.page_composition("body", None).unwrap();
+        let mut expected = before;
+        expected["rect"] = serde_json::to_value(FULL_PAGE).unwrap();
+        assert_eq!(
+            serde_json::to_value(&composition.image_regions[0]).unwrap(),
+            expected
+        );
+        assert_eq!(composition.image_regions.len(), 1);
+        assert_eq!(composition.text_regions.len(), 1);
+        assert_eq!(composition.text_regions[0].id, "text-1");
+        assert_eq!(composition.text_regions[0].auto_height, Some(false));
+        assert_eq!(composition.text_regions[0].rect, CAPTION_RECT);
+        assert_eq!(state.visible_images[2], "right.png");
+        assert_eq!(
+            state.storyboard.as_ref().unwrap().scenes["body"],
+            "Original scene"
+        );
+        assert!(state.page_settings["2"].print_only && state.page_settings["2"].hide_text);
+        assert!(state.trashed_images.contains(&"discard.png".into()));
+        assert!(
+            !state.trashed_images.contains(&"body.png".into())
+                && !state.trashed_images.contains(&"cover.png".into())
+        );
+        for (script, expected) in [
+            (state.story_script(None).unwrap(), "第一\n第二\n第三"),
+            (
+                state.story_script(Some("en-US")).unwrap(),
+                "First\nSecond\nThird",
+            ),
+            (
+                state.global_script.as_deref().unwrap(),
+                "Base\nSecond\nThird",
+            ),
+        ] {
+            assert_eq!(story_region_text(script, 2, 1), Some(expected));
+            assert_eq!(story_region_text(script, 2, 2), None);
+            assert_eq!(story_region_text(script, 2, 3), None);
+            assert!(story_region_text(script, 3, 1).is_some());
+        }
+        let overrides = &state.languages["en-US"].region_text_overrides;
+        assert_eq!(
+            overrides["body/text-1"].style.as_ref().unwrap().font_size,
+            Some(33.0)
+        );
+        assert!(overrides["body/text-1"].rect.is_none() && !overrides.contains_key("body/text-2"));
+        let retired = composition.retired_region_ids;
+        assert!(
+            retired.iter().any(|id| id == "image-1") && retired.iter().any(|id| id == "text-2")
+        );
+        assert!(state
+            .set_page_layout_with_keep("body", PageLayoutPreset::Columns, Some("image-2"))
+            .is_err());
+        assert!(state
+            .set_page_layout_with_keep("body", PageLayoutPreset::Single, Some("image-1"))
+            .is_err());
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        let expanded = state.page_composition("body", None).unwrap();
+        assert_eq!(expanded.image_regions[0].id, "image-2");
+        assert!(
+            !retired.contains(&expanded.image_regions[1].id)
+                && !retired.contains(&expanded.text_regions[1].id)
         );
         assert!(state.validate_page_compositions().is_ok());
+    }
+
+    #[test]
+    fn single_layout_preserves_cover_author_and_promotes_nonprimary_title_slots() {
+        let mut state = book();
+        let cover = state.storyboard.as_ref().unwrap().page_ids[0].clone();
+        let title = state.storyboard.as_ref().unwrap().page_ids[1].clone();
+        state
+            .set_page_layout(&cover, PageLayoutPreset::Columns)
+            .unwrap();
+        state.apply_page_region_edits(&cover, None, &[
+            edit(json!({"id":"text-2","kind":"text","action":"update","text":"副标题"})),
+            edit(json!({"id":"author","kind":"text","action":"update","style":{"font_size":14},"language_rect":{"x":0.1,"width":0.8}})),
+        ]).unwrap();
+        let author = state
+            .page_composition(&cover, None)
+            .unwrap()
+            .text_regions
+            .into_iter()
+            .find(|region| region.role == Some(PageTextRole::Author))
+            .unwrap();
+        state
+            .set_page_layout(&cover, PageLayoutPreset::Single)
+            .unwrap();
+        let actual = state
+            .page_composition(&cover, None)
+            .unwrap()
+            .text_regions
+            .into_iter()
+            .find(|region| region.role == Some(PageTextRole::Author))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(author).unwrap(),
+            serde_json::to_value(actual).unwrap()
+        );
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 0, 0),
+            Some("林")
+        );
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 0, 1),
+            Some("绘本\n副标题")
+        );
+
+        let mut composition = state.page_composition(&title, None).unwrap();
+        composition.text_regions = vec![PageTextRegion {
+            id: "subtitle".into(),
+            name: "Half title".into(),
+            rect: CAPTION_RECT,
+            slot: 2,
+            role: None,
+            legacy_layout: false,
+            auto_height: Some(false),
+        }];
+        state.page_compositions.insert(title.clone(), composition);
+        state.language_mut(None).unwrap().script =
+            "[封面]\n绘本\n[作者]\n林\n[扉页.2]\n半标题\n[1]\n正文".into();
+        state
+            .set_page_layout(&title, PageLayoutPreset::Single)
+            .unwrap();
+        let caption = &state.page_compositions[&title].text_regions[0];
+        assert_eq!(
+            (caption.id.as_str(), caption.slot, caption.auto_height),
+            ("subtitle", 1, Some(false))
+        );
+        assert!(story_has_title(state.story_script(None).unwrap()));
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 1, 1),
+            Some("半标题")
+        );
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 1, 2),
+            None
+        );
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 2, 1),
+            Some("正文")
+        );
+    }
+
+    #[test]
+    fn text_regions_preserve_legacy_height_choices_and_default_new_explicit_geometry_to_auto() {
+        let mut state = book();
+        let implicit = state.page_composition("body", None).unwrap();
+        assert!(implicit.text_regions[0].legacy_layout);
+        assert_eq!(implicit.text_regions[0].auto_height, None);
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(
+                    json!({"id":"text-1","kind":"text","action":"update","auto_height":true}),
+                )],
+            )
+            .unwrap();
+        let explicit = state.page_composition("body", None).unwrap();
+        assert!(!explicit.text_regions[0].legacy_layout);
+        assert_eq!(explicit.text_regions[0].rect, implicit.text_regions[0].rect);
+        assert_eq!(explicit.text_regions[0].auto_height, Some(true));
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        assert!(state.page_compositions["body"]
+            .text_regions
+            .iter()
+            .all(|region| region.auto_height == Some(true)));
+
+        // A pre-existing explicitly positioned region without the new flag stays fixed.
+        state
+            .page_compositions
+            .get_mut("body")
+            .unwrap()
+            .text_regions[0]
+            .auto_height = None;
+        state
+            .set_page_layout("body", PageLayoutPreset::Rows)
+            .unwrap();
+        assert_eq!(
+            state.page_compositions["body"].text_regions[0].auto_height,
+            None
+        );
+        state
+            .set_page_layout("body", PageLayoutPreset::Grid)
+            .unwrap();
+        assert_eq!(
+            state.page_compositions["body"].text_regions[0].auto_height,
+            None
+        );
+        assert_eq!(
+            state.page_compositions["body"].text_regions[2].auto_height,
+            Some(true)
+        );
+        let shared = state.page_compositions["body"].text_regions[1].rect;
+        state.apply_page_region_edits("body", None, &[edit(json!({"id":"text-2","kind":"text","action":"update","auto_height":false,"language_rect":{"height":0.1}}))]).unwrap();
+        assert_eq!(state.page_compositions["body"].text_regions[1].rect, shared);
+        assert_eq!(
+            state.page_composition("body", None).unwrap().text_regions[1]
+                .rect
+                .height,
+            0.1
+        );
+        assert_eq!(
+            state.page_compositions["body"].text_regions[1].auto_height,
+            Some(false)
+        );
+        state
+            .set_page_layout("body", PageLayoutPreset::Rows)
+            .unwrap();
+        assert_eq!(
+            state.page_compositions["body"].text_regions[1].auto_height,
+            Some(false)
+        );
+
+        let before = serde_json::to_value(&state).unwrap();
+        for invalid in [
+            json!({"id":"image-1","kind":"image","action":"update","auto_height":false}),
+            json!({"id":"text-1","kind":"text","action":"remove","auto_height":true}),
+        ] {
+            assert!(state
+                .apply_page_region_edits("body", None, &[edit(invalid)])
+                .is_err());
+            assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        }
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        crate::project_storage::save_state(directory.path(), &state).unwrap();
+        let restored = crate::project_storage::load_state(directory.path()).unwrap();
+        let regions = &restored.page_compositions["body"].text_regions;
+        assert_eq!(regions[0].auto_height, None);
+        assert_eq!(regions[1].auto_height, Some(false));
+        assert_eq!(regions[2].auto_height, Some(true));
+        state.apply_page_region_edits("body", None, &[edit(json!({"id":"text-new","kind":"text","action":"create","name":"New","rect":{"x":0,"y":0,"width":0.3,"height":0.1}}))]).unwrap();
+        assert_eq!(
+            state.page_compositions["body"]
+                .text_regions
+                .last()
+                .unwrap()
+                .auto_height,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn native_clear_region_artwork_keeps_region_and_shared_image_live_until_last_owner() {
+        let mut state = book();
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        state.apply_page_region_edits("body", None, &[
+            edit(json!({"id":"image-2","kind":"image","action":"update","name":"Second panel","scene":"Second scene","fit":"contain","adjustments":{"brightness":24}})),
+            edit(json!({"id":"text-2","kind":"text","action":"update","text":"Caption two"})),
+        ]).unwrap();
+        state
+            .adopt_page_region_artwork("body", "image-2", "body.png", None)
+            .unwrap();
+        let before = state.page_composition("body", None).unwrap();
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(
+                    json!({"id":"image-2","kind":"image","action":"update","clear_artwork":true}),
+                )],
+            )
+            .unwrap();
+        let after = state.page_composition("body", None).unwrap();
+        let mut expected = serde_json::to_value(&before.image_regions[1]).unwrap();
+        expected.as_object_mut().unwrap().remove("source");
+        assert_eq!(
+            serde_json::to_value(&after.image_regions[1]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(&after.image_regions[0]).unwrap(),
+            serde_json::to_value(&before.image_regions[0]).unwrap()
+        );
+        assert_eq!(after.preset, before.preset);
+        assert_eq!(
+            state
+                .page_region_text("body", &after.text_regions[1], None)
+                .unwrap(),
+            "Caption two"
+        );
+        assert!(!state.trashed_images.contains(&"body.png".to_owned()));
+        assert_eq!(state.visible_images[2], "body.png");
+
+        let unchanged = serde_json::to_value(&state).unwrap();
+        for invalid in [
+            json!({"id":"image-1","kind":"image","action":"remove","clear_artwork":true}),
+            json!({"id":"image-1","kind":"image","action":"update","clear_artwork":true,"scene":"Do not replace"}),
+            json!({"id":"text-1","kind":"text","action":"update","clear_artwork":true}),
+        ] {
+            assert!(state
+                .apply_page_region_edits("body", None, &[edit(invalid)])
+                .is_err());
+            assert_eq!(serde_json::to_value(&state).unwrap(), unchanged);
+        }
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(
+                    json!({"id":"image-1","kind":"image","action":"update","clear_artwork":true}),
+                )],
+            )
+            .unwrap();
+        assert_eq!(state.visible_images[2], "blank://story-body");
+        assert_eq!(state.trashed_images, vec!["body.png"]);
+        assert_eq!(state.page_compositions["body"].image_regions.len(), 2);
+        assert!(state.page_compositions["body"]
+            .retired_region_ids
+            .is_empty());
+    }
+
+    #[test]
+    fn native_page_clear_preserves_every_edition_until_full_clear_and_retires_regions() {
+        let mut state = book();
+        state.visible_images[0] = "shared.png".into();
+        state.storyboard.as_mut().unwrap().source = "Original manuscript".into();
+        state.language_mut(None).unwrap().script += "\n[1.2]\n第二段";
+        let mut english = state.language(None).unwrap().clone();
+        english.script =
+            "[Cover]\nCover\n[Author]\nAuthor\n[Title]\nTitle\n[1]\nFirst\n[1.2]\nSecond".into();
+        state.languages.insert("en-US".into(), english);
+        state.global_script = Some(
+            "[Cover]\nLegacy cover\n[Title]\nLegacy title\n[1]\nLegacy first\n[1.2]\nLegacy second"
+                .into(),
+        );
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork("body", "image-2", "shared.png", None)
+            .unwrap();
+        state
+            .apply_page_region_edits(
+                "body",
+                Some("en-US"),
+                &[edit(
+                    json!({"id":"text-2","kind":"text","action":"update","style":{"font_size":31}}),
+                )],
+            )
+            .unwrap();
+        state
+            .page_compositions
+            .get_mut("body")
+            .unwrap()
+            .background_color = Some("#123456".into());
+        state
+            .page_compositions
+            .get_mut("body")
+            .unwrap()
+            .retired_region_ids
+            .push("image-retired".into());
+        state.page_settings.insert(
+            "2".into(),
+            super::super::PageSettings {
+                print_only: true,
+                ..Default::default()
+            },
+        );
+        let ids = crate::storyboard_assets::project_page_ids(&state);
+        let scripts = state.scripts().map(str::to_owned).collect::<HashSet<_>>();
+        state
+            .clear_page_content("body", PageClearContent::Artwork)
+            .unwrap();
+        assert_eq!(state.visible_images[2], "blank://story-body");
+        let composition = &state.page_compositions["body"];
+        assert_eq!(composition.preset, Some(PageLayoutPreset::Columns));
+        assert_eq!(composition.background_color.as_deref(), Some("#123456"));
+        assert!(composition
+            .image_regions
+            .iter()
+            .all(|region| region.source.is_none()));
+        assert_eq!(
+            state.scripts().map(str::to_owned).collect::<HashSet<_>>(),
+            scripts
+        );
+        assert_eq!(
+            state.storyboard.as_ref().unwrap().scenes["body"],
+            "Original scene"
+        );
+        assert_eq!(state.trashed_images, vec!["body.png"]);
+        assert_eq!(state.visible_images[0], "shared.png");
+        let original_region_ids: HashSet<_> = composition
+            .image_regions
+            .iter()
+            .map(|region| region.id.clone())
+            .chain(
+                composition
+                    .text_regions
+                    .iter()
+                    .map(|region| region.id.clone()),
+            )
+            .chain(composition.retired_region_ids.iter().cloned())
+            .collect();
+
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        assert_eq!(state.visible_images[2], "blank://empty-body");
+        assert_eq!(crate::storyboard_assets::project_page_ids(&state), ids);
+        let composition = state.page_composition("body", None).unwrap();
+        assert!(composition.image_regions.is_empty() && composition.text_regions.is_empty());
+        assert!(composition.preset.is_none() && composition.background_color.is_none());
+        assert_eq!(
+            composition
+                .retired_region_ids
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            original_region_ids
+        );
+        for script in state.scripts() {
+            assert_eq!(story_region_text(script, 2, 1), Some(""));
+            assert_eq!(story_region_text(script, 2, 2), None);
+            assert!(story_region_text(script, 1, 1).is_some_and(|text| !text.is_empty()));
+        }
+        assert!(state.languages["en-US"].region_text_overrides.is_empty());
+        assert!(!state
+            .storyboard
+            .as_ref()
+            .unwrap()
+            .scenes
+            .contains_key("body"));
+        assert_eq!(
+            state.storyboard.as_ref().unwrap().source,
+            "Original manuscript"
+        );
+        assert!(state.page_settings["2"].print_only);
+        assert_eq!(state.trashed_images, vec!["body.png"]);
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        let regenerated = state.page_composition("body", None).unwrap();
+        assert!(regenerated
+            .image_regions
+            .iter()
+            .all(|region| !original_region_ids.contains(&region.id)));
+        assert!(state.validate_page_compositions().is_ok());
+    }
+
+    #[test]
+    fn native_clear_legacy_cover_clears_all_bylines_but_preserves_title_and_legacy_adjustments() {
+        let mut state = book();
+        let cover = state.storyboard.as_ref().unwrap().page_ids[0].clone();
+        state.visible_images[0] = "cover.png".into();
+        state.language_mut(None).unwrap().script += "\n[作者]\n重复作者\n[封面]\n重复封面";
+        state.global_script = Some("[Cover]\nLegacy cover\n[Author]\nLegacy author\n[Title]\nLegacy title\n[1]\nLegacy first".into());
+        state.image_adjustments.insert(
+            "0".into(),
+            serde_json::from_value(json!({"bg_color":"#abcdef","scale":1.4})).unwrap(),
+        );
+        state
+            .clear_page_content(&cover, PageClearContent::Artwork)
+            .unwrap();
+        assert_eq!(state.visible_images[0], format!("blank://story-{cover}"));
+        assert!(!state.has_page_composition(&cover));
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 0, 0),
+            Some("重复作者")
+        );
+        state
+            .clear_page_content(&cover, PageClearContent::All)
+            .unwrap();
+        assert_eq!(state.visible_images[0], format!("blank://empty-{cover}"));
+        assert!(!state.has_page_composition(&cover));
+        for script in state.scripts() {
+            assert_eq!(story_region_text(script, 0, 1), Some(""));
+            assert_eq!(story_region_text(script, 0, 0), Some(""));
+            assert!(story_region_text(script, 1, 1).is_some_and(|text| !text.is_empty()));
+        }
+        assert!(!state.story_script(None).unwrap().contains("重复作者"));
+        assert!(state.image_adjustments["0"].bg_color.is_none());
+        assert_eq!(state.image_adjustments["0"].scale, 1.4);
+        assert_eq!(state.trashed_images, vec!["cover.png"]);
+        state
+            .clear_page_content(&cover, PageClearContent::Artwork)
+            .unwrap();
+        assert_eq!(state.visible_images[0], format!("blank://empty-{cover}"));
+    }
+
+    #[test]
+    fn full_clear_retires_implicit_secondary_regions_without_dropping_legacy_adjustments() {
+        let mut state = book();
+        state.language_mut(None).unwrap().script += "\n[1.4]\n补充";
+        state.image_adjustments.insert(
+            "2".into(),
+            serde_json::from_value(json!({"bg_color":"#abcdef","scale":1.3})).unwrap(),
+        );
+        assert!(!state.has_page_composition("body"));
+        assert!(state.requires_page_composition("body"));
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        let composition = state.page_composition("body", None).unwrap();
+        assert!(composition.image_regions.is_empty() && composition.text_regions.is_empty());
+        assert!(composition
+            .retired_region_ids
+            .contains(&"image-1".to_owned()));
+        assert!(composition
+            .retired_region_ids
+            .contains(&"text-4".to_owned()));
+        assert_eq!(
+            story_region_text(state.story_script(None).unwrap(), 2, 4),
+            None
+        );
+        assert!(state.image_adjustments["2"].bg_color.is_none());
+        assert_eq!(state.image_adjustments["2"].scale, 1.3);
+    }
+
+    #[test]
+    fn no_op_clears_preserve_legacy_blank_identity_and_existing_tombstones() {
+        let mut state = book();
+        state.visible_images[2] = "blank://generic".into();
+        state.storyboard.as_mut().unwrap().scenes.remove("body");
+        state.language_mut(None).unwrap().script = "[Cover]\nCover\n[Title]\nTitle\n[1]\n".into();
+        let original = serde_json::to_value(&state).unwrap();
+        state
+            .clear_page_content("body", PageClearContent::Artwork)
+            .unwrap();
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(
+                    json!({"id":"image-1","kind":"image","action":"update","clear_artwork":true}),
+                )],
+            )
+            .unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), original);
+        assert!(!state.has_page_composition("body"));
+        state
+            .set_page_layout("body", PageLayoutPreset::Free)
+            .unwrap();
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        assert_eq!(state.visible_images[2], "blank://empty-body");
+        state.page_compositions.get_mut("body").unwrap().preset = Some(PageLayoutPreset::Free);
+        let old_tombstone = serde_json::to_value(&state).unwrap();
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), old_tombstone);
     }
 
     #[test]

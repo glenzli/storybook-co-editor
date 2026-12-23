@@ -6,7 +6,7 @@ import {
   MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS,
 } from '../../project/storyboard';
 import { isStudioAttachments, isStudioGeneratedImageFilename, MAX_STUDIO_REFERENCES, type StudioDockProps } from '../../storyboard/contract';
-import type { StudioModelSelection } from './studioModels';
+import { codexModelParams, type CodexStudioSelection } from './studioModels';
 
 export interface StudioCharacterDesign {
   name: string;
@@ -102,7 +102,7 @@ export async function drawStudioCharacterDesign(
   getHost: () => CharacterDesignHost,
   project: ProjectInfo,
   design: StudioCharacterDesign,
-  selection: StudioModelSelection,
+  selection: CodexStudioSelection,
   requestId: string,
   stillActive: () => boolean,
   attachments: string[] = [],
@@ -115,7 +115,7 @@ export async function drawStudioCharacterDesign(
   const existingReference = target.original?.reference;
   const result = await invoke<unknown>('storyboard_generate_character_reference', {
     request: {
-      workspaceId: target.workspaceId, requestId, ...selection, name,
+      workspaceId: target.workspaceId, requestId, ...codexModelParams(selection), name,
       description: design.description || target.original?.description || '',
       style: target.style, instructions: design.instructions, layout: design.layout,
       references: target.references,

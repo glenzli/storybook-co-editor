@@ -13,6 +13,10 @@ export function isPagePrintOnly(projectState: ProjectState, pageIndex: number): 
   return projectState.page_settings?.[String(pageIndex)]?.print_only === true;
 }
 
+export function isPageTextHidden(projectState: ProjectState, pageIndex: number): boolean {
+  return projectState.page_settings?.[String(pageIndex)]?.hide_text === true;
+}
+
 export function isBackCoverPage(projectState: Pick<ProjectState, 'print_settings' | 'visible_images'>, pageIndex: number): boolean {
   return projectState.print_settings?.has_back_cover === true && pageIndex > 0 && pageIndex === projectState.visible_images.length - 1;
 }
@@ -27,24 +31,37 @@ export function canRepaginatePlaceholder(source: string, role: StoryPageRole, pr
   return isStoryDraftPlaceholder(source, role) && (role === 'title' || !printOnly);
 }
 
-export function setPagePrintOnly(
+function setPageFlag(
   pageSettings: ProjectState['page_settings'],
   pageIndex: number,
-  printOnly: boolean,
+  flag: keyof PageSettings,
+  enabled: boolean,
 ): Record<string, PageSettings> {
   const next = { ...(pageSettings || {}) };
   const key = String(pageIndex);
 
-  if (printOnly) {
-    next[key] = { ...next[key], print_only: true };
+  if (enabled) {
+    next[key] = { ...next[key], [flag]: true };
   } else {
     const current = { ...next[key] };
-    delete current.print_only;
+    delete current[flag];
     if (Object.keys(current).length === 0) delete next[key];
     else next[key] = current;
   }
 
   return next;
+}
+
+export function setPagePrintOnly(
+  pageSettings: ProjectState['page_settings'], pageIndex: number, printOnly: boolean,
+): Record<string, PageSettings> {
+  return setPageFlag(pageSettings, pageIndex, 'print_only', printOnly);
+}
+
+export function setPageTextHidden(
+  pageSettings: ProjectState['page_settings'], pageIndex: number, hidden: boolean,
+): Record<string, PageSettings> {
+  return setPageFlag(pageSettings, pageIndex, 'hide_text', hidden);
 }
 
 export function getElectronicStoryPageCount(projectState: ProjectState): number {

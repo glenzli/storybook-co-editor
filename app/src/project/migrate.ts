@@ -89,8 +89,9 @@ export function migrateProjectState(rawState: unknown): ProjectState {
     state.storyboard = getStoryboard({ storyboard: state.storyboard, visible_images: state.visible_images });
   }
 
-  if (state.page_compositions && Array.isArray(state.visible_images)) {
+  if (Array.isArray(state.visible_images)) {
     // The composition owns the artwork; a stale representative must not replace its first region.
+    // Legacy single-image projects also normalize their recovery list.
     Object.assign(state, synchronizePageCompositionSources(state as ProjectState));
   }
 

@@ -11,7 +11,6 @@ import {
 import type { ProjectState, PublicationMetadata } from '../project/model';
 import { validateStoryScript } from '../story/script';
 import {
-  listCodexModels,
   preferredCodexModel,
   type CodexModelOption,
 } from './ai/codexModels';
@@ -35,6 +34,7 @@ interface AddContentLanguageDialogProps {
   languages: string[];
   activeLanguage: string;
   isAiAvailable: boolean;
+  models: CodexModelOption[];
   onClose: () => void;
   onAdd: (language: string, seed?: ProjectLanguageSeed) => void;
 }
@@ -47,6 +47,7 @@ export function AddContentLanguageDialog({
   languages,
   activeLanguage,
   isAiAvailable,
+  models,
   onClose,
   onAdd,
 }: AddContentLanguageDialogProps) {
@@ -54,9 +55,9 @@ export function AddContentLanguageDialog({
   const [targetLanguage, setTargetLanguage] = useState('');
   const [sourceLanguage, setSourceLanguage] = useState(activeLanguage);
   const [mode, setMode] = useState<CreationMode>('blank');
-  const [models, setModels] = useState<CodexModelOption[]>([]);
-  const [selectedModel, setSelectedModel] = useState('');
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [requestedModel, setSelectedModel] = useState('');
+  const selectedModel = models.some(option => option.model === requestedModel) ? requestedModel
+    : preferredCodexModel(models, 'storybook-codex-translate-model');
   const [isTranslating, setIsTranslating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [proposal, setProposal] = useState<TranslationProposal | null>(null);
@@ -72,35 +73,11 @@ export function AddContentLanguageDialog({
     const suggested = activeLanguage.toLowerCase().startsWith('zh') ? 'en-US' : 'zh-CN';
     setTargetLanguage(suggested);
     setSourceLanguage(activeLanguage);
+    setSelectedModel('');
     setMode(isAiAvailable ? 'translate' : 'blank');
     setError(null);
     setProposal(null);
   }, [activeLanguage, isAiAvailable, open]);
-
-  useEffect(() => {
-    if (!open || mode !== 'translate' || !isAiAvailable) return;
-    let cancelled = false;
-    setIsLoadingModels(true);
-    setError(null);
-    listCodexModels()
-      .then(availableModels => {
-        if (cancelled) return;
-        setModels(availableModels);
-        setSelectedModel(preferredCodexModel(availableModels, 'storybook-codex-translate-model'));
-      })
-      .catch(reason => {
-        if (cancelled) return;
-        setModels([]);
-        setSelectedModel('');
-        setError(t('contentLanguage.modelListFailed', { error: localizeAppError(reason) }));
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoadingModels(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isAiAvailable, mode, open, t]);
 
   useLayoutEffect(() => {
     if (open && dialog.current && !dialog.current.open) {
@@ -121,8 +98,7 @@ export function AddContentLanguageDialog({
   const targetIsDuplicate = normalizedTarget ? languages.includes(normalizedTarget) : false;
   const canTranslate = isAiAvailable
     && Boolean(selectedModel)
-    && Boolean(sourceContent.script.trim())
-    && !isLoadingModels;
+    && Boolean(sourceContent.script.trim());
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -369,10 +345,10 @@ export function AddContentLanguageDialog({
                       value={selectedModel}
                       onChange={event => setSelectedModel(event.target.value)}
                       className={fieldClass}
-                      disabled={isLoadingModels || isTranslating}
+                      disabled={!isAiAvailable || isTranslating}
                     >
-                      {isLoadingModels && <option value="">{t('contentLanguage.loadingModels')}</option>}
-                      {!isLoadingModels && models.map(option => (
+                      {!models.length && <option value="">{t('ai.noModels')}</option>}
+                      {models.map(option => (
                         <option key={option.model} value={option.model}>{option.displayName}</option>
                       ))}
                     </select>

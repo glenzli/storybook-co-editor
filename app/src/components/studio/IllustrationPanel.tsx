@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Check, ImagePlus, Images, Pause, Play, RefreshCw, X, ZoomIn } from 'lucide-react';
+import { Check, Copy, Eraser, ImagePlus, Images, Pause, Play, RefreshCw, X, ZoomIn } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import type { StudioImageRegionContext, StudioPageContext } from '../../storyboard/contract';
+import type { WorkspaceAssets } from '../../project/instance';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { DirectionField, type StudioDirectionDraft } from './StudioPanels';
-import { describeStudioPage, studioImageUrl } from './studioRequests';
+import { describeStudioPage } from './studioRequests';
 import type { IllustrationJob, useIllustrationQueue } from './useIllustrationQueue';
 
 const statusKeys = {
@@ -57,7 +58,8 @@ function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boo
   </>;
 }
 
-function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry }: {
+function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry }: {
+  assets: WorkspaceAssets;
   job: IllustrationJob;
   image: string;
   artwork?: string;
@@ -81,6 +83,7 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
   const direction = job.proposedScene ?? job.region?.scene ?? job.page.scene;
   return (
     <li className="studio-queue-row studio-candidate" data-studio-job={job.id} data-studio-candidate={job.variant}
+      data-studio-image-model={job.selection?.model} data-studio-image-provider="codex"
       data-status={job.stale ? 'stale' : job.status} data-feedback-base={selected || undefined} tabIndex={-1} aria-label={label}>
       <div className="studio-queue-job">
         <strong>{label}</strong>
@@ -97,8 +100,8 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
       </>}
       <div className="studio-comparison">
         <div className="studio-comparison-images">
-          {showComparison && artwork && <ArtworkPreview src={studioImageUrl(artwork)} label={t('studio.before')} showLabel />}
-          <ArtworkPreview key={`${image}/${previewAttempt}`} src={studioImageUrl(image, true)} label={label} showLabel={showComparison}
+          {showComparison && artwork && <ArtworkPreview src={assets.image(artwork)} label={t('studio.before')} showLabel />}
+          <ArtworkPreview key={`${image}/${previewAttempt}`} src={assets.generated(image)} label={label} showLabel={showComparison}
             disabled={candidateState !== 'ready'} onLoad={() => setCandidateState('ready')} onError={() => setCandidateState('failed')} />
         </div>
       </div>
@@ -132,7 +135,9 @@ function IllustrationCandidate({ job, image, artwork, canDraw, canRefine, busy, 
   );
 }
 
-export function PageIllustrations({ page, region, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw, saveScene, selectRegion }: {
+export function PageIllustrations({ assets, page, region, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw, saveScene,
+  selectRegion, copyArtwork, clearArtwork }: {
+  assets: WorkspaceAssets;
   page: StudioPageContext;
   region?: StudioImageRegionContext;
   artwork?: string;
@@ -145,6 +150,8 @@ export function PageIllustrations({ page, region, artwork, jobs, queue, ready, b
   draw: (base?: IllustrationJob, draft?: StudioDirectionDraft) => void;
   saveScene?: (value: string, base: string) => boolean;
   selectRegion?: () => void;
+  copyArtwork?: () => void;
+  clearArtwork?: () => void;
 }) {
   const { t } = useTranslation();
   const sceneDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
@@ -164,18 +171,26 @@ export function PageIllustrations({ page, region, artwork, jobs, queue, ready, b
           fitContents draftRef={sceneDraft} save={saveScene ?? (() => false)} onFocus={selectRegion} />
       </>}
       <div className="studio-current-art">
-        {artwork && <ArtworkPreview key={artwork} src={studioImageUrl(artwork)} label={t('studio.before')} />}
+        {artwork && <ArtworkPreview key={artwork} src={assets.image(artwork)} label={t('studio.before')} />}
         <div className="studio-current-art-summary">
-          <strong>{t(artwork ? 'studio.before' : 'studio.pending')}</strong>
+          <div className="studio-current-art-heading">
+            <strong>{t(artwork ? 'studio.before' : 'studio.pending')}</strong>
+            {artwork && (copyArtwork || clearArtwork) && <div className="studio-actions">
+              {copyArtwork && <button type="button" className="studio-icon-button" data-studio-copy-artwork
+                title={t('sidebar.copyImage')} aria-label={t('sidebar.copyImage')} onClick={copyArtwork}><Copy size={14} aria-hidden="true" /></button>}
+              {clearArtwork && <button type="button" className="studio-icon-button" data-studio-clear-artwork
+                title={t('layout.clearArtwork')} aria-label={t('layout.clearArtwork')} onClick={clearArtwork}><Eraser size={14} aria-hidden="true" /></button>}
+            </div>}
+          </div>
           <div className="studio-actions">
             {artwork ? <>
-              <button type="button" className="studio-button" disabled={!ready} onClick={() => requestFeedback()}>
+              <button type="button" className="studio-button" disabled={!ready} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestFeedback()}>
                 {t('studio.refineVersion')}
               </button>
-              <button type="button" className="studio-rail-button" disabled={!canDraw} onClick={() => requestDrawing()}>
+              <button type="button" className="studio-rail-button" disabled={!canDraw} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestDrawing()}>
                 {t('studio.anotherVersion')}
               </button>
-            </> : <button type="button" className="studio-button" disabled={!canDraw} onClick={() => requestDrawing()}>
+            </> : <button type="button" className="studio-button" disabled={!canDraw} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestDrawing()}>
               <ImagePlus size={14} />{t(region ? 'studio.generateThisRegion' : 'studio.generateThisPage')}
             </button>}
           </div>
@@ -185,12 +200,12 @@ export function PageIllustrations({ page, region, artwork, jobs, queue, ready, b
         role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
       {outstanding.length > 0 && <ol className="studio-queue-list">
         {outstanding.map(job => job.status === 'review' && job.candidate ? (
-          <IllustrationCandidate key={`${job.id}/${job.candidate}`} job={job} image={job.candidate} artwork={artwork}
+          <IllustrationCandidate key={`${job.id}/${job.candidate}`} assets={assets} job={job} image={job.candidate} artwork={artwork}
             canDraw={canDraw} canRefine={ready} busy={busy} selected={selectedBaseId === job.id}
             refine={() => requestFeedback(job)} another={() => requestDrawing(job)} accept={() => void queue.accept(job)} keep={() => queue.keep(job)}
             retry={() => queue.retry(job)} />
         ) : (
-          <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-status={job.status} tabIndex={-1}>
+          <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-studio-image-model={job.selection?.model} data-studio-image-provider="codex" data-status={job.status} tabIndex={-1}>
             <div className="studio-queue-job">
               <strong>{t('studio.candidateVersion', { number: job.variant })}</strong>
               <JobStatus job={job} paused={job.status === 'queued' && queue.paused} />

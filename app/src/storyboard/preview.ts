@@ -1,6 +1,7 @@
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectInfo } from '../project/model';
-import { isBackCoverPage, isPagePrintOnly } from '../project/pageSettings';
+import type { WorkspaceImageResolver } from '../project/instance';
+import { isBackCoverPage, isPagePrintOnly, isPageTextHidden } from '../project/pageSettings';
 import { getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
 import { getStoryboard } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
@@ -12,10 +13,6 @@ import { STUDIO_CHARACTER_BOX_SCALE, type StudioCharacterBox, type StudioCharact
 const PREVIEW_MAX_DIMENSION = 640;
 const CHARACTER_ARTWORK_SCALE = 2;
 const CHARACTER_REFERENCE_MAX_DIMENSION = 512;
-
-export function workspaceImageUrl(filename: string): string {
-  return filename.startsWith('blank://') ? filename : `http://127.0.0.1:14320/images/${encodeURIComponent(filename)}`;
-}
 
 function layerTextStyle(layer?: StoryTextLayer) {
   return layer && {
@@ -60,15 +57,18 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
     pages: buildStoryPages(state).map(page => {
       const id = board.page_ids[page.index];
       const { source, ...imageAdjustments } = page.image;
-      const main = page.textLayers.find(layer => layer.id === 'main' || layer.slot === 1);
-      const author = page.textLayers.find(layer => layer.id === 'author' || layer.role === 'author');
+      // Visual hiding is shared page presentation; AI retains reader text and style context.
+      const contentLayers = page.hiddenTextLayers ?? page.textLayers;
+      const main = contentLayers.find(layer => layer.id === 'main' || layer.slot === 1);
+      const author = contentLayers.find(layer => layer.id === 'author' || layer.role === 'author');
       const composition = getPageComposition(snapshot.state, id, language);
       const regions: StudioRegionContext[] = composition ? [
         ...composition.image_regions.map(region => ({ ...region, kind: 'image' as const, hasImage: Boolean(region.source) })),
         ...composition.text_regions.map(region => {
           const { settings, overrides } = getPageRegionTextStyle(snapshot.state, id, region, language);
           return { kind: 'text' as const, id: region.id, name: region.name, rect: region.rect, slot: region.slot,
-            role: region.role, text: getPageRegionText(snapshot.state, id, region, language), style: { ...settings, ...overrides } };
+            role: region.role, legacy_layout: region.legacy_layout, auto_height: region.auto_height,
+            text: getPageRegionText(snapshot.state, id, region, language), style: { ...settings, ...overrides } };
         }),
       ] : [];
       return {
@@ -80,6 +80,7 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
         scene: board.scenes[id] || '',
         hasImage: !source.startsWith('blank://'),
         printOnly: isPagePrintOnly(state, page.index),
+        hideText: isPageTextHidden(state, page.index),
         editable: true,
         isBackCover: isBackCoverPage(state, page.index),
         textStyle: layerTextStyle(main),
@@ -94,11 +95,11 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
   };
 }
 
-function workspaceStoryPage(snapshot: ProjectInfo, language: string, pageId: string) {
+function workspaceStoryPage(snapshot: ProjectInfo, language: string, pageId: string, resolveImageSource: WorkspaceImageResolver) {
   const state = resolveProjectLanguageState(snapshot.state, language);
   const index = getStoryboard(state).page_ids.indexOf(pageId);
   if (index === -1) throw new Error(`STUDIO_PAGE_MISSING: ${pageId}`);
-  const pages = buildStoryPages(state, state.visible_images.map(workspaceImageUrl), workspaceImageUrl);
+  const pages = buildStoryPages(state, state.visible_images.map(resolveImageSource), resolveImageSource);
   return { state, page: pages[index] };
 }
 
@@ -107,9 +108,10 @@ function releaseCanvas(canvas: HTMLCanvasElement) {
   canvas.height = 0;
 }
 
-export async function previewWorkspacePage(snapshot: ProjectInfo, language: string, pageId: string, signal?: AbortSignal): Promise<string> {
+export async function previewWorkspacePage(snapshot: ProjectInfo, language: string, pageId: string,
+  resolveImageSource: WorkspaceImageResolver, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
-  const { state, page } = workspaceStoryPage(snapshot, language, pageId);
+  const { state, page } = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
   try {
     await waitForProjectFonts(state);
     signal?.throwIfAborted();
@@ -155,13 +157,14 @@ export async function* renderCharacterReferenceCrops(
   language: string,
   pageId: string,
   boxes: (StudioCharacterBox | null)[],
+  resolveImageSource: WorkspaceImageResolver,
   signal?: AbortSignal,
   cropSource: StudioCharacterCropSource = 'preview',
 ): AsyncGenerator<string | undefined> {
   signal?.throwIfAborted();
   let artwork: HTMLCanvasElement | HTMLImageElement | undefined;
   if (boxes.some(box => box !== null)) {
-    const { page } = workspaceStoryPage(snapshot, language, pageId);
+    const { page } = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
     if (page.image.source.startsWith('blank://')) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
     try {
       if (cropSource === 'artwork') {

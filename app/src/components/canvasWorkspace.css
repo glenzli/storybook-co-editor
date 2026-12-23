@@ -62,6 +62,11 @@
   outline-style: solid;
 }
 
+.composition-region-target:hover:not([data-selected='true']):not(:focus-visible) {
+  outline-style: dashed;
+  box-shadow: none;
+}
+
 .composition-region-target:active[data-guides='true'] {
   cursor: grabbing;
 }
@@ -120,6 +125,8 @@
 .composition-resize-ne { top: 0; left: 100%; cursor: nesw-resize; }
 .composition-resize-sw { top: 100%; left: 0; cursor: nesw-resize; }
 .composition-resize-se { top: 100%; left: 100%; cursor: nwse-resize; }
+.composition-resize-w { top: 50%; left: 0; cursor: ew-resize; }
+.composition-resize-e { top: 50%; left: 100%; cursor: ew-resize; }
 
 .composition-text-overflow {
   position: absolute;

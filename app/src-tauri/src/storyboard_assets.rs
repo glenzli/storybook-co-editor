@@ -646,7 +646,10 @@ mod tests {
         for index in [0, 1, 3] {
             state.page_settings.insert(
                 index.to_string(),
-                crate::project_model::PageSettings { print_only: true },
+                crate::project_model::PageSettings {
+                    print_only: true,
+                    ..Default::default()
+                },
             );
         }
         project_storage::save_state(workspace, &state).unwrap();
@@ -739,11 +742,17 @@ mod tests {
         state.print_settings.has_back_cover = true;
         state.page_settings.insert(
             "1".to_string(),
-            crate::project_model::PageSettings { print_only: true },
+            crate::project_model::PageSettings {
+                print_only: true,
+                ..Default::default()
+            },
         );
         state.page_settings.insert(
             "4".to_string(),
-            crate::project_model::PageSettings { print_only: true },
+            crate::project_model::PageSettings {
+                print_only: true,
+                ..Default::default()
+            },
         );
         project_storage::save_state(workspace, &state).unwrap();
 
@@ -778,7 +787,10 @@ mod tests {
         state.last_modified = "revision-no-title".to_string();
         state.page_settings.insert(
             "0".to_string(),
-            crate::project_model::PageSettings { print_only: true },
+            crate::project_model::PageSettings {
+                print_only: true,
+                ..Default::default()
+            },
         );
         project_storage::save_state(workspace, &state).unwrap();
         assert_eq!(

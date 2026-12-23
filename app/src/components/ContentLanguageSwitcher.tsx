@@ -3,6 +3,7 @@ import { Languages, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ProjectLanguageSeed } from '../project/languages';
 import type { ProjectState } from '../project/model';
+import type { CodexModelOption } from './ai/codexModels';
 import { AddContentLanguageDialog } from './AddContentLanguageDialog';
 import { ChangeContentLanguageDialog } from './ChangeContentLanguageDialog';
 
@@ -12,6 +13,7 @@ interface ContentLanguageSwitcherProps {
   defaultLanguage: string;
   projectState: ProjectState | null;
   isAiAvailable: boolean;
+  codexModels: CodexModelOption[];
   onChange: (language: string) => void;
   onAdd: (language: string, seed?: ProjectLanguageSeed) => void;
   onRemove: (language: string) => void;
@@ -24,6 +26,7 @@ export function ContentLanguageSwitcher({
   defaultLanguage,
   projectState,
   isAiAvailable,
+  codexModels,
   onChange,
   onAdd,
   onRemove,
@@ -107,6 +110,7 @@ export function ContentLanguageSwitcher({
           languages={languages}
           activeLanguage={activeLanguage}
           isAiAvailable={isAiAvailable}
+          models={codexModels}
           onClose={() => setIsAdding(false)}
           onAdd={onAdd}
         />

@@ -129,8 +129,12 @@ function defaultImageRegion(id: string, name: string, rect: RegionRect = NEW_IMA
   return { id, name, rect: { ...rect }, scene: '', fit: 'cover' };
 }
 
-function defaultTextRegion(id: string, slot: number, rect: RegionRect = CAPTION_RECT): PageTextRegion {
-  return { id, name: 'Text ' + slot, rect: { ...rect }, slot };
+function defaultTextRegion(id: string, slot: number, rect: RegionRect = CAPTION_RECT, explicit = true): PageTextRegion {
+  return { id, name: 'Text ' + slot, rect: { ...rect }, slot, ...(explicit && { auto_height: true }) };
+}
+
+function defaultAuthorRegion(id: string, explicit = true): PageTextRegion {
+  return { ...defaultTextRegion(id, 0, AUTHOR_RECT, explicit), name: 'Author', role: 'author' };
 }
 
 export function hasPageComposition(state: ProjectState, pageId: string): boolean {
@@ -154,8 +158,8 @@ function implicitComposition(state: ProjectState, pageId: string, index: number)
     id: 'image-1', name: 'Image 1', rect: { ...FULL_PAGE }, scene, fit: 'contain',
     ...(isArtworkSource(source) && { source }), ...(adjustments && { adjustments: { ...adjustments } }),
   };
-  const text: PageTextRegion[] = [{ ...defaultTextRegion('text-1', 1), legacy_layout: true }];
-  if (index === 0) text.push({ id: 'author', name: 'Author', rect: { ...AUTHOR_RECT }, role: 'author', slot: 0, legacy_layout: true });
+  const text: PageTextRegion[] = [{ ...defaultTextRegion('text-1', 1, CAPTION_RECT, false), legacy_layout: true }];
+  if (index === 0) text.push({ ...defaultAuthorRegion('author', false), legacy_layout: true });
   return {
     image_regions: [image], text_regions: text, preset: 'single',
     ...(adjustments?.bg_color && { background_color: adjustments.bg_color }),
@@ -196,11 +200,12 @@ function addScriptRegions(state: ProjectState, index: number, composition: PageC
       height: height * 0.94,
     };
     const id = availableId(composition, 'text', slot);
-    composition.text_regions.push(defaultTextRegion(id, slot, rect));
+    // Read-only script-derived geometry remains compatible with older books.
+    composition.text_regions.push(defaultTextRegion(id, slot, rect, false));
   });
   if (hasAuthor && !composition.text_regions.some(region => region.role === 'author')) {
     const id = existingIds(composition).has('author') ? availableId(composition, 'text') : 'author';
-    composition.text_regions.push({ id, name: 'Author', rect: { ...AUTHOR_RECT }, slot: 0, role: 'author' });
+    composition.text_regions.push(defaultAuthorRegion(id, false));
   }
 }
 
@@ -282,25 +287,34 @@ export function getProjectAssetSources(state: ProjectState): Set<string> {
   ]);
 }
 
+/** Trash is ordered from oldest to newest; only the latest unreferenced assets are recoverable. */
+export const ARTWORK_TRASH_LIMIT = 30;
+
+function recentArtworkTrash(sources: string[], active: Set<string>): string[] {
+  return [...new Set([...sources].reverse().filter(source => isArtworkSource(source) && !active.has(source)))]
+    .slice(0, ARTWORK_TRASH_LIMIT).reverse();
+}
+
+export function normalizeArtworkTrash(state: ProjectState): string[] {
+  return recentArtworkTrash(state.trashed_images || [], getProjectAssetSources(state));
+}
+
 /** Keep all shared region assets live, and trash artwork only after its last owner is gone. */
 export function getArtworkTrashAfterChange(before: ProjectState, after: ProjectState): string[] {
   const active = getProjectAssetSources(after);
-  const trash = new Set(after.trashed_images.filter(source => !active.has(source)));
-  for (const previous of getActiveArtworkSources(before)) {
-    if (!active.has(previous)) trash.add(previous);
-  }
-  return [...trash];
+  const recorded = new Set(after.trashed_images || []);
+  const discarded = [...getActiveArtworkSources(before)].filter(source => !active.has(source) && !recorded.has(source));
+  return recentArtworkTrash([...(after.trashed_images || []), ...discarded], active);
 }
 
 /** Restore the physical page projection after merging or migrating a project. */
 export function synchronizePageCompositionSources(state: ProjectState): Pick<ProjectState, 'visible_images' | 'trashed_images'> {
-  if (!state.page_compositions) return { visible_images: state.visible_images, trashed_images: state.trashed_images };
+  if (!state.page_compositions) return { visible_images: state.visible_images, trashed_images: normalizeArtworkTrash(state) };
   const visible_images = getStoryboard(state).page_ids.map((id, i) => {
     const composition = state.page_compositions?.[id];
     return composition ? pageCompositionSource(composition, id, state.visible_images[i]) : state.visible_images[i];
   });
-  const active = getProjectAssetSources({ ...state, visible_images });
-  return { visible_images, trashed_images: state.trashed_images.filter(source => !active.has(source)) };
+  return { visible_images, trashed_images: normalizeArtworkTrash({ ...state, visible_images }) };
 }
 
 export function applyPageComposition(state: ProjectState, pageId: string, composition: PageComposition): Partial<ProjectState> {
@@ -339,7 +353,8 @@ function validatePageComposition(composition: PageComposition, index: number) {
   }
   for (const region of composition.text_regions) {
     if (!Number.isSafeInteger(region.slot) || region.slot < 0 || slots.has(region.slot)
-      || (region.role === 'author') !== (region.slot === 0) || region.slot === 0 && index !== 0) {
+      || (region.role === 'author') !== (region.slot === 0) || region.slot === 0 && index !== 0
+      || region.auto_height !== undefined && typeof region.auto_height !== 'boolean') {
       throw new Error('INVALID_PAGE_COMPOSITION');
     }
     slots.add(region.slot);
@@ -394,12 +409,81 @@ export function diagonalLayoutRects(preset: DiagonalLayoutPreset, count: number,
   };
 }
 
-export function setPageLayout(state: ProjectState, pageId: string, preset: PageLayoutPreset): Partial<ProjectState> {
+function consolidatePageCaptions(script: string, index: number): string {
+  const slots = [...(parsedStory(script).pageRegions.get(index)?.entries() || [])].sort(([left], [right]) => left - right);
+  const secondary = slots.filter(([slot]) => slot > 1);
+  if (!secondary.length) return script;
+  const merged = slots.map(([, text]) => text.trim()).filter(Boolean).join('\n');
+  let next = replaceStoryRegionText(script, index, 1, merged);
+  for (const [slot] of secondary) next = clearStoryRegionText(next, index, slot);
+  return next;
+}
+
+function collapseRegionOverrides(overrides: ProjectLanguage['region_text_overrides'], pageId: string,
+  retired: string[], primaryId: string): ProjectLanguage['region_text_overrides'] {
+  if (!overrides) return overrides;
+  const next = { ...overrides };
+  for (const id of retired) delete next[regionTextKey(pageId, id)];
+  const key = regionTextKey(pageId, primaryId);
+  if (next[key]?.rect) {
+    const primary = { ...next[key] };
+    delete primary.rect;
+    if (primary.style) next[key] = primary;
+    else delete next[key];
+  }
+  return next;
+}
+
+function collapseSingleLayout(state: ProjectState, pageId: string, composition: PageComposition,
+  keepImageRegionId?: string): Partial<ProjectState> {
+  const index = pageIndex(state, pageId);
+  const image = composition.image_regions.find(region => region.id === keepImageRegionId)
+    ?? composition.image_regions.find(region => isArtworkSource(region.source))
+    ?? composition.image_regions[0] ?? defaultImageRegion(availableId(composition, 'image'), 'Image 1');
+  const captions = composition.text_regions.filter(region => region.role !== 'author').sort((left, right) => left.slot - right.slot);
+  const author = composition.text_regions.find(region => region.role === 'author');
+  const primary = captions[0] ?? defaultTextRegion(availableId(composition, 'text'), 1);
+  const discarded = composition.image_regions.filter(region => region.id !== image.id);
+  const retired = [...discarded.map(region => region.id), ...captions.filter(region => region.id !== primary.id).map(region => region.id)];
+  image.rect = { ...FULL_PAGE };
+  primary.slot = 1;
+  primary.rect = captionInCell(FULL_PAGE, Boolean(author));
+  makeTextGeometryExplicit(primary, state.page_compositions?.[pageId]?.text_regions.some(region => region.id === primary.id) === true);
+  composition.image_regions = [image];
+  composition.text_regions = author ? [primary, author] : [primary];
+  if (retired.length) composition.retired_region_ids = [...(composition.retired_region_ids || []), ...retired];
+  const updates = applyPageComposition(state, pageId, composition);
+  if (!isArtworkSource(image.source) && discarded.some(region => isArtworkSource(region.source))) {
+    updates.visible_images![index] = storyPlaceholder(pageId);
+  }
+  return {
+    ...updates,
+    ...(state.languages && { languages: Object.fromEntries(Object.entries(state.languages).map(([tag, content]) => [
+      tag, { ...content, script: consolidatePageCaptions(content.script, index),
+        ...(content.region_text_overrides && { region_text_overrides: collapseRegionOverrides(content.region_text_overrides, pageId, retired, primary.id) }) },
+    ])) }),
+    ...(typeof state.global_script === 'string' && { global_script: consolidatePageCaptions(state.global_script, index) }),
+    ...(state.region_text_overrides && { region_text_overrides: collapseRegionOverrides(state.region_text_overrides, pageId, retired, primary.id) }),
+  };
+}
+
+export function setPageLayout(state: ProjectState, pageId: string, preset: PageLayoutPreset,
+  keepImageRegionId?: string): Partial<ProjectState> {
   if (!isPageLayoutPreset(preset)) throw new Error('INVALID_PAGE_LAYOUT');
+  if (keepImageRegionId !== undefined && (preset !== 'single' || !isPageRegionId(keepImageRegionId))) throw new Error('INVALID_PAGE_LAYOUT');
   const composition = basePageComposition(state, pageId);
   if (!composition) throw new Error('PAGE_NOT_FOUND');
+  if (keepImageRegionId !== undefined && !composition.image_regions.some(region => region.id === keepImageRegionId)) {
+    throw new Error('REGION_NOT_FOUND');
+  }
+  const storedTextIds = new Set(state.page_compositions?.[pageId]?.text_regions.map(region => region.id));
   composition.preset = preset;
   if (preset === 'free') return applyPageComposition(state, pageId, composition);
+  if (preset === 'single' && (composition.image_regions.length > 1
+    || composition.text_regions.filter(region => region.role !== 'author').length > 1
+    || composition.text_regions.some(region => region.role !== 'author' && region.slot !== 1))) {
+    return collapseSingleLayout(state, pageId, composition, keepImageRegionId);
+  }
   const count = preset === 'single' ? 1 : preset === 'grid' ? 4 : 2;
   while (composition.image_regions.length < count) {
     const id = availableId(composition, 'image');
@@ -412,12 +496,6 @@ export function setPageLayout(state: ProjectState, pageId: string, preset: PageL
   const captions = composition.text_regions.filter(region => region.role !== 'author');
   const author = composition.text_regions.find(region => region.role === 'author');
   const cells = Math.max(composition.image_regions.length, captions.length);
-  // Reducing to the single preset must not conceal existing images or captions.
-  // Preserve their geometry until the user explicitly removes the extra regions.
-  if (preset === 'single' && cells > 1) {
-    composition.preset = 'free';
-    return applyPageComposition(state, pageId, composition);
-  }
   const hasAuthor = Boolean(author);
   composition.image_regions.forEach((region, i) => {
     region.rect = isDiagonalLayoutPreset(preset)
@@ -427,13 +505,18 @@ export function setPageLayout(state: ProjectState, pageId: string, preset: PageL
     if (preset === 'single' && region.legacy_layout) return;
     region.rect = isDiagonalLayoutPreset(preset)
       ? diagonalLayoutRects(preset, cells, i, hasAuthor).text : captionInCell(layoutCell(preset, cells, i), hasAuthor);
-    delete region.legacy_layout;
+    makeTextGeometryExplicit(region, storedTextIds.has(region.id));
   });
   if (author && preset !== 'single') {
     author.rect = { ...AUTHOR_RECT };
-    delete author.legacy_layout;
+    makeTextGeometryExplicit(author, storedTextIds.has(author.id));
   }
   return applyPageComposition(state, pageId, composition);
+}
+
+function makeTextGeometryExplicit(region: PageTextRegion, wasStored: boolean) {
+  if (region.auto_height === undefined && (region.legacy_layout || !wasStored)) region.auto_height = true;
+  delete region.legacy_layout;
 }
 
 function checkedName(name: string): string {
@@ -515,10 +598,19 @@ export function applyPageRegionEdits(
   const composition = basePageComposition(state, pageId, language);
   if (!composition || index < 0) throw new Error('PAGE_NOT_FOUND');
   if (!getProjectLanguageTags(state).includes(language)) throw new Error('LANGUAGE_NOT_FOUND');
+  const storedTextIds = new Set(state.page_compositions?.[pageId]?.text_regions.map(region => region.id));
   let next = state;
+  let artworkCleared = false;
   for (const edit of edits) {
     if (!isPageRegionId(edit.id) || !['image', 'text'].includes(edit.kind)
       || !['create', 'update', 'remove'].includes(edit.action)) throw new Error('INVALID_REGION_EDIT');
+    if (edit.auto_height !== undefined && (typeof edit.auto_height !== 'boolean'
+      || edit.kind !== 'text' || edit.action === 'remove')) throw new Error('INVALID_REGION_EDIT');
+    if (Object.prototype.hasOwnProperty.call(edit, 'source') || (edit.clear_artwork !== undefined
+      && (edit.clear_artwork !== true || edit.kind !== 'image' || edit.action !== 'update'
+        || Object.keys(edit).some(key => !['id', 'kind', 'action', 'clear_artwork'].includes(key))))) {
+      throw new Error('INVALID_REGION_EDIT');
+    }
     const image = composition.image_regions.find(region => region.id === edit.id);
     const text = composition.text_regions.find(region => region.id === edit.id);
     const existing = edit.kind === 'image' ? image : text;
@@ -526,6 +618,13 @@ export function applyPageRegionEdits(
       if (existingIds(composition).has(edit.id)) throw new Error('REGION_ID_ALREADY_USED');
     } else if (!existing) {
       throw new Error('REGION_NOT_FOUND');
+    }
+    if (edit.clear_artwork) {
+      if (image && image.source !== undefined) {
+        delete image.source;
+        artworkCleared = true;
+      }
+      continue;
     }
     if (edit.action === 'remove') {
       composition.image_regions = composition.image_regions.filter(region => region.id !== edit.id);
@@ -561,11 +660,14 @@ export function applyPageRegionEdits(
         || (text && edit.role && text.role !== edit.role) || (role && role !== 'author')
         || (role === 'author' ? index !== 0 || slot !== 0 : !Number.isSafeInteger(slot) || slot < 1)
         || (!text && composition.text_regions.some(region => region.slot === slot))) throw new Error('INVALID_STORY_REGION_SLOT');
-      const region = text || (role === 'author'
-        ? { id: edit.id, name: 'Author', rect: { ...AUTHOR_RECT }, slot: 0, role } : defaultTextRegion(edit.id, slot));
+      const region = text || (role === 'author' ? defaultAuthorRegion(edit.id) : defaultTextRegion(edit.id, slot));
       if (edit.name !== undefined) region.name = checkedName(edit.name);
       if (edit.rect) {
         region.rect = getRegionRect(region.rect, edit.rect);
+        makeTextGeometryExplicit(region, storedTextIds.has(region.id));
+      }
+      if (edit.auto_height !== undefined) {
+        region.auto_height = edit.auto_height;
         delete region.legacy_layout;
       }
       if (!text) composition.text_regions.push(region);
@@ -573,7 +675,13 @@ export function applyPageRegionEdits(
     }
     if (edit.action === 'create' || edit.rect) composition.preset = 'free';
   }
+  if (!artworkCleared && edits.length > 0 && edits.every(edit => edit.clear_artwork)) return {};
   const changes = applyPageComposition(state, pageId, composition);
+  if (artworkCleared && !composition.image_regions.some(region => isArtworkSource(region.source))) {
+    // The layout remains available for drawing again, including a legacy page
+    // whose last artwork was just detached from its implicit image region.
+    changes.visible_images![index] = storyPlaceholder(pageId);
+  }
   return {
     ...changes,
     ...(next.languages !== state.languages && { languages: next.languages }),

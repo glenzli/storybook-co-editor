@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../project/instance';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -95,6 +96,7 @@ function setup(illustrated = false) {
   });
   const host: BridgeHost = {
     workspaceId,
+    assets: createWorkspaceAssets('http://127.0.0.1:18645', workspaceId),
     language: 'en-US',
     prepareGeneration: vi.fn(async workspace => ({ workspaceId: workspace })),
     getProjectSnapshot: () => ({ workspace_id: workspaceId, state: project }),
@@ -108,10 +110,11 @@ function setup(illustrated = false) {
   function Session() {
     const bridge = useStudioBridge(host);
     const getProps = (): StudioDockProps => ({
-      ...bridge, workspaceId, project, language: host.language, enabled: true, available: true, panelActive: true,
+      ...bridge, workspaceId, assets: host.assets, project, language: host.language, enabled: true, available: true, panelActive: true,
       selectedIndex: project.storyboard!.page_ids.indexOf(selected), focusRequest: 0, openManuscriptRequest: 0,
-      onActivityChange: vi.fn(), models: { selection, catalog: [], efforts: ['max'], loading: false, error: null,
-        setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() }, onSettings: vi.fn(), onImportImages: vi.fn(),
+      onActivityChange: vi.fn(), models: { selection, codexSelection: selection, catalog: [],
+      codex: { rows: [], loading: false, error: null, runtimeRevision: 0 }, agy: { rows: [], loading: false, error: null, runtimeRevision: 0 },
+      agyEnabled: false, codexAvailable: true, canUse: () => true, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() }, onSettings: vi.fn(), onImportImages: vi.fn(),
       selectPage: index => { selected = project.storyboard!.page_ids[index]; }, getProjectSnapshot: host.getProjectSnapshot,
       prepareGeneration: host.prepareGeneration, canUndo: history.canUndo, undo: vi.fn(),
     });
@@ -163,7 +166,7 @@ describe('Storybook MCP editor event bridge', () => {
     expect(reply.result).toMatchObject({ status: 'applied', changed: true, queued: 0, language: 'en-US' });
     expect(execute).toHaveBeenCalledOnce();
     expect(transport.sampleBackdrop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/artwork.png', offsetX: 7 }),
+      image: expect.objectContaining({ source: 'http://127.0.0.1:18645/workspaces/storybook-bridge-fixture/images/artwork.png', offsetX: 7 }),
       textLayers: [expect.objectContaining({ text: 'A brighter lantern.', fontSize: 31, lineHeightFactor: 1.65, color: '#223344' })],
     }), 'main', expect.any(AbortSignal));
     expect(commit).toHaveBeenCalledTimes(1);
@@ -303,7 +306,7 @@ describe('Storybook MCP editor event bridge', () => {
     const image = { crossOrigin: '', src: '', onload: null, onerror: null, removeAttribute: vi.fn() };
     vi.stubGlobal('Image', class { constructor() { return image; } });
     const controller = new AbortController();
-    const pending = previewWorkspacePage({ workspace_id: workspaceId, state }, 'en-US', page, controller.signal);
+    const pending = previewWorkspacePage({ workspace_id: workspaceId, state }, 'en-US', page, createWorkspaceAssets('http://127.0.0.1:18645', workspaceId).image, controller.signal);
     await vi.waitFor(() => expect(image.src).toContain('/images/artwork.png'));
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });

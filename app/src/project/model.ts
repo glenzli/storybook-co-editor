@@ -106,6 +106,8 @@ export interface PageTextRegion {
   role?: 'author';
   /** Legacy baseline placement is retained until this region's geometry is explicitly edited. */
   legacy_layout?: true;
+  /** New explicit regions size to their caption; absent means legacy fixed height. */
+  auto_height?: boolean;
 }
 
 export interface PageComposition {
@@ -131,8 +133,11 @@ export interface PageRegionEdit {
   rect?: Partial<RegionRect>;
   language_rect?: Partial<RegionRect>;
   clear_language_rect?: boolean;
+  auto_height?: boolean;
   scene?: string;
   fit?: PageImageFit;
+  /** Clear existing image artwork while retaining the region and its other fields. */
+  clear_artwork?: true;
   adjustments?: Partial<ImageAdjustments>;
   text?: string;
   style?: PageTextOverride;
@@ -198,6 +203,7 @@ export interface ElectronicPdfSettings {
 
 export interface PageSettings {
   print_only?: boolean;
+  hide_text?: boolean;
 }
 
 export interface ProjectLanguage {

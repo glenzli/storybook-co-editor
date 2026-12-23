@@ -15,6 +15,45 @@ const base = migrateProjectState({
 });
 
 describe('external changes during a local debounce', () => {
+  it('preserves independent raw manuscript changes without shifting labels after a page-only deletion', () => {
+    const local = { ...base, ...deletePage(base, 1, 'keep-script') };
+    const script = base.languages!['en-US'].script.replace('Second', 'Independently revised second') + '\r\n[4]\nUnplaced';
+    const external = { ...base, languages: { ...base.languages!, 'en-US': { ...base.languages!['en-US'], script } } };
+    const merged = reconcileExternalProject(base, local, external);
+    expect(merged.conflict).toBe(false);
+    expect(merged.state.visible_images).toEqual(['cover.png', 'b.png']);
+    expect(merged.state.languages?.['en-US'].script).toBe(script);
+    expect(merged.state.languages?.['zh-CN'].script).toBe(base.languages?.['zh-CN'].script);
+  });
+
+  it('combines concurrent recovery lists without exceeding the thirty latest unreferenced sources', () => {
+    const start = { ...base, trashed_images: Array.from({ length: 30 }, (_, i) => `old-${i}.png`) };
+    const local = { ...start, trashed_images: [...start.trashed_images.slice(1), 'local.png'] };
+    const external = { ...start, trashed_images: [...start.trashed_images.slice(1), 'external.png', 'cover.png'] };
+    const { state } = reconcileExternalProject(start, local, external);
+    expect(state.trashed_images).toHaveLength(30);
+    expect(state.trashed_images.slice(-2)).toEqual(['local.png', 'external.png']);
+    expect(state.trashed_images).not.toContain('cover.png');
+    expect(state.trashed_images).not.toContain('old-1.png');
+  });
+
+  it('does not revive earlier expired assets when merging a collected batch, but retains artwork lost in a conflict', () => {
+    const filenames = Array.from({ length: 35 }, (_, i) => `art-${i}.png`);
+    const start = migrateProjectState({ ...base, visible_images: ['cover.png', ...filenames], storyboard: undefined });
+    let removed = start;
+    for (let index = 0; index < filenames.length; index += 1) {
+      removed = { ...removed, ...deletePage(removed, 1, 'keep-script') };
+    }
+    expect(removed.trashed_images).toEqual(filenames.slice(-30));
+    const merged = reconcileExternalProject(start, removed, { ...start, canvas_width: 1200 }).state;
+    expect(merged.trashed_images).toEqual(filenames.slice(-30));
+    const local = { ...base, visible_images: ['cover.png', 'local.png', 'b.png'], trashed_images: ['a.png'] };
+    const external = { ...base, visible_images: ['cover.png', 'external.png', 'b.png'], trashed_images: ['a.png'] };
+    const conflict = reconcileExternalProject(base, local, external);
+    expect(conflict.conflict).toBe(true);
+    expect(conflict.state.visible_images[1]).toBe('local.png');
+    expect(conflict.state.trashed_images).toEqual(['a.png', 'external.png']);
+  });
   it('merges independent image and caption edits by stable region ID after a concurrent page move', () => {
     const page = base.storyboard!.page_ids[1];
     let start = { ...base, ...setPageLayout(base, page, 'columns') };

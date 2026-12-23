@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../../project/instance';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectHistory, sameProjectContent } from '../../project/history';
 import { createProjectLanguage } from '../../project/languages';
@@ -69,12 +70,14 @@ function setup(style = existingStyle, references = [existingReference]) {
   const getProjectSnapshot = () => ({ workspace_id: currentWorkspace, state: project });
   const context = () => buildStudioContext(getProjectSnapshot(), currentLanguage, otherPageId);
   const getProps = (): StudioDockProps => ({
-    workspaceId: currentWorkspace, project, language: currentLanguage, getProjectSnapshot, context, prepareGeneration, apply,
+    workspaceId: currentWorkspace, assets: createWorkspaceAssets('http://127.0.0.1:18643', currentWorkspace), project, language: currentLanguage, getProjectSnapshot, context, prepareGeneration, apply,
     selectedIndex: getStoryboard(project).page_ids.indexOf(otherPageId), enabled: true, available: true, panelActive: true,
     focusRequest: 0, openManuscriptRequest: 0, onActivityChange: vi.fn(), onSettings: vi.fn(), onImportImages: vi.fn(),
     selectPage: vi.fn(), preview: vi.fn(), extractCharacterReferences: vi.fn(), undo: vi.fn(),
     canUndo: history.canUndo, registerStudioTools: vi.fn(),
-    models: { selection, efforts: ['max'], catalog: [], loading: false, error: null, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
+    models: { selection, codexSelection: selection, catalog: [],
+      codex: { rows: [], loading: false, error: null, runtimeRevision: 0 }, agy: { rows: [], loading: false, error: null, runtimeRevision: 0 },
+      agyEnabled: false, codexAvailable: true, canUse: () => true, setModel: vi.fn(), setEffort: vi.fn(), retry: vi.fn() },
   });
   const collect = (requested = sources, actions: Extract<StudioAction, { type: 'style' }>[] = [],
     stillActive = () => true, start: StudioContext = context()) => applyStudioStyleReferences(getProps, start, requested, actions, stillActive);

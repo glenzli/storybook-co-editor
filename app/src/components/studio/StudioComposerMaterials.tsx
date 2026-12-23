@@ -1,11 +1,12 @@
 import { FileText, X } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { WorkspaceAssets } from '../../project/instance';
 import { StudioImageZoomDialog } from './StudioPanels';
-import { studioImageUrl } from './studioRequests';
 import type { useStudioMaterials } from './useStudioMaterials';
 
 interface StudioComposerMaterialsProps {
+  assets: WorkspaceAssets;
   source?: { filename?: string; length: number };
   attachments: string[];
   materials: Pick<ReturnType<typeof useStudioMaterials>, 'referenceNames' | 'removeAttachment'>;
@@ -13,7 +14,7 @@ interface StudioComposerMaterialsProps {
   detachManuscript: () => void;
 }
 
-export function StudioComposerMaterials({ source, attachments, materials, viewManuscript, detachManuscript }: StudioComposerMaterialsProps) {
+export function StudioComposerMaterials({ assets, source, attachments, materials, viewManuscript, detachManuscript }: StudioComposerMaterialsProps) {
   const { t } = useTranslation();
   const [preview, setPreview] = useState<{ filename: string; label: string } | null>(null);
   if (!source && !attachments.length) return null;
@@ -40,14 +41,14 @@ export function StudioComposerMaterials({ source, attachments, materials, viewMa
             return (
               <li key={filename} data-studio-draft-attachment={filename}>
                 <button type="button" className="studio-composer-reference" aria-label={t('studio.enlargeImage', { image: name })}
-                  title={name} onClick={() => setPreview({ filename, label: name })}><img src={studioImageUrl(filename)} alt="" /></button>
+                  title={name} onClick={() => setPreview({ filename, label: name })}><img src={assets.image(filename)} alt="" /></button>
                 <button type="button" className="studio-icon-button studio-composer-reference-remove" data-studio-detach-attachment
                   aria-label={remove} title={remove} onClick={() => materials.removeAttachment(filename)}><X size={12} /></button>
               </li>
             );
           })}
         </ul>
-        {preview && <StudioImageZoomDialog src={studioImageUrl(preview.filename)} label={preview.label} onClose={() => setPreview(null)} />}
+        {preview && <StudioImageZoomDialog src={assets.image(preview.filename)} label={preview.label} onClose={() => setPreview(null)} />}
       </div>}
     </div>
   );

@@ -6,8 +6,10 @@ import { PAGE_LAYOUT_PRESETS } from '../../project/model';
 import { diagonalLayoutRects, getPageRegionText, getPageRegionTextStyle, isDiagonalLayoutPreset, MAX_PAGE_REGIONS_PER_KIND, regionTextKey } from '../../project/pageComposition';
 import { getStoryPageRole, getStoryTags, hasStoryTitle, validateStoryScript } from '../../story/script';
 import { normalizeStoryTextLineHeight, normalizeTextAlignment, STORY_TEXT_LINE_HEIGHT, STORY_TEXT_MAX_LINE_HEIGHT, STORY_TEXT_MIN_LINE_HEIGHT } from '../../story/textLayout';
-import { normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, STORY_TEXT_MAX_WIDTH_PERCENT, STORY_TEXT_MIN_WIDTH_PERCENT } from '../../utils/storyPageRenderer';
+import { normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, STORY_TEXT_MAX_WIDTH_PERCENT, STORY_TEXT_MIN_WIDTH_PERCENT,
+  type StoryPage } from '../../utils/storyPageRenderer';
 import { compositionRegions, editRegionRectField, regionLabel, sameRegionRect, type CompositionRegion } from './compositionGeometry';
+import { automaticTextHeight, effectiveRegionRect, measureEditedRegionRect, textRegionHeightEdit, type StoryRegionRects } from './storyRegionRects';
 import { ColorPickerPanel, FontControls, InspectorGroup, SliderControl, TextAlignmentControl } from './InspectorControls';
 import { resolveInspectorTypography } from './inspectorSettings';
 import { TextReadabilityControls } from '../right-sidebar/TextReadabilityControls';
@@ -55,7 +57,9 @@ function PresetPreview({ preset }: { preset: PageLayoutPreset }) {
   </span>;
 }
 
-function PercentField({ field, value, onCommit }: { field: keyof RegionRect; value: number; onCommit: (value: number) => void }) {
+function PercentField({ field, value, readOnly = false, onCommit }: {
+  field: keyof RegionRect; value: number; readOnly?: boolean; onCommit: (value: number) => void;
+}) {
   const { t } = useTranslation();
   const id = useId();
   const [draft, setDraft] = useState<string | null>(null);
@@ -63,10 +67,10 @@ function PercentField({ field, value, onCommit }: { field: keyof RegionRect; val
   return <label htmlFor={id} className="grid min-w-0 gap-1 text-[11px] text-muted-foreground">
     {t(`layout.${field}`)}
     <span className="flex min-w-0 items-center gap-1 rounded border border-border bg-background px-1.5 focus-within:ring-1 focus-within:ring-primary">
-      <input id={id} data-region-geometry={field} type="number" min={0} max={100} step={0.1} value={draft ?? number}
-        className="h-7 w-full min-w-0 border-none bg-transparent text-right font-mono text-xs text-foreground outline-none"
+      <input id={id} data-region-geometry={field} type="number" min={0} max={100} step={0.1} value={readOnly ? number : draft ?? number}
+        readOnly={readOnly} className={`h-7 w-full min-w-0 border-none bg-transparent text-right font-mono text-xs outline-none ${readOnly ? 'text-muted-foreground' : 'text-foreground'}`}
         onChange={event => setDraft(event.target.value)} onBlur={() => {
-          if (draft !== null && draft.trim() && Number.isFinite(Number(draft)) && Math.abs(Number(draft) - number) > .00001) onCommit(Number(draft) / 100);
+          if (!readOnly && draft !== null && draft.trim() && Number.isFinite(Number(draft)) && Math.abs(Number(draft) - number) > .00001) onCommit(Number(draft) / 100);
           setDraft(null);
         }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') setDraft(null); }} />
       <span aria-hidden="true">%</span>
@@ -74,23 +78,34 @@ function PercentField({ field, value, onCommit }: { field: keyof RegionRect; val
   </label>;
 }
 
-export function RegionGeometryControls({ region, project, pageId, onEdit }: {
-  region: CompositionRegion; project: ProjectState; pageId: string; onEdit: RegionEditHandler;
+export function RegionGeometryControls({ region, project, pageId, storyPage, textRegionRects = {}, onEdit }: {
+  region: CompositionRegion; project: ProjectState; pageId: string; storyPage?: StoryPage; textRegionRects?: StoryRegionRects; onEdit: RegionEditHandler;
 }) {
   const { t } = useTranslation();
   const local = region.kind === 'text' && Boolean(project.region_text_overrides?.[regionTextKey(pageId, region.id)]?.rect);
+  const autoHeight = automaticTextHeight(region);
+  const rect = effectiveRegionRect(region, textRegionRects);
+  const geometry = (next: RegionRect) => local ? { language_rect: next } : { rect: next };
   const applyRect = (next: RegionRect) => {
-    if (sameRegionRect(next, region.rect)) return;
-    onEdit([{ id: region.id, kind: region.kind, action: 'update', ...(local ? { language_rect: next } : { rect: next }) }]);
+    if (sameRegionRect(next, rect)) return;
+    onEdit([{ id: region.id, kind: region.kind, action: 'update', ...geometry(measureEditedRegionRect(storyPage, region, next)) }]);
   };
   return <div className="grid min-w-0 gap-2">
     <div className="grid grid-cols-2 gap-x-2 gap-y-1.5">
-      {(['x', 'y', 'width', 'height'] as const).map(field => <PercentField key={field} field={field} value={region.rect[field]}
-        onCommit={value => applyRect(editRegionRectField(region.rect, field, value))} />)}
+      {(['x', 'y', 'width', 'height'] as const).map(field => {
+        const readOnly = autoHeight && field === 'height';
+        return <PercentField key={`${field}/${readOnly}`} field={field} value={rect[field]} readOnly={readOnly}
+          onCommit={value => applyRect(editRegionRectField(rect, field, value))} />;
+      })}
     </div>
+    {region.kind === 'text' && <label className="flex items-center gap-2 text-[11px] text-muted-foreground" title={t('layout.autoHeightHint')}>
+      <input type="checkbox" checked={autoHeight} data-region-auto-height className="size-3.5 accent-primary"
+        onChange={event => onEdit([textRegionHeightEdit(region, rect, local, event.currentTarget.checked)])} />
+      {t('layout.autoHeight')}
+    </label>}
     {region.kind === 'text' && <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
       <input type="checkbox" checked={local} data-region-language-geometry className="size-3.5 accent-primary"
-        onChange={event => onEdit([{ id: region.id, kind: 'text', action: 'update', ...(event.target.checked ? { language_rect: region.rect } : { clear_language_rect: true }) }])} />
+        onChange={event => onEdit([{ id: region.id, kind: 'text', action: 'update', ...(event.target.checked ? { language_rect: rect } : { clear_language_rect: true }) }])} />
       {t('layout.thisLanguageGeometry')}
     </label>}
   </div>;
@@ -134,18 +149,22 @@ export function RegionPicker({ regions, selectedId, onSelect, onAdd, kind }: {
 }
 
 interface LayoutInspectorProps {
-  composition: PageComposition; project: ProjectState; pageId: string; selectedRegionId: string | null;
-  onSelect: (region: CompositionRegion) => void; onPreset: (preset: PageLayoutPreset) => void;
+  composition: PageComposition; project: ProjectState; pageId: string; storyPage?: StoryPage; textRegionRects: StoryRegionRects;
+  selectedRegionId: string | null;
+  onSelect: (region: CompositionRegion) => void; onClearSelection: () => void; onPreset: (preset: PageLayoutPreset) => void;
   onAdd: (kind: 'image' | 'text') => void; onEdit: RegionEditHandler; onOpenTool: (region: CompositionRegion) => void;
 }
 
-export function LayoutInspector({ composition, project, pageId, selectedRegionId, onSelect, onPreset, onAdd, onEdit, onOpenTool }: LayoutInspectorProps) {
+export function LayoutInspector({ composition, project, pageId, storyPage, textRegionRects, selectedRegionId, onSelect, onClearSelection,
+  onPreset, onAdd, onEdit, onOpenTool }: LayoutInspectorProps) {
   const { t } = useTranslation();
   const regions = compositionRegions(composition);
   const selection = regions.find(region => region.id === selectedRegionId);
   return <>
     <div className="grid gap-1.5" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(5rem, 1fr))' }} role="group" aria-label={t('layout.presets')} data-layout-presets>
       {PAGE_LAYOUT_PRESETS.map(preset => <button key={preset} type="button" data-layout-preset={preset} aria-pressed={(composition.preset || 'free') === preset}
+        title={preset === 'single' ? t('layout.singlePresetHint') : undefined}
+        aria-description={preset === 'single' ? t('layout.singlePresetHint') : undefined}
         className={`flex min-w-0 flex-col items-center justify-center gap-1.5 rounded-md border px-1 py-2 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${(composition.preset || 'free') === preset ? 'border-primary/70 bg-primary/5 font-medium text-primary' : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground'}`}
         onClick={() => onPreset(preset)}>
         <PresetPreview preset={preset} />{t(`layout.preset.${preset}`)}
@@ -163,7 +182,7 @@ export function LayoutInspector({ composition, project, pageId, selectedRegionId
       <div className="min-w-0 divide-y divide-border overflow-hidden rounded-md border border-border" role="group" aria-label={t('layout.regions')} data-layout-region-list>
         {regions.map(region => <button key={region.id} type="button" aria-pressed={region.id === selectedRegionId} data-layout-region-id={region.id}
           className={`flex w-full min-w-0 items-center gap-2 px-2 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary ${region.id === selectedRegionId ? 'bg-primary/10 font-medium text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}
-          onClick={() => onSelect(region)}>
+          onClick={() => region.id === selectedRegionId ? onClearSelection() : onSelect(region)}>
           {region.kind === 'image' ? <ImageIcon size={14} className="shrink-0" aria-hidden="true" /> : <Type size={14} className="shrink-0" aria-hidden="true" />}
           <span className="min-w-0 flex-1 truncate">{regionLabel(region, t)}</span>
           {region.kind === 'image' && !region.source && <span className="text-[10px]">{t('layout.emptyImage')}</span>}
@@ -189,7 +208,8 @@ export function LayoutInspector({ composition, project, pageId, selectedRegionId
             if (!name) event.target.value = regionLabel(selection, t);
           }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
       </label>
-      <RegionGeometryControls key={selection.id} region={selection} project={project} pageId={pageId} onEdit={onEdit} />
+      <RegionGeometryControls key={selection.id} region={selection} project={project} pageId={pageId}
+        storyPage={storyPage} textRegionRects={textRegionRects} onEdit={onEdit} />
       {selection.kind === 'image' && <FitControl region={selection} onEdit={onEdit} />}
       <button type="button" className={buttonStyle} data-edit-region={selection.kind} onClick={() => onOpenTool(selection)}>
         {t(selection.kind === 'image' ? 'layout.editImage' : 'layout.editText')}
@@ -198,9 +218,10 @@ export function LayoutInspector({ composition, project, pageId, selectedRegionId
   </>;
 }
 
-export function RegionTextInspector({ region, project, pageId, index, language, systemFonts, colors, onEdit,
+export function RegionTextInspector({ region, project, storyPage, textRegionRects, pageId, index, language, systemFonts, colors, onEdit,
   drafts, setDrafts, isCurrent, sampling, geometry }: {
   region: PageTextRegion; project: ProjectState; pageId: string; index: number; language: string;
+  storyPage?: StoryPage; textRegionRects: StoryRegionRects;
   systemFonts: string[]; colors: string[]; onEdit: RegionEditHandler; drafts: RegionTextDrafts;
   setDrafts: Dispatch<SetStateAction<RegionTextDrafts>>; isCurrent: () => boolean;
   sampling?: BackdropSamplingContext; geometry: CompositionRegion;
@@ -263,7 +284,7 @@ export function RegionTextInspector({ region, project, pageId, index, language, 
       pageSpecific backdropSampling={sampling} onEffectsChange={text_effects => updateStyle({ text_effects })}
       onModeChange={(readability_mode, text_effects) => updateStyle({ readability_mode, text_effects })} onStrengthChange={readability_strength => updateStyle({ readability_strength })} />
     <InspectorGroup id="region-geometry" title={t('rightSidebar.textPlacement')}>
-      <RegionGeometryControls region={geometry} project={project} pageId={pageId} onEdit={onEdit} />
+      <RegionGeometryControls region={geometry} project={project} pageId={pageId} storyPage={storyPage} textRegionRects={textRegionRects} onEdit={onEdit} />
       {region.legacy_layout && <p className="text-[11px] leading-4 text-muted-foreground">{t('layout.legacyPlacement')}</p>}
     </InspectorGroup>
   </>;

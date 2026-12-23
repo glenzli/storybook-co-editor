@@ -198,6 +198,17 @@ export function clearStoryAuthorText(script: string): string {
   return clearStoryTargetText(script, null);
 }
 
+/** Discard cover captions and byline blocks when the physical cover itself is deleted. */
+export function deleteStoryCoverBlocks(script: string): string {
+  const tags = getStoryTags(script);
+  const hasTitle = hasStoryTitle(script);
+  return tags.reduceRight((current, tag, index) => {
+    const page = storyPageIndex(tag.key, hasTitle);
+    if (page !== 0 && page !== null) return current;
+    return current.slice(0, tag.index) + current.slice(tags[index + 1]?.index ?? script.length);
+  }, script);
+}
+
 interface StoryPageShiftOptions {
   start?: number;
   end?: number;

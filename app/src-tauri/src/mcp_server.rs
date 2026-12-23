@@ -1,12 +1,13 @@
+use crate::app_instance::{self, InstanceRecord};
 use crate::codex_image_edit::prepare_chat_reference_images;
-use crate::editor_tools::{self, EditorToolCall};
+use crate::editor_context::project_editor_context;
+use crate::editor_tools::{self, EditorToolCall, ManuscriptSource};
 use crate::project_manager::ProjectManager;
 use crate::project_model::ProjectState;
 use crate::project_operations;
 use crate::project_storage;
 use crate::storyboard_assets::{
     chat_page_sources, preview_png, reference_path, style_page_sources, validate_attachment_names,
-    MAX_SOURCE_UNITS,
 };
 use crate::storyboard_chat::{
     annotate_editor_page_facts, editor_region, prepare_inspected_region_image,
@@ -19,7 +20,10 @@ use crate::storybook_editor_bridge::{
 use axum::{
     body::Body,
     extract::State,
-    http::{header::AUTHORIZATION, Request, StatusCode},
+    http::{
+        header::{AUTHORIZATION, ORIGIN},
+        Request, StatusCode,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     Router,
@@ -48,71 +52,101 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     future::{ready, Future},
-    io::Write,
-    sync::{Arc, Mutex, RwLock},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tauri::{AppHandle, Manager};
+use tokio::{net::TcpListener, task::JoinHandle};
 
 const MCP_ENDPOINT: &str = "http://127.0.0.1:14320/mcp";
+pub(crate) const MCP_PORT: u16 = 14320;
 const ACTIVE_PROJECT_URI: &str = "storybook://project/active";
 const STORY_SCRIPT_URI: &str = "storybook://project/story";
 const TOKEN_FILENAME: &str = "mcp-access-token";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectResourceKind {
+    State,
+    Story,
+}
+
+impl ProjectResourceKind {
+    pub(crate) fn uri(self, workspace_id: Option<&str>) -> String {
+        let suffix = match self {
+            Self::State => "active",
+            Self::Story => "story",
+        };
+        match workspace_id {
+            Some(id) => format!("storybook://project/{id}/{suffix}"),
+            None => format!("storybook://project/{suffix}"),
+        }
+    }
+
+    pub(crate) fn resource(
+        self,
+        workspace_id: Option<&str>,
+        project_name: Option<&str>,
+    ) -> Resource {
+        let (name, title, description) = match self {
+            Self::State => (
+                "active_project",
+                "Storybook project",
+                "Complete project state as JSON",
+            ),
+            Self::Story => (
+                "story_script",
+                "Story script",
+                "Tagged story script and current revision",
+            ),
+        };
+        Resource::new(
+            self.uri(workspace_id),
+            workspace_id.map_or_else(|| name.to_owned(), |id| format!("{name}_{id}")),
+        )
+        .with_title(
+            project_name.map_or_else(|| title.to_owned(), |book| format!("{book} - {title}")),
+        )
+        .with_description(description)
+        .with_mime_type("application/json")
+    }
+}
+
+pub(crate) fn parse_project_resource(
+    uri: &str,
+) -> Result<(Option<&str>, ProjectResourceKind), String> {
+    match uri {
+        ACTIVE_PROJECT_URI => return Ok((None, ProjectResourceKind::State)),
+        STORY_SCRIPT_URI => return Ok((None, ProjectResourceKind::Story)),
+        _ => (),
+    }
+    let (workspace_id, suffix) = uri
+        .strip_prefix("storybook://project/")
+        .and_then(|path| path.split_once('/'))
+        .ok_or("STORYBOOK_RESOURCE_UNKNOWN")?;
+    if !valid_id(workspace_id, 128) {
+        return Err("STORYBOOK_RESOURCE_UNKNOWN".into());
+    }
+    let kind = match suffix {
+        "active" => ProjectResourceKind::State,
+        "story" => ProjectResourceKind::Story,
+        _ => return Err("STORYBOOK_RESOURCE_UNKNOWN".into()),
+    };
+    Ok((Some(workspace_id), kind))
+}
 
 #[derive(Serialize)]
 pub struct McpConnectionInfo {
     pub(crate) endpoint: String,
     pub(crate) access_token: String,
     codex_config: String,
-}
-
-#[derive(Clone, Default)]
-pub struct McpTokenState {
-    expected_hash: Arc<RwLock<Option<[u8; 32]>>>,
-    rotation_lock: Arc<Mutex<()>>,
-}
-
-impl McpTokenState {
-    fn load_current_token(&self, app: &AppHandle) -> Result<String, String> {
-        let _rotation_guard = self
-            .rotation_lock
-            .lock()
-            .map_err(|_| "MCP_TOKEN_ROTATION_FAILED".to_string())?;
-        let token = load_or_create_token(app)?;
-        self.update_expected_hash(&token)?;
-        Ok(token)
-    }
-
-    fn rotate_token(&self, app: &AppHandle) -> Result<String, String> {
-        let _rotation_guard = self
-            .rotation_lock
-            .lock()
-            .map_err(|_| "MCP_TOKEN_ROTATION_FAILED".to_string())?;
-        let token = generate_access_token();
-        write_token_atomically(&token_path(app)?, &token)
-            .map_err(|_| "MCP_TOKEN_ROTATION_FAILED".to_string())?;
-        self.update_expected_hash(&token)?;
-        Ok(token)
-    }
-
-    fn update_expected_hash(&self, token: &str) -> Result<(), String> {
-        let mut expected_hash = self
-            .expected_hash
-            .write()
-            .map_err(|_| "MCP_TOKEN_ROTATION_FAILED".to_string())?;
-        *expected_hash = Some(Sha256::digest(token.as_bytes()).into());
-        Ok(())
-    }
-
-    fn matches(&self, token: &str) -> bool {
-        let supplied_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        self.expected_hash
-            .read()
-            .ok()
-            .and_then(|expected_hash| *expected_hash)
-            .is_some_and(|expected_hash| expected_hash == supplied_hash)
-    }
+    #[serde(rename = "brokerAvailable")]
+    pub(crate) broker_available: bool,
+    #[serde(rename = "brokerStatus")]
+    broker_status: &'static str,
 }
 
 #[derive(Clone)]
@@ -228,16 +262,23 @@ impl PageReadEvidence {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct EmptyInput {}
+#[serde(deny_unknown_fields)]
+struct WorkspaceInput {
+    workspace_id: String,
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LanguageInput {
+    workspace_id: String,
     /// BCP 47 content language. Omit to use the project's default language.
     language: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReplaceStoryScriptInput {
+    workspace_id: String,
     /// The last_modified value returned by a preceding read.
     expected_last_modified: String,
     /// BCP 47 content language. Omit to use the project's default language.
@@ -247,7 +288,9 @@ struct ReplaceStoryScriptInput {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct PageIndexInput {
+    workspace_id: String,
     /// BCP 47 content language. Omit to use the project's default language.
     language: Option<String>,
     /// Zero-based editor page index. The cover is page 0.
@@ -255,7 +298,9 @@ struct PageIndexInput {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SetPageTextPositionInput {
+    workspace_id: String,
     /// The last_modified value returned by a preceding read.
     expected_last_modified: String,
     /// BCP 47 content language. Omit to use the project's default language.
@@ -296,6 +341,7 @@ struct EditorEditInput {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct ProjectOverviewOutput {
+    workspace_id: String,
     project_name: String,
     last_modified: String,
     page_count: usize,
@@ -307,6 +353,7 @@ struct ProjectOverviewOutput {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct StoryScriptOutput {
+    workspace_id: String,
     language: String,
     script: String,
     last_modified: String,
@@ -314,6 +361,7 @@ struct StoryScriptOutput {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct PageLayoutOutput {
+    workspace_id: String,
     language: String,
     page_index: usize,
     image_filename: String,
@@ -325,15 +373,38 @@ struct PageLayoutOutput {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct MutationOutput {
+    workspace_id: String,
     success: bool,
     last_modified: String,
 }
 
-fn tool_error(error: String) -> CallToolResult {
+pub(crate) fn tool_error(error: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error)])
 }
 
-fn shared_mcp_tool(specification: Value) -> Tool {
+fn requires_editor_scope(name: &str) -> bool {
+    !matches!(
+        name,
+        "get_editor_context" | "describe_editor_tools" | "get_editor_history"
+    )
+}
+
+pub(crate) fn legacy_project_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_project_overview"
+            | "get_story_script"
+            | "replace_story_script"
+            | "get_page_layout"
+            | "set_page_text_position"
+    )
+}
+
+pub(crate) fn legacy_mutation(name: &str) -> bool {
+    matches!(name, "replace_story_script" | "set_page_text_position")
+}
+
+fn mcp_specification(mut specification: Value, full: bool) -> Value {
     let name = specification["name"].as_str().expect("catalog tool name");
     let mut description = specification["description"]
         .as_str()
@@ -341,7 +412,14 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         .to_owned();
     let mut schema = specification["inputSchema"].clone();
     let read_only = editor_tools::is_read_tool(name);
-    if name != "get_editor_context" {
+    if name == "get_editor_history" {
+        description.push_str(" External MCP has no internal editor conversation history; this read-only tool returns availability metadata.");
+    }
+    if name == "get_editor_context" {
+        schema["properties"]["workspace_id"] = json!({"type":"string","description":"Optional workspace_id from list_open_projects. Omit to use the project bound to this MCP session."});
+        description.push_str(" Pass workspace_id for a direct read of a specific open book, or select_project to bind the session.");
+    }
+    if requires_editor_scope(name) {
         description.push_str(
             " Pass workspace_id, expected_last_modified and language from get_editor_context.",
         );
@@ -365,9 +443,21 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         if !read_only {
             let mut attachments = editor_tools::attachment_filenames_schema();
             attachments["description"] = json!("Explicit one-time workspace reference asset filenames for this operation, when applicable.");
+            if !full {
+                editor_tools::compact_schema(&mut attachments);
+            }
             schema["properties"]["attachments"] = attachments;
         }
     }
+    specification["description"] = json!(description);
+    specification["inputSchema"] = schema;
+    specification
+}
+
+fn shared_mcp_tool(specification: Value) -> Tool {
+    let specification = mcp_specification(specification, false);
+    let name = specification["name"].as_str().expect("catalog tool name");
+    let read_only = editor_tools::is_read_tool(name);
     let destructive = matches!(
         name,
         "edit_pages"
@@ -390,8 +480,14 @@ fn shared_mcp_tool(specification: Value) -> Tool {
     );
     let mut tool = Tool::new(
         name.to_owned(),
-        description,
-        schema.as_object().expect("catalog input schema").clone(),
+        specification["description"]
+            .as_str()
+            .expect("catalog description")
+            .to_owned(),
+        specification["inputSchema"]
+            .as_object()
+            .expect("catalog input schema")
+            .clone(),
     )
     .with_annotations(annotations);
     if !matches!(name, "get_page_images" | "get_region_image") {
@@ -400,6 +496,44 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         ));
     }
     tool
+}
+
+pub(crate) fn describe_mcp_tools(names: &[String]) -> Result<Value, String> {
+    let definitions = editor_tools::describe_editor_tools(names)?;
+    let tools: Vec<_> = definitions["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .cloned()
+        .map(|definition| mcp_specification(definition, true))
+        .collect();
+    Ok(json!({"tools":tools}))
+}
+
+pub(crate) fn external_history_unavailable() -> Value {
+    json!({"available":false,"reason":"EXTERNAL_MCP_HAS_NO_EDITOR_HISTORY","entries":[],
+        "oldestSeq":null,"latestSeq":null,"nextAfterSeq":null})
+}
+
+pub(crate) fn external_tool_catalog() -> Vec<Tool> {
+    let mut tools = StorybookMcp::catalog_router().list_all();
+    for tool in &mut tools {
+        if legacy_project_tool(&tool.name) {
+            // Legacy public calls still use the session's selected project.
+            // The private peer receives an explicit workspace guard injected
+            // by the broker, which is deliberately absent from this schema.
+            let schema = Arc::make_mut(&mut tool.input_schema);
+            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                properties.remove("workspace_id");
+            }
+            if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                required.retain(|field| field != "workspace_id");
+            }
+            let description = tool.description.as_deref().unwrap_or_default();
+            tool.description = Some(format!("{description} Uses the project bound by select_project or the single-project read.").into());
+        }
+    }
+    tools
 }
 
 fn context_page<'a>(context: &'a Value, id: &str) -> Option<&'a Value> {
@@ -436,22 +570,16 @@ fn image_content(items: Vec<Value>) -> Result<Vec<ContentBlock>, String> {
         .collect()
 }
 
-fn filtered_context(mut context: Value, page_ids: Option<Vec<String>>) -> Result<Value, String> {
-    if let Some(ids) = page_ids {
-        let pages = ids
-            .iter()
-            .map(|id| {
-                context_page(&context, id)
-                    .cloned()
-                    .ok_or("STORYBOARD_PAGE_INVALID".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        context["pages"] = json!(pages);
-        if let Some(fields) = context.as_object_mut() {
-            fields.remove("draftStoryboard");
-        }
-    }
-    Ok(context)
+fn take_expected_workspace(arguments: &mut Map<String, Value>) -> Result<String, String> {
+    arguments
+        .remove("workspace_id")
+        .and_then(|value| {
+            value
+                .as_str()
+                .filter(|id| valid_id(id, 128))
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| "PROJECT_CHANGED".to_owned())
 }
 
 impl StorybookMcp {
@@ -476,19 +604,23 @@ impl StorybookMcp {
 
     async fn current_context(
         &self,
+        workspace_id: &str,
         scope: Option<&ToolScope>,
     ) -> Result<(Value, ProjectState), String> {
         let mut context = Value::Object(
             live_editor_request(
                 &self.app,
                 EditorRequestKind::Context,
-                scope.map(|scope| scope.workspace_id.as_str()),
+                Some(workspace_id),
                 scope.map(|scope| scope.revision.as_str()),
                 scope.map(|scope| scope.language.as_str()),
                 None,
             )
             .await?,
         );
+        if context["workspaceId"].as_str() != Some(workspace_id) {
+            return Err("PROJECT_CHANGED".into());
+        }
         if let Some(scope) = scope {
             scope.verify(&context)?;
         }
@@ -499,10 +631,8 @@ impl StorybookMcp {
     }
 
     fn checked_project_state(&self, scope: &ToolScope) -> Result<ProjectState, String> {
-        let snapshot = project_operations::active_project_from_app(&self.app)?;
-        if snapshot.workspace_id != scope.workspace_id {
-            return Err("PROJECT_CHANGED".to_string());
-        }
+        let snapshot =
+            project_operations::active_project_for_workspace(&self.app, &scope.workspace_id)?;
         if snapshot.state.last_modified != scope.revision {
             return Err("STALE_PROJECT_STATE".to_string());
         }
@@ -634,20 +764,29 @@ impl StorybookMcp {
         image_content(items)
     }
 
-    fn read_manuscript(scope: &ToolScope, state: &ProjectState) -> Result<Value, String> {
-        let manuscript = state
-            .storyboard
-            .as_ref()
-            .map(|board| board.source.as_str())
-            .filter(|text| !text.is_empty());
-        if manuscript.is_some_and(|text| {
-            text.contains('\0') || text.encode_utf16().count() > MAX_SOURCE_UNITS
-        }) {
-            return Err("STORYBOARD_SOURCE_TOO_LARGE".to_string());
+    fn read_manuscript(
+        scope: &ToolScope,
+        state: &ProjectState,
+        source: ManuscriptSource,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let manuscript = match source {
+            ManuscriptSource::Stored => state
+                .storyboard
+                .as_ref()
+                .map(|board| board.source.as_str())
+                .filter(|text| !text.is_empty()),
+            ManuscriptSource::Attached => None,
+        };
+        let mut result = editor_tools::manuscript_chunk(source, manuscript, offset, limit)?;
+        result["workspaceId"] = json!(scope.workspace_id);
+        result["lastModified"] = json!(scope.revision);
+        result["language"] = json!(scope.language);
+        if source == ManuscriptSource::Attached {
+            result["reason"] = json!("EXTERNAL_MCP_HAS_NO_ATTACHED_MANUSCRIPT");
         }
-        Ok(
-            json!({"workspaceId":scope.workspace_id,"lastModified":scope.revision,"language":scope.language,"manuscript":manuscript}),
-        )
+        Ok(result)
     }
 
     async fn execute_plan(
@@ -717,21 +856,34 @@ impl StorybookMcp {
         name: &str,
         mut arguments: Map<String, Value>,
     ) -> Result<CallToolResult, String> {
-        if name == "get_editor_context" {
-            let EditorToolCall::Context { page_ids } =
-                editor_tools::parse_tool_call(name, &Value::Object(arguments))?
-            else {
-                return Err("STUDIO_TOOL_UNKNOWN".to_string());
+        if !requires_editor_scope(name) {
+            let workspace_id = if name == "get_editor_context" {
+                Some(take_expected_workspace(&mut arguments)?)
+            } else {
+                None
             };
-            let (mut context, state) = self.current_context(None).await?;
-            context["canPaginate"] = json!(project_can_paginate(&state, &context));
-            context["storedManuscriptAvailable"] = json!(state
-                .storyboard
-                .as_ref()
-                .is_some_and(|board| !board.source.is_empty()));
-            return Ok(CallToolResult::structured(filtered_context(
-                context, page_ids,
-            )?));
+            return match editor_tools::parse_tool_call(name, &Value::Object(arguments))? {
+                EditorToolCall::Context(request) => {
+                    let (mut context, state) = self
+                        .current_context(workspace_id.as_deref().ok_or("PROJECT_CHANGED")?, None)
+                        .await?;
+                    context["canPaginate"] = json!(project_can_paginate(&state, &context));
+                    context["storedManuscriptAvailable"] = json!(state
+                        .storyboard
+                        .as_ref()
+                        .is_some_and(|board| !board.source.is_empty()));
+                    Ok(CallToolResult::structured(project_editor_context(
+                        &context, &request,
+                    )?))
+                }
+                EditorToolCall::DescribeTools { names } => {
+                    Ok(CallToolResult::structured(describe_mcp_tools(&names)?))
+                }
+                EditorToolCall::History { .. } => {
+                    Ok(CallToolResult::structured(external_history_unavailable()))
+                }
+                _ => Err("STUDIO_TOOL_UNKNOWN".into()),
+            };
         }
         let scope = ToolScope::take(&mut arguments)?;
         let attachments = if !editor_tools::is_read_tool(name) {
@@ -745,7 +897,9 @@ impl StorybookMcp {
             vec![]
         };
         let call = editor_tools::parse_tool_call(name, &Value::Object(arguments))?;
-        let (context, state) = self.current_context(Some(&scope)).await?;
+        let (context, state) = self
+            .current_context(&scope.workspace_id, Some(&scope))
+            .await?;
         match call {
             EditorToolCall::PageImages { page_ids, rendered } => Ok(CallToolResult::success(
                 self.read_page_images(&scope, &context, &page_ids, rendered)
@@ -765,14 +919,20 @@ impl StorybookMcp {
                 )
                 .await?,
             )),
-            EditorToolCall::Manuscript => Ok(CallToolResult::structured(Self::read_manuscript(
-                &scope, &state,
+            EditorToolCall::Manuscript {
+                source,
+                offset,
+                limit,
+            } => Ok(CallToolResult::structured(Self::read_manuscript(
+                &scope, &state, source, offset, limit,
             )?)),
             EditorToolCall::Plan(plan) => Ok(CallToolResult::structured(Value::Object(
                 self.execute_plan(&scope, &context, &state, plan, attachments)
                     .await?,
             ))),
-            EditorToolCall::Context { .. } => Err("STUDIO_TOOL_UNKNOWN".to_string()),
+            EditorToolCall::Context(_)
+            | EditorToolCall::DescribeTools { .. }
+            | EditorToolCall::History { .. } => Err("STUDIO_TOOL_UNKNOWN".to_string()),
         }
     }
 }
@@ -809,7 +969,7 @@ impl StorybookMcp {
         )
         .map_err(tool_error)?;
         let (context, _) = self
-            .current_context(Some(&scope))
+            .current_context(&scope.workspace_id, Some(&scope))
             .await
             .map_err(tool_error)?;
         let id = input
@@ -828,7 +988,7 @@ impl StorybookMcp {
 
     #[tool(
         name = "edit_storybook",
-        description = "Compatibility alias for the canonical editor tools. Submit a flat actions array: paginate, edit, style, layout, regions, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage), revision checks and review-first execution apply. To generate several independent images in one page, use distinct regionId values with layout and regions in the same atomic batch. New callers can also use set_page_layout, edit_page_regions, generate_region and the other canonical tools directly.",
+        description = "Compatibility alias for the canonical editor tools. Submit a flat actions array: paginate, edit, style, layout, regions, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage, hideText, clearContent), region auto_height validation, revision checks and review-first execution apply. To generate several independent images in one page, use distinct regionId values with layout and regions in the same atomic batch. New callers can also use set_page_layout, edit_page_regions, generate_region and the other canonical tools directly.",
         annotations(
             title = "Edit storybook",
             read_only_hint = false,
@@ -849,7 +1009,7 @@ impl StorybookMcp {
         )
         .map_err(tool_error)?;
         let (context, state) = self
-            .current_context(Some(&scope))
+            .current_context(&scope.workspace_id, Some(&scope))
             .await
             .map_err(tool_error)?;
         self.execute_plan(&scope, &context, &state, plan, vec![])
@@ -871,10 +1031,11 @@ impl StorybookMcp {
     )]
     fn get_project_overview(
         &self,
-        Parameters(_input): Parameters<EmptyInput>,
+        Parameters(input): Parameters<WorkspaceInput>,
     ) -> Result<Json<ProjectOverviewOutput>, CallToolResult> {
         let snapshot =
-            project_operations::active_project_from_app(&self.app).map_err(tool_error)?;
+            project_operations::active_project_for_workspace(&self.app, &input.workspace_id)
+                .map_err(tool_error)?;
         let default_language = snapshot.state.default_language_tag();
         let mut languages: Vec<_> = snapshot.state.languages.keys().cloned().collect();
         languages.sort();
@@ -882,6 +1043,7 @@ impl StorybookMcp {
             languages.push(default_language.clone());
         }
         Ok(Json(ProjectOverviewOutput {
+            workspace_id: snapshot.workspace_id,
             project_name: snapshot.state.project_name,
             last_modified: snapshot.state.last_modified,
             page_count: snapshot.state.visible_images.len(),
@@ -908,11 +1070,13 @@ impl StorybookMcp {
         Parameters(input): Parameters<LanguageInput>,
     ) -> Result<Json<StoryScriptOutput>, CallToolResult> {
         let snapshot =
-            project_operations::active_project_from_app(&self.app).map_err(tool_error)?;
+            project_operations::active_project_for_workspace(&self.app, &input.workspace_id)
+                .map_err(tool_error)?;
         let language = input
             .language
             .unwrap_or_else(|| snapshot.state.default_language_tag());
         Ok(Json(StoryScriptOutput {
+            workspace_id: snapshot.workspace_id,
             language: language.clone(),
             script: snapshot
                 .state
@@ -942,6 +1106,7 @@ impl StorybookMcp {
         let snapshot = project_operations::replace_story_script(
             &self.app,
             &manager,
+            &input.workspace_id,
             &input.expected_last_modified,
             input.language,
             input.script,
@@ -949,6 +1114,7 @@ impl StorybookMcp {
         )
         .map_err(tool_error)?;
         Ok(Json(MutationOutput {
+            workspace_id: snapshot.workspace_id,
             success: true,
             last_modified: snapshot.state.last_modified,
         }))
@@ -970,7 +1136,8 @@ impl StorybookMcp {
         Parameters(input): Parameters<PageIndexInput>,
     ) -> Result<Json<PageLayoutOutput>, CallToolResult> {
         let snapshot =
-            project_operations::active_project_from_app(&self.app).map_err(tool_error)?;
+            project_operations::active_project_for_workspace(&self.app, &input.workspace_id)
+                .map_err(tool_error)?;
         let image_filename = snapshot
             .state
             .visible_images
@@ -991,6 +1158,7 @@ impl StorybookMcp {
             .or(snapshot.state.inner_text_settings.as_ref());
 
         Ok(Json(PageLayoutOutput {
+            workspace_id: snapshot.workspace_id,
             language,
             page_index: input.page_index,
             image_filename,
@@ -1024,6 +1192,7 @@ impl StorybookMcp {
         let snapshot = project_operations::set_page_text_position(
             &self.app,
             &manager,
+            &input.workspace_id,
             &input.expected_last_modified,
             input.language,
             input.page_index,
@@ -1033,6 +1202,7 @@ impl StorybookMcp {
         )
         .map_err(tool_error)?;
         Ok(Json(MutationOutput {
+            workspace_id: snapshot.workspace_id,
             success: true,
             last_modified: snapshot.state.last_modified,
         }))
@@ -1051,10 +1221,10 @@ impl ServerHandler for StorybookMcp {
         .with_server_info(
             Implementation::new("storybook-co-editor", env!("CARGO_PKG_VERSION"))
                 .with_title("Storybook Co-Editor")
-                .with_description("Local tools for reading and editing the active storybook project."),
+                .with_description("Private tools for one scoped Storybook editor instance."),
         )
         .with_instructions(
-            "Use get_editor_context for current editor content, pending candidates and stable IDs. Pass its workspaceId, lastModified and language as workspace_id, expected_last_modified and language to the other canonical tools. Use get_page_images and get_manuscript for needed visual or source context. Editor tools return an application, review, queue, navigation or clarification receipt; a queued image has not been generated yet. Read again after a conflict. Legacy tools remain available as compatibility interfaces.",
+            "Use get_editor_context for current editor facts and stable IDs. It defaults to selected-page text/scene and a compact book index. Request the needed parts and pageIds or use scope=book; all/book explicitly reads the complete context. Query fonts only as needed. Pass workspaceId, lastModified and language as workspace_id, expected_last_modified and language to scoped tools. describe_editor_tools returns full definitions without a project scope. Use get_page_images for visual context and get_manuscript for stored-source segments (continue with nextOffset). The internal editor chat history is unavailable to external MCP clients. Editor tools return an application, review, queue, navigation or clarification receipt; read again after a conflict. Legacy tools remain available.",
         )
     }
 
@@ -1063,16 +1233,9 @@ impl ServerHandler for StorybookMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
-        ready(Ok(ListResourcesResult::with_all_items(vec![
-            Resource::new(ACTIVE_PROJECT_URI, "active_project")
-                .with_title("Active Storybook project")
-                .with_description("Complete active project state as JSON")
-                .with_mime_type("application/json"),
-            Resource::new(STORY_SCRIPT_URI, "story_script")
-                .with_title("Active story script")
-                .with_description("Tagged story script and current revision")
-                .with_mime_type("application/json"),
-        ])))
+        // The external broker enumerates scoped resources. The private service
+        // accepts only resource URIs carrying an expected workspace ID.
+        ready(Ok(ListResourcesResult::with_all_items(vec![])))
     }
 
     fn read_resource(
@@ -1081,24 +1244,24 @@ impl ServerHandler for StorybookMcp {
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ReadResourceResult, McpError>> + Send + '_ {
         let result = (|| {
-            let snapshot = project_operations::active_project_from_app(&self.app)
-                .map_err(|error| McpError::internal_error(error, None))?;
-            let text = match request.uri.as_str() {
-                ACTIVE_PROJECT_URI => serde_json::to_string_pretty(&snapshot)
+            let (workspace_id, kind) = parse_project_resource(&request.uri)
+                .map_err(|error| McpError::invalid_params(error, None))?;
+            let workspace_id =
+                workspace_id.ok_or_else(|| McpError::invalid_params("PROJECT_CHANGED", None))?;
+            let snapshot =
+                project_operations::active_project_for_workspace(&self.app, workspace_id)
+                    .map_err(|error| McpError::internal_error(error, None))?;
+            let text = match kind {
+                ProjectResourceKind::State => serde_json::to_string_pretty(&snapshot)
                     .map_err(|error| McpError::internal_error(error.to_string(), None))?,
-                STORY_SCRIPT_URI => serde_json::to_string_pretty(&serde_json::json!({
+                ProjectResourceKind::Story => serde_json::to_string_pretty(&serde_json::json!({
+                    "workspace_id": snapshot.workspace_id,
                     "language": snapshot.state.default_language_tag(),
                     "script": snapshot.state.story_script(None)
                         .map_err(|error| McpError::internal_error(error, None))?,
                     "last_modified": snapshot.state.last_modified,
                 }))
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?,
-                _ => {
-                    return Err(McpError::invalid_params(
-                        format!("Unknown resource URI: {}", request.uri),
-                        None,
-                    ))
-                }
             };
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 text,
@@ -1110,13 +1273,17 @@ impl ServerHandler for StorybookMcp {
     }
 }
 
-fn token_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+fn shared_data_path(app: &AppHandle, filename: &str) -> Result<PathBuf, String> {
     let directory = app
         .path()
         .app_local_data_dir()
         .map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    Ok(directory.join(TOKEN_FILENAME))
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory.join(filename))
+}
+
+fn token_path(app: &AppHandle) -> Result<PathBuf, String> {
+    shared_data_path(app, TOKEN_FILENAME)
 }
 
 fn is_valid_token(token: &str) -> bool {
@@ -1129,34 +1296,99 @@ fn generate_access_token() -> String {
     hex::encode(bytes)
 }
 
-fn load_or_create_token(app: &AppHandle) -> Result<String, String> {
-    let path = token_path(app)?;
-    if let Ok(token) = std::fs::read_to_string(&path) {
-        let token = token.trim();
-        if is_valid_token(token) {
-            secure_token_file(&path)?;
-            return Ok(token.to_string());
+fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= max_bytes => {
+            fs::read(path)
+                .map(Some)
+                .map_err(|_| "MCP_STORAGE_FAILED".into())
         }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        _ => Err("MCP_STORAGE_FAILED".into()),
     }
+}
 
+fn read_token(path: &Path) -> Result<Option<String>, String> {
+    let Some(bytes) = read_regular_file(path, 128)? else {
+        return Ok(None);
+    };
+    let token = String::from_utf8(bytes).map_err(|_| "MCP_TOKEN_INVALID")?;
+    let trimmed = token.trim();
+    if !is_valid_token(trimmed) {
+        return Err("MCP_TOKEN_INVALID".into());
+    }
+    secure_token_file(path)?;
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn load_or_create_token_at(path: &Path) -> Result<String, String> {
+    let _lock = app_instance::lock_file(&path.with_extension("lock"))?;
+    match read_token(path) {
+        Ok(Some(token)) => return Ok(token),
+        Ok(None) => (),
+        Err(error) if error == "MCP_TOKEN_INVALID" => (),
+        Err(error) => return Err(error),
+    }
     let token = generate_access_token();
-    write_token_atomically(&path, &token)?;
+    write_token_atomically(path, &token)?;
     Ok(token)
 }
 
-fn write_token_atomically(path: &std::path::Path, token: &str) -> Result<(), String> {
+fn rotate_token_at(path: &Path) -> Result<String, String> {
+    let _lock = app_instance::lock_file(&path.with_extension("lock"))?;
+    // A deliberate rotation can recover a malformed regular token file, but
+    // must never follow a symlink or overwrite an unrelated special file.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => (),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        _ => return Err("MCP_STORAGE_FAILED".into()),
+    }
+    let token = generate_access_token();
+    write_token_atomically(path, &token)?;
+    Ok(token)
+}
+
+fn tokens_match(expected: &str, supplied: &str) -> bool {
+    let expected = Sha256::digest(expected.as_bytes());
+    let supplied = Sha256::digest(supplied.as_bytes());
+    expected
+        .iter()
+        .zip(supplied.iter())
+        .fold(0u8, |different, (a, b)| different | (a ^ b))
+        == 0
+}
+
+fn token_matches_at(path: &Path, supplied: &str) -> bool {
+    if !is_valid_token(supplied) {
+        return false;
+    }
+    let Ok(_lock) = app_instance::lock_file(&path.with_extension("lock")) else {
+        return false;
+    };
+    read_token(path)
+        .ok()
+        .flatten()
+        .is_some_and(|expected| tokens_match(&expected, supplied))
+}
+
+fn write_token_atomically(path: &Path, token: &str) -> Result<(), String> {
     if !is_valid_token(token) {
         return Err("MCP_TOKEN_ROTATION_FAILED".to_string());
     }
-    let directory = path
-        .parent()
-        .ok_or_else(|| "MCP_TOKEN_ROTATION_FAILED".to_string())?;
+    write_private_file_atomically(path, token.as_bytes())
+}
+
+fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let directory = path.parent().ok_or("MCP_STORAGE_FAILED")?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("MCP_STORAGE_FAILED")?;
     let temporary_path = directory.join(format!(
-        ".{TOKEN_FILENAME}.{}.{}",
+        ".{filename}.{}.{}",
         std::process::id(),
         &generate_access_token()[..16]
     ));
-
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -1168,33 +1400,30 @@ fn write_token_atomically(path: &std::path::Path, token: &str) -> Result<(), Str
         let mut file = options
             .open(&temporary_path)
             .map_err(|error| error.to_string())?;
-        file.write_all(token.as_bytes())
-            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary_path, path).map_err(|error| error.to_string())?;
-        secure_token_file(path)?;
+        fs::rename(&temporary_path, path).map_err(|error| error.to_string())?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary_path);
+        let _ = fs::remove_file(&temporary_path);
     }
     result
 }
 
 #[cfg(unix)]
-fn secure_token_file(path: &std::path::Path) -> Result<(), String> {
+fn secure_token_file(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())
 }
 
 #[cfg(not(unix))]
-fn secure_token_file(_path: &std::path::Path) -> Result<(), String> {
+fn secure_token_file(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
 async fn require_token(
-    State(token_state): State<McpTokenState>,
+    State(app): State<AppHandle>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
@@ -1202,26 +1431,129 @@ async fn require_token(
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let authorized = supplied.is_some_and(|token| token_state.matches(token));
-
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    // All brokers observe the persisted credential; another window can rotate
+    // it without leaving a surviving listener accepting the old value.
+    let authorized = if let Some(token) = supplied {
+        tokio::task::spawn_blocking(move || {
+            token_path(&app).is_ok_and(|path| token_matches_at(&path, &token))
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
     if !authorized {
         return (StatusCode::UNAUTHORIZED, "Missing or invalid bearer token").into_response();
     }
     next.run(request).await
 }
 
-pub fn router(app: AppHandle) -> Result<Router, String> {
-    let token_state = app.state::<McpTokenState>().inner().clone();
-    token_state.load_current_token(&app)?;
+async fn require_scoped_token(
+    State(authorization): State<String>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.headers().contains_key(ORIGIN)
+        || request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            != Some(authorization.as_str())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+/// A short-lived, authenticated loopback MCP transport for a caller-owned,
+/// scoped handler. It has its own listener, token and cancellation lifecycle.
+pub(crate) struct ScopedMcpHost {
+    worker: JoinHandle<()>,
+    config: StreamableHttpServerConfig,
+    url: String,
+    authorization: String,
+}
+
+impl ScopedMcpHost {
+    pub(crate) async fn start(handler: impl ServerHandler + Clone) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let authorization = format!("Bearer {}", generate_access_token());
+        let config = StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true);
+        let service = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            config.clone(),
+        );
+        let router =
+            Router::new()
+                .nest_service("/mcp", service)
+                .layer(middleware::from_fn_with_state(
+                    authorization.clone(),
+                    require_scoped_token,
+                ));
+        let worker = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok(Self {
+            worker,
+            config,
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            authorization,
+        })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(crate) fn authorization(&self) -> &str {
+        &self.authorization
+    }
+}
+
+impl Drop for ScopedMcpHost {
+    fn drop(&mut self) {
+        self.config.cancellation_token.cancel();
+        self.worker.abort();
+    }
+}
+
+pub(crate) fn peer_router(app: AppHandle) -> Result<Router, String> {
+    let record = app_instance::local_record(&app)?;
+    if !is_valid_token(&record.peer_token) || record.port == 0 {
+        return Err("STORYBOOK_MCP_PEER_UNAVAILABLE".into());
+    }
+    let authorization = format!("Bearer {}", record.peer_token);
+    let mut config = StreamableHttpServerConfig::default().with_json_response(true);
+    config.allowed_hosts = vec!["127.0.0.1".into(), format!("127.0.0.1:{}", record.port)];
+    config.allowed_origins.clear();
+    let service = StreamableHttpService::new(
+        move || Ok(StorybookMcp::new(app.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    Ok(Router::new()
+        .nest_service("/peer/mcp", service)
+        .layer(middleware::from_fn_with_state(
+            authorization,
+            require_scoped_token,
+        )))
+}
+
+fn broker_router(app: AppHandle) -> Result<Router, String> {
+    load_or_create_token_at(&token_path(&app)?)?;
     let service_app = app.clone();
-    let mut config = StreamableHttpServerConfig::default();
-    config.json_response = true;
+    let mut config = StreamableHttpServerConfig::default().with_json_response(true);
     config.allowed_hosts = vec![
         "localhost".to_string(),
-        "localhost:14320".to_string(),
+        format!("localhost:{MCP_PORT}"),
         "127.0.0.1".to_string(),
-        "127.0.0.1:14320".to_string(),
+        format!("127.0.0.1:{MCP_PORT}"),
         "::1".to_string(),
     ];
     config.allowed_origins = vec![
@@ -1231,52 +1563,177 @@ pub fn router(app: AppHandle) -> Result<Router, String> {
         "https://tauri.localhost".to_string(),
     ];
     let service = StreamableHttpService::new(
-        move || Ok(StorybookMcp::new(service_app.clone())),
+        move || {
+            crate::mcp_broker::BrokerMcp::new(service_app.clone()).map_err(std::io::Error::other)
+        },
         Arc::new(LocalSessionManager::default()),
         config,
     );
-
     Ok(Router::new()
         .nest_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(token_state, require_token)))
+        .layer(middleware::from_fn_with_state(app, require_token)))
 }
 
-fn connection_info(access_token: String) -> McpConnectionInfo {
-    let codex_config = format!(
-        "[mcp_servers.storybook]\nurl = \"{MCP_ENDPOINT}\"\nhttp_headers = {{ Authorization = \"Bearer {access_token}\" }}"
-    );
+const BROKER_OWNER_FILENAME: &str = "mcp-broker-owner.json";
+const BROKER_RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BrokerOwner {
+    instance_id: String,
+    port: u16,
+}
+
+fn read_broker_owner(path: &Path) -> Result<Option<BrokerOwner>, String> {
+    let _lock = app_instance::lock_file(&path.with_extension("lock"))?;
+    read_regular_file(path, 2048)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| "MCP_STORAGE_FAILED".into()))
+        .transpose()
+}
+
+struct BrokerOwnerGuard {
+    path: PathBuf,
+    owner: BrokerOwner,
+}
+
+impl BrokerOwnerGuard {
+    fn publish(path: PathBuf, owner: BrokerOwner) -> Result<Self, String> {
+        let _lock = app_instance::lock_file(&path.with_extension("lock"))?;
+        let encoded = serde_json::to_vec(&owner).map_err(|_| "MCP_STORAGE_FAILED")?;
+        write_private_file_atomically(&path, &encoded)?;
+        Ok(Self { path, owner })
+    }
+}
+
+impl Drop for BrokerOwnerGuard {
+    fn drop(&mut self) {
+        let Ok(_lock) = app_instance::lock_file(&self.path.with_extension("lock")) else {
+            return;
+        };
+        let current = read_regular_file(&self.path, 2048)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<BrokerOwner>(&bytes).ok());
+        // A successor may already have bound the port and published its own marker.
+        if current.as_ref() == Some(&self.owner) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn owner_is_live(owner: &BrokerOwner, instances: &[InstanceRecord]) -> bool {
+    owner.port == MCP_PORT
+        && instances
+            .iter()
+            .any(|record| record.instance_id == owner.instance_id)
+}
+
+fn broker_status(app: &AppHandle) -> &'static str {
+    let marker =
+        shared_data_path(app, BROKER_OWNER_FILENAME).and_then(|path| read_broker_owner(&path));
+    if let Ok(Some(owner)) = marker {
+        if app_instance::live_instances(app)
+            .is_ok_and(|instances| owner_is_live(&owner, &instances))
+        {
+            return "available";
+        }
+    }
+    // No currently leased instance has proved ownership. Detect occupancy
+    // without contacting, stopping or otherwise interfering with its owner.
+    match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, MCP_PORT)) {
+        Ok(_) => "starting",
+        Err(error) if error.kind() == ErrorKind::AddrInUse => "occupied",
+        Err(_) => "unavailable",
+    }
+}
+
+async fn wait_for_broker_listener(port: u16, retry: Duration) -> std::io::Result<TcpListener> {
+    loop {
+        match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => tokio::time::sleep(retry).await,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) async fn run_broker(app: AppHandle) {
+    // Any live instance may serve the stable endpoint. Other windows wait for
+    // the OS listener to be released, including when an unrelated/legacy app
+    // owns the port. There is no takeover by killing a process or sending it data.
+    loop {
+        let listener = match wait_for_broker_listener(MCP_PORT, BROKER_RETRY).await {
+            Ok(listener) => listener,
+            Err(_) => {
+                tokio::time::sleep(BROKER_RETRY).await;
+                continue;
+            }
+        };
+        let initialized = (|| {
+            let record = app_instance::local_record(&app)?;
+            let router = broker_router(app.clone())?;
+            let owner = BrokerOwner {
+                instance_id: record.instance_id,
+                port: MCP_PORT,
+            };
+            let guard =
+                BrokerOwnerGuard::publish(shared_data_path(&app, BROKER_OWNER_FILENAME)?, owner)?;
+            Ok::<_, String>((router, guard))
+        })();
+        match initialized {
+            Ok((router, _owner)) => {
+                let _ = axum::serve(listener, router).await;
+            }
+            Err(_) => drop(listener),
+        }
+        tokio::time::sleep(BROKER_RETRY).await;
+    }
+}
+
+fn connection_info(access_token: String, broker_status: &'static str) -> McpConnectionInfo {
+    let codex_config = format!("[mcp_servers.storybook]\nurl = \"{MCP_ENDPOINT}\"\nhttp_headers = {{ Authorization = \"Bearer {access_token}\" }}");
     McpConnectionInfo {
         endpoint: MCP_ENDPOINT.to_string(),
         access_token,
         codex_config,
+        broker_available: broker_status == "available",
+        broker_status,
     }
 }
 
 #[tauri::command]
 pub fn get_mcp_connection_info(app: AppHandle) -> Result<McpConnectionInfo, String> {
-    let access_token = app.state::<McpTokenState>().load_current_token(&app)?;
-    Ok(connection_info(access_token))
+    let access_token = load_or_create_token_at(&token_path(&app)?)?;
+    Ok(connection_info(access_token, broker_status(&app)))
 }
 
 #[tauri::command]
 pub fn rotate_mcp_access_token(app: AppHandle) -> Result<McpConnectionInfo, String> {
-    let access_token = app.state::<McpTokenState>().rotate_token(&app)?;
-    Ok(connection_info(access_token))
+    let access_token = rotate_token_at(&token_path(&app)?)?;
+    Ok(connection_info(access_token, broker_status(&app)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        can_read_context_page_image, editor_tools, filtered_context, generate_access_token,
-        is_valid_token, write_token_atomically, McpTokenState, PageReadEvidence, ToolScope,
-        MCP_ENDPOINT, TOKEN_FILENAME,
+        can_read_context_page_image, describe_mcp_tools, editor_tools,
+        external_history_unavailable, external_tool_catalog, generate_access_token, is_valid_token,
+        load_or_create_token_at, project_editor_context, requires_editor_scope, rotate_token_at,
+        token_matches_at, write_token_atomically, PageReadEvidence, ToolScope, MCP_ENDPOINT,
+        TOKEN_FILENAME,
     };
+    use crate::editor_context::{EditorContextPart, EditorContextRequest};
     use serde_json::{json, Value};
 
     #[test]
     fn live_editor_tools_register_object_output_schemas() {
         let tools = super::StorybookMcp::catalog_router().list_all();
-        for name in ["get_editor_context", "edit_storybook"] {
+        for name in [
+            "get_editor_context",
+            "edit_storybook",
+            "describe_editor_tools",
+            "get_editor_history",
+            "get_manuscript",
+        ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object");
         }
@@ -1300,18 +1757,12 @@ mod tests {
 
     #[test]
     fn external_tools_have_exact_dynamic_catalog_arguments_plus_transport_scope() {
-        let tools = super::StorybookMcp::catalog_router().list_all();
+        let tools = external_tool_catalog();
         for spec in editor_tools::tool_specs() {
             let name = spec["name"].as_str().unwrap();
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let mut schema = tool.schema_as_json_value();
-            if name == "get_editor_context" {
-                assert_eq!(schema["properties"]["pageIds"]["minItems"], 0);
-                assert!(!schema["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("pageIds")));
-            } else {
+            if requires_editor_scope(name) {
                 for key in ["workspace_id", "expected_last_modified", "language"] {
                     assert!(schema["properties"]
                         .as_object_mut()
@@ -1327,11 +1778,119 @@ mod tests {
                     .unwrap()
                     .remove("attachments");
                 assert_eq!(attachments.is_some(), !editor_tools::is_read_tool(name));
+            } else {
+                if name == "get_editor_context" {
+                    assert!(schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("workspace_id")
+                        .is_some());
+                    assert!(!schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("workspace_id")));
+                }
+                for key in [
+                    "workspace_id",
+                    "expected_last_modified",
+                    "language",
+                    "attachments",
+                ] {
+                    assert!(schema["properties"].get(key).is_none(), "{name}: {key}");
+                }
             }
             assert_eq!(schema, spec["inputSchema"], "{name}");
+            assert_eq!(
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint),
+                Some(editor_tools::is_read_tool(name))
+            );
         }
         assert!(tools.iter().any(|tool| tool.name == "edit_storybook"));
         assert!(tools.iter().any(|tool| tool.name == "preview_editor_page"));
+    }
+
+    #[test]
+    fn external_describe_returns_full_actual_schema_and_history_is_unavailable() {
+        let definitions = describe_mcp_tools(&[
+            "edit_pages".into(),
+            "get_editor_context".into(),
+            "get_editor_history".into(),
+        ])
+        .unwrap();
+        let tools = definitions["tools"].as_array().unwrap();
+        let edit = &tools[0];
+        let schema = &edit["inputSchema"];
+        assert!(schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("workspace_id")));
+        assert_eq!(schema["properties"]["edits"]["maxItems"], 120);
+        assert_eq!(schema["properties"]["attachments"]["maxItems"], 6);
+        assert_eq!(
+            tools[1]["inputSchema"]["properties"]["pageIds"]["minItems"],
+            0
+        );
+        assert_eq!(
+            tools[1]["inputSchema"]["properties"]["workspace_id"]["type"],
+            "string"
+        );
+        assert!(!tools[1]["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("workspace_id")));
+        assert!(tools[2]["description"]
+            .as_str()
+            .unwrap()
+            .contains("External MCP"));
+        assert!(tools[2]["inputSchema"]["properties"]
+            .get("workspace_id")
+            .is_none());
+        assert!(describe_mcp_tools(&["unknown".into()]).is_err());
+        assert_eq!(
+            external_history_unavailable(),
+            json!({"available":false,"reason":"EXTERNAL_MCP_HAS_NO_EDITOR_HISTORY","entries":[],"oldestSeq":null,"latestSeq":null,"nextAfterSeq":null})
+        );
+    }
+
+    #[test]
+    fn external_manuscript_reads_stored_unicode_chunks_only() {
+        use crate::project_model::{ProjectState, Storyboard};
+        let state = ProjectState {
+            storyboard: Some(Storyboard {
+                source: "A猫🐱尾".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let scope = ToolScope::new("book".into(), "rev".into(), "zh-CN".into()).unwrap();
+        let stored = super::StorybookMcp::read_manuscript(
+            &scope,
+            &state,
+            editor_tools::ManuscriptSource::Stored,
+            1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(stored["manuscript"], "猫🐱");
+        assert_eq!(stored["totalChars"], 4);
+        assert_eq!(stored["nextOffset"], 3);
+        assert_eq!(stored["workspaceId"], "book");
+        let attached = super::StorybookMcp::read_manuscript(
+            &scope,
+            &state,
+            editor_tools::ManuscriptSource::Attached,
+            0,
+            5,
+        )
+        .unwrap();
+        assert_eq!(attached["available"], false);
+        assert_eq!(attached["manuscript"], Value::Null);
+        assert_eq!(
+            attached["reason"],
+            "EXTERNAL_MCP_HAS_NO_ATTACHED_MANUSCRIPT"
+        );
     }
 
     #[test]
@@ -1339,20 +1898,36 @@ mod tests {
         let mut args = json!({"workspace_id":"book","expected_last_modified":"revision-1","language":"zh-CN","pageIds":["page-2"]}).as_object().unwrap().clone();
         let scope = ToolScope::take(&mut args).unwrap();
         assert_eq!(Value::Object(args), json!({"pageIds":["page-2"]}));
-        let context = json!({"workspaceId":"book","lastModified":"revision-1","language":"zh-CN","pages":[{"id":"cover"},{"id":"page-2"}]});
+        let context = json!({"workspaceId":"book","lastModified":"revision-1","language":"zh-CN","selectedPageId":"cover","pages":[{"id":"cover"},{"id":"page-2"}]});
         assert!(scope.verify(&context).is_ok());
-        let editor_tools::EditorToolCall::Context { page_ids } =
+        let editor_tools::EditorToolCall::Context(request) =
             editor_tools::parse_tool_call("get_editor_context", &json!({"pageIds":[]})).unwrap()
         else {
             panic!("context read expected");
         };
-        assert_eq!(
-            filtered_context(context.clone(), page_ids).unwrap(),
-            context
-        );
-        let subset = filtered_context(context.clone(), Some(vec!["page-2".to_string()])).unwrap();
-        assert_eq!(subset["pages"], json!([{"id":"page-2"}]));
-        assert!(filtered_context(context.clone(), Some(vec!["missing".to_string()])).is_err());
+        let default = project_editor_context(&context, &request).unwrap();
+        assert_eq!(default["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(default["pages"][0]["id"], "cover");
+        assert_eq!(default["pageIndex"].as_array().unwrap().len(), 2);
+        let subset = project_editor_context(
+            &context,
+            &EditorContextRequest {
+                page_ids: Some(vec!["page-2".into()]),
+                parts: vec![EditorContextPart::Text],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(subset["pages"][0]["id"], "page-2");
+        assert!(subset.get("pageIndex").is_none());
+        assert!(project_editor_context(
+            &context,
+            &EditorContextRequest {
+                page_ids: Some(vec!["missing".into()]),
+                ..Default::default()
+            }
+        )
+        .is_err());
         let mut evidence = PageReadEvidence::default();
         evidence.record(&scope, &["page-2".to_owned()], false);
         evidence.record(&scope, &["cover".to_owned()], true);
@@ -1413,9 +1988,13 @@ mod tests {
         };
         state.print_settings.has_back_cover = true;
         for index in [0, 1, 2, 4] {
-            state
-                .page_settings
-                .insert(index.to_string(), PageSettings { print_only: true });
+            state.page_settings.insert(
+                index.to_string(),
+                PageSettings {
+                    print_only: true,
+                    ..Default::default()
+                },
+            );
         }
         let mut context = json!({"pages":[
             {"id":"cover","index":0,"role":"cover","hasImage":true,"printOnly":true},
@@ -1443,7 +2022,15 @@ mod tests {
         }
         assert!(can_read_context_page_image(&context, "last-page", true));
         assert!(!can_read_context_page_image(&context, "last-page", false));
-        let subset = filtered_context(context.clone(), Some(vec!["last-page".to_owned()])).unwrap();
+        let subset = project_editor_context(
+            &context,
+            &EditorContextRequest {
+                page_ids: Some(vec!["last-page".to_owned()]),
+                parts: vec![EditorContextPart::All],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(subset["pages"], json!([pages[4]]));
 
         state.visible_images[4] = "back.png".to_owned();
@@ -1468,15 +2055,32 @@ mod tests {
     }
 
     #[test]
-    fn rotated_state_rejects_the_previous_token() {
-        let state = McpTokenState::default();
-        let first = generate_access_token();
-        let second = generate_access_token();
-        state.update_expected_hash(&first).unwrap();
-        assert!(state.matches(&first));
-        state.update_expected_hash(&second).unwrap();
-        assert!(!state.matches(&first));
-        assert!(state.matches(&second));
+    fn concurrent_token_creation_and_rotation_share_one_current_token() {
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let path = directory.path().join(TOKEN_FILENAME);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let workers: Vec<_> = (0..5)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_token_at(&path).unwrap()
+                })
+            })
+            .collect();
+        let tokens: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        let first = &tokens[0];
+        assert!(tokens.iter().all(|token| token == first));
+        assert!(token_matches_at(&path, first));
+        let second = rotate_token_at(&path).unwrap();
+        assert_ne!(&second, first);
+        assert!(!token_matches_at(&path, first));
+        assert!(token_matches_at(&path, &second));
+        assert_eq!(load_or_create_token_at(&path).unwrap(), second);
     }
 
     #[test]
@@ -1494,5 +2098,153 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn peer_legacy_tools_require_workspace_while_public_catalog_uses_selection() {
+        let private = super::StorybookMcp::catalog_router().list_all();
+        let public = external_tool_catalog();
+        for name in [
+            "get_project_overview",
+            "get_story_script",
+            "get_page_layout",
+            "replace_story_script",
+            "set_page_text_position",
+        ] {
+            let peer = private
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .schema_as_json_value();
+            assert_eq!(peer["properties"]["workspace_id"]["type"], "string");
+            assert!(peer["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("workspace_id")));
+            let external = public
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .schema_as_json_value();
+            assert!(external["properties"].get("workspace_id").is_none());
+            assert!(!external["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("workspace_id")));
+        }
+        assert!(serde_json::from_value::<super::ReplaceStoryScriptInput>(
+            json!({"script":"new","expected_last_modified":"same-revision"})
+        )
+        .is_err());
+        let scope =
+            ToolScope::new("book-a".into(), "same-revision".into(), "en-US".into()).unwrap();
+        assert_eq!(scope.verify(&json!({"workspaceId":"book-b","lastModified":"same-revision","language":"en-US"})).unwrap_err(), "PROJECT_CHANGED");
+        assert_eq!(
+            super::parse_project_resource("storybook://project/book-a/story").unwrap(),
+            (Some("book-a"), super::ProjectResourceKind::Story)
+        );
+        assert!(super::parse_project_resource("storybook://project/book-a/../story").is_err());
+    }
+
+    #[test]
+    fn owner_marker_cannot_remove_successor_and_checks_live_instance() {
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let path = directory.path().join(super::BROKER_OWNER_FILENAME);
+        let first = super::BrokerOwner {
+            instance_id: "instance-a".into(),
+            port: super::MCP_PORT,
+        };
+        let next = super::BrokerOwner {
+            instance_id: "instance-b".into(),
+            port: super::MCP_PORT,
+        };
+        let first_guard = super::BrokerOwnerGuard::publish(path.clone(), first.clone()).unwrap();
+        assert_eq!(
+            super::read_broker_owner(&path).unwrap(),
+            Some(first.clone())
+        );
+        let next_guard = super::BrokerOwnerGuard::publish(path.clone(), next.clone()).unwrap();
+        drop(first_guard);
+        assert_eq!(super::read_broker_owner(&path).unwrap(), Some(next.clone()));
+        let live = crate::app_instance::InstanceRecord {
+            instance_id: "instance-b".into(),
+            port: 45001,
+            peer_token: "a".repeat(64),
+            workspace_id: None,
+            project_name: None,
+            project_path: None,
+            pid: 42,
+        };
+        assert!(!super::owner_is_live(&first, std::slice::from_ref(&live)));
+        assert!(super::owner_is_live(&next, &[live]));
+        drop(next_guard);
+        assert!(super::read_broker_owner(&path).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_broker_never_displaces_existing_listener_and_acquires_after_release() {
+        use super::{wait_for_broker_listener, TcpListener};
+        use std::time::Duration;
+        let owner = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = owner.local_addr().unwrap().port();
+        let waiting = tokio::spawn(wait_for_broker_listener(port, Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(!waiting.is_finished());
+        drop(owner);
+        let successor = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(successor.local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn private_peer_rejects_foreign_token_and_browser_origin() {
+        use super::{middleware, require_scoped_token, Router, TcpListener};
+        use axum::routing::post;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/peer/mcp",
+            listener.local_addr().unwrap().port()
+        );
+        let authorization = format!("Bearer {}", generate_access_token());
+        let router = Router::new()
+            .route("/peer/mcp", post(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                authorization.clone(),
+                require_scoped_token,
+            ));
+        let worker = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let denied = http
+            .post(&url)
+            .bearer_auth(generate_access_token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let browser = http
+            .post(&url)
+            .header("Authorization", &authorization)
+            .header("Origin", "http://localhost:5173")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let internal = http
+            .post(&url)
+            .header("Authorization", &authorization)
+            .send()
+            .await
+            .unwrap();
+        assert!(internal.status().is_success());
+        worker.abort();
     }
 }

@@ -6,8 +6,10 @@ import {
   getElectronicStoryPageCount,
   isBackCoverPage,
   isPagePrintOnly,
+  isPageTextHidden,
   isStoryDraftPlaceholder,
   setPagePrintOnly,
+  setPageTextHidden,
 } from './pageSettings';
 
 function project(pageSettings?: ProjectState['page_settings']): ProjectState {
@@ -64,5 +66,17 @@ describe('page output settings', () => {
     expect(isPagePrintOnly(state, 2)).toBe(true);
     expect(getElectronicStoryPageCount(state)).toBe(2);
     expect(setPagePrintOnly(enabled, 2, false)).toEqual({});
+  });
+
+  it('toggles text visibility independently of print-only and old projects remain visible', () => {
+    const old = project({ '1': { print_only: true } });
+    expect(isPageTextHidden(old, 1)).toBe(false);
+    const both = setPageTextHidden(old.page_settings, 1, true);
+    expect(both).toEqual({ '1': { print_only: true, hide_text: true } });
+    expect(isPageTextHidden(project(both), 1)).toBe(true);
+    expect(setPagePrintOnly(both, 1, false)).toEqual({ '1': { hide_text: true } });
+    expect(setPageTextHidden(both, 1, false)).toEqual(old.page_settings);
+    expect(setPageTextHidden({ '1': { hide_text: true } }, 1, false)).toEqual({});
+    expect(old.page_settings).toEqual({ '1': { print_only: true } });
   });
 });

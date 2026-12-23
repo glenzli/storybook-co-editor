@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../../project/instance';
 import { createRef, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -36,7 +37,7 @@ describe('selected-page inspector identity', () => {
     const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
       selectPage={vi.fn()} save={vi.fn()} saveRegion={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>
       {page.regions?.filter(region => region.kind === 'image').map(region => <PageIllustrations
-        key={region.id} page={page} region={region} artwork={region.source} jobs={[]} queue={queue} ready busy={false}
+        key={region.id} assets={createWorkspaceAssets('http://127.0.0.1:18648', 'book')} page={page} region={region} artwork={region.source} jobs={[]} queue={queue} ready busy={false}
         saveScene={vi.fn()} draw={vi.fn()} focusFeedback={vi.fn()} />)}
     </StudioStoryboardPanel>);
     expect(markup.match(/<textarea\b/g)).toHaveLength(5);
@@ -47,6 +48,7 @@ describe('selected-page inspector identity', () => {
     expect(markup).toContain('data-studio-region-field="text-3"');
     expect(markup).toContain('data-studio-region-art="image-1"');
     expect(markup).toContain('data-studio-region-art="image-2"');
+    expect(markup).toContain('http://127.0.0.1:18648/workspaces/book/images/first.png');
     expect(markup).toContain('layout.textNumber');
   });
   it('shows caption and scene fields on all print-only pages', () => {

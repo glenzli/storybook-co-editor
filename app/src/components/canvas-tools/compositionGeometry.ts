@@ -3,13 +3,32 @@ import type { TFunction } from 'i18next';
 import type { PageComposition, PageImageRegion, PageTextRegion, RegionRect } from '../../project/model';
 
 export type CompositionRegion = ({ kind: 'image' } & PageImageRegion) | ({ kind: 'text' } & PageTextRegion);
-export type RegionHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
+export type RegionHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'w' | 'e';
 
 export function compositionRegions(composition: PageComposition): CompositionRegion[] {
   return [
     ...composition.image_regions.map(region => ({ ...region, kind: 'image' as const })),
     ...composition.text_regions.map(region => ({ ...region, kind: 'text' as const })),
   ];
+}
+
+export function regionForCanvasTool(tool: 'layout' | 'image' | 'text', composed: boolean,
+  regions: CompositionRegion[], selectedId: string | null): string | null {
+  if (tool === 'layout') return regions.some(region => region.id === selectedId) ? selectedId : null;
+  if (!composed) return null;
+  const eligible = regions.filter(region => region.kind === tool);
+  return eligible.some(region => region.id === selectedId) ? selectedId : eligible[0]?.id ?? null;
+}
+
+/** The domain chooses its first valid illustration when no populated image region is pinned. */
+export function selectedFullPageArtwork(composition: PageComposition | undefined, selectedId: string | null): string | undefined {
+  const selected = composition?.image_regions.find(region => region.id === selectedId);
+  return selected?.source && !selected.source.startsWith('blank://') ? selected.id : undefined;
+}
+
+export function canClearRegionSelectionOnEscape(event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing'>,
+  context: { editingText: boolean; modal: boolean }, menuOpen: boolean): boolean {
+  return event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !context.editingText && !context.modal && !menuOpen;
 }
 
 export function regionLabel(region: CompositionRegion, t: TFunction): string {
@@ -41,7 +60,7 @@ export function dragRegionRect(rect: RegionRect, handle: RegionHandle, dx: numbe
   if (handle.endsWith('w')) left = clamp(snap(left + dx, snapping), 0, right - MIN_SIZE);
   else right = clamp(snap(right + dx, snapping), left + MIN_SIZE, 1);
   if (handle.startsWith('n')) top = clamp(snap(top + dy, snapping), 0, bottom - MIN_SIZE);
-  else bottom = clamp(snap(bottom + dy, snapping), top + MIN_SIZE, 1);
+  else if (handle.startsWith('s')) bottom = clamp(snap(bottom + dy, snapping), top + MIN_SIZE, 1);
   return { x: left, y: top, width: Math.max(MIN_SIZE, right - left), height: Math.max(MIN_SIZE, bottom - top) };
 }
 

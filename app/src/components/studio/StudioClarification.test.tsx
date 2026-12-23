@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../../project/instance';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { zhCN } from '../../i18n/locales/zh-CN';
@@ -79,7 +80,7 @@ describe('Studio clarification popup', () => {
 
   it('leaves one compact current-question link in history and recent results and marks older answers', () => {
     const answered = { ...turn, id: 'previous', clarificationAnswered: true, reply: '上一次确认问题' };
-    const history = renderToStaticMarkup(<StudioHistory {...controls} turns={[answered, turn]} phase={null}
+    const history = renderToStaticMarkup(<StudioHistory assets={createWorkspaceAssets('http://127.0.0.1:18646', 'book')} {...controls} turns={[answered, turn]} phase={null}
       action={() => undefined} attachmentNames={{}} reuseAttachment={vi.fn()} />);
     expect(history.match(/data-studio-clarification-reopen/g)).toHaveLength(1);
     expect(history).toContain('已回答');

@@ -9,11 +9,8 @@ export interface CodexModelOption {
   defaultReasoningEffort?: string;
 }
 
-let pendingCatalog: Promise<CodexModelOption[]> | undefined;
-
 export function listCodexModels(): Promise<CodexModelOption[]> {
-  pendingCatalog ??= invoke<CodexModelOption[]>('list_codex_models').finally(() => { pendingCatalog = undefined; });
-  return pendingCatalog;
+  return invoke<CodexModelOption[]>('list_codex_models');
 }
 
 export function preferredCodexModel(

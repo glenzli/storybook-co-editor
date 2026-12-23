@@ -1,3 +1,4 @@
+import type { WorkspaceAssets } from '../project/instance';
 import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
 import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
@@ -19,6 +20,8 @@ export function studioTargetPageId(target?: StudioTarget | null) {
 export interface StudioPageEdit {
   type: 'edit';
   pageId: string;
+  clearContent?: 'artwork' | 'all';
+  hideText?: boolean;
   text?: string;
   scene?: string;
   textLayer?: 'main' | 'author';
@@ -62,7 +65,7 @@ export type StudioAction =
   | { type: 'editScript'; edits: { pageId: string; text: string }[]; cover?: string; author?: string }
   | { type: 'editScenes'; edits: { pageId: string; scene: string }[] }
   | { type: 'editCharacter'; characterId: string; description: string }
-  | { type: 'layout'; pageId: string; preset: PageLayoutPreset }
+  | { type: 'layout'; pageId: string; preset: PageLayoutPreset; keepImageRegionId?: string }
   | { type: 'regions'; pageId: string; edits: PageRegionEdit[] }
   | { type: 'illustrate'; pageId: string; regionId?: string; scene?: string; instructions: string; review?: boolean; candidateId?: string }
   | { type: 'select'; pageId: string; regionId?: string }
@@ -76,7 +79,7 @@ export type StudioImageRegionContext = {
 };
 export type StudioTextRegionContext = {
   kind: 'text'; id: string; name: string; rect: RegionRect; slot: number; role?: 'author';
-  text: string; style?: PageTextOverride;
+  text: string; style?: PageTextOverride; auto_height?: boolean; legacy_layout?: true;
 };
 export type StudioRegionContext = StudioImageRegionContext | StudioTextRegionContext;
 
@@ -89,6 +92,7 @@ export interface StudioPageContext {
   scene: string;
   hasImage: boolean;
   printOnly: boolean;
+  hideText?: boolean;
   editable: boolean;
   isBackCover: boolean;
   textStyle?: Omit<StoryTextLayer, 'id' | 'text'>;
@@ -206,6 +210,7 @@ export interface StudioToolRegistration {
 
 export interface StudioDockProps {
   workspaceId: string;
+  assets: WorkspaceAssets;
   project: ProjectState;
   getProjectSnapshot: () => ProjectInfo | null;
   language: string;
@@ -262,6 +267,12 @@ const textStyleFields = [...typographyFields, 'offsetX', 'offsetY', 'color', 'al
   'strength', 'maxWidth', 'outlineStrength', 'haloStrength', 'backdropTint', 'backdropFeather'] as const;
 
 export function isStudioPageEditScopeAllowed(action: StudioPageEdit, role?: StudioPageContext['role']): boolean {
+  if (action.clearContent !== undefined) {
+    return (action.clearContent === 'artwork' || action.clearContent === 'all')
+      && Object.keys(action).every(key => ['type', 'pageId', 'clearContent'].includes(key));
+  }
+  if (action.hideText !== undefined && (typeof action.hideText !== 'boolean'
+      || action.textLayer === 'author' || action.typographyScope === 'bodyDefault')) return false;
   const hasImagePatch = imagePatchFields.some(field => action[field] !== undefined);
   if (action.resetImage && hasImagePatch) return false;
   if (action.typographyScope === 'bodyDefault' && (action.textLayer === 'author'
@@ -397,6 +408,8 @@ export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
     action: required(action => ['create', 'update', 'remove'].includes(action as string)),
     name: optional(regionName), rect: optional(value => regionRectPatch(value)), language_rect: optional(value => regionRectPatch(value)),
     clear_language_rect: optional(value => value === true),
+    auto_height: optional(value => typeof value === 'boolean'),
+    clear_artwork: optional(value => value === true),
     scene: optional(isStudioSceneText), fit: optional(value => value === 'cover' || value === 'contain'),
     adjustments: optional(value => readFields(value, adjustmentsFields) && Object.keys(value as object).length > 0),
     text: optional(pageText), style: optional(value => readFields(value, regionStyleFields) && Object.keys(value as object).length > 0),
@@ -404,11 +417,12 @@ export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
   })) return false;
   const edit = value as PageRegionEdit;
   const keys = Object.keys(edit);
+  if (edit.clear_artwork) return edit.kind === 'image' && edit.action === 'update' && keys.length === 4;
   if (edit.action === 'remove') return keys.length === 3;
   if (edit.action === 'create' && (!edit.name || !regionRectPatch(edit.rect, true))) return false;
   if (edit.action === 'update' && (keys.length === 3 || edit.role !== undefined || edit.slot !== undefined)) return false;
   if (edit.language_rect !== undefined && edit.clear_language_rect) return false;
-  if (edit.kind === 'image') return !keys.some(key => ['language_rect', 'clear_language_rect', 'text', 'style', 'role', 'slot'].includes(key));
+  if (edit.kind === 'image') return !keys.some(key => ['language_rect', 'clear_language_rect', 'auto_height', 'text', 'style', 'role', 'slot'].includes(key));
   return !keys.some(key => ['scene', 'fit', 'adjustments'].includes(key))
     && (edit.role === 'author' ? edit.slot === undefined || edit.slot === 0 : edit.slot !== 0)
     && (edit.style?.font_size === undefined || edit.role === 'author' || edit.action === 'update' || edit.style.font_size >= 12);
@@ -424,6 +438,8 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
   },
   edit: {
     pageId: required(isStoryboardPageId), text: optional(pageText), scene: optional(isStudioSceneText),
+    clearContent: optional(value => value === 'artwork' || value === 'all'),
+    hideText: optional(value => typeof value === 'boolean'),
     textLayer: optional(value => value === 'main' || value === 'author'),
     typographyScope: optional(value => value === 'page' || value === 'bodyDefault'),
     fontFamily: optional(isStudioFontFamilyName), fontSize: optional(boundedNumber(8, 100)),
@@ -461,7 +477,7 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
       && new Set(value.map(edit => edit.pageId)).size === value.length),
   },
   editCharacter: { characterId: required(isStoryboardPageId), description: required(boundedText(MAX_CHARACTER_DESCRIPTION_LENGTH)) },
-  layout: { pageId: required(isStoryboardPageId), preset: required(isPageLayoutPreset) },
+  layout: { pageId: required(isStoryboardPageId), preset: required(isPageLayoutPreset), keepImageRegionId: optional(isStudioRegionId) },
   regions: { pageId: required(isStoryboardPageId), edits: required(value => Array.isArray(value) && value.length > 0
     && value.length <= 64 && Array.from(value).every(isStudioRegionEdit)) },
   illustrate: { pageId: required(isStoryboardPageId), instructions: required(boundedText(8_000)),
@@ -492,6 +508,9 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
     if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork')) throw new Error('STUDIO_LOCAL_ACTION_ONLY');
     if (!readFields(fields, actionFields[type as StudioActionType])) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     if (type === 'edit' && !isStudioPageEditScopeAllowed(action as unknown as StudioPageEdit)) {
+      throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
+    }
+    if (type === 'layout' && fields.keepImageRegionId !== undefined && fields.preset !== 'single') {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     }
     if (type === 'editScript' && Array.isArray(fields.edits) && !fields.edits.length

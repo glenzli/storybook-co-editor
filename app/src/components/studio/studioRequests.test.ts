@@ -147,6 +147,21 @@ describe('Studio chat result routing', () => {
   const roleEdit = { type: 'editCharacter', characterId: mao.id, description: 'Yellow scarf' };
   const plan = { action: 'scene', scene: 'A red scarf', reply: null };
 
+  it('retains valid per-turn usage without letting malformed optional telemetry block legal actions', () => {
+    const edit = { type: 'edit', pageId: page.id, text: 'A quiet dawn.' };
+    const result = readStudioChatResult({ ...reply, target: page, actions: [edit], usage: {
+      inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 0, outputTokens: 30, reasoningOutputTokens: '10', totalTokens: 130,
+    } }, context, page);
+    expect(result?.actions).toEqual([edit]);
+    expect(result?.usage).toEqual({ inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 0, outputTokens: 30, totalTokens: 130 });
+    for (const usage of [undefined, null, [], { inputTokens: -1, totalTokens: Number.NaN }]) {
+      const partial = readStudioChatResult({ ...reply, target: page, actions: [edit], usage }, context, page);
+      expect(partial?.actions).toEqual([edit]);
+      expect(partial?.usage).toBeUndefined();
+    }
+    expect(readStudioChatResult({ ...reply, actions: [{ ...edit, pageId: 'missing' }], usage: { totalTokens: 40 } }, context)).toBeNull();
+  });
+
   it('admits pinned title edits and illustrated title targets with legacy print-only flags while preserving body-only style references', () => {
     const title = { kind: 'page' as const, id: 'title-page' };
     const titled: StudioContext = { ...context, pages: [

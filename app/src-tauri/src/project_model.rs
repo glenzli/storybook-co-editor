@@ -132,6 +132,8 @@ fn is_false(value: &bool) -> bool {
 pub struct PageSettings {
     #[serde(default, skip_serializing_if = "is_false")]
     pub print_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_text: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -411,6 +413,24 @@ impl ProjectState {
         self.print_settings.has_back_cover
             && page_index > 0
             && self.visible_images.len().checked_sub(1) == Some(page_index)
+    }
+
+    pub(crate) fn is_page_text_hidden(&self, page_index: usize) -> bool {
+        self.page_settings
+            .get(&page_index.to_string())
+            .is_some_and(|settings| settings.hide_text)
+    }
+
+    pub(crate) fn set_page_text_hidden(&mut self, page_index: usize, hidden: bool) {
+        let key = page_index.to_string();
+        if hidden {
+            self.page_settings.entry(key).or_default().hide_text = true;
+        } else if let Some(settings) = self.page_settings.get_mut(&key) {
+            settings.hide_text = false;
+            if !settings.print_only {
+                self.page_settings.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn new_storybook(options: Option<NewStorybookOptions>) -> Result<Self, String> {
@@ -704,6 +724,34 @@ mod tests {
     }
 
     #[test]
+    fn page_text_visibility_round_trips_legacy_project_storage_independent_of_print_only() {
+        use crate::project_storage::{load_state, save_state};
+        use crate::storyboard_jobs::TaskDirectory;
+        let mut source: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/project-v2.json")).unwrap();
+        source["page_settings"] =
+            json!({"0":{"print_only":true,"hide_text":true},"1":{"hide_text":true}});
+        let state: ProjectState = serde_json::from_value(source).unwrap();
+        assert_eq!(state.schema_version, Some(ProjectSchemaVersion::Legacy(2)));
+        assert!(state.is_page_text_hidden(0) && state.is_page_text_hidden(1));
+        assert!(!state.is_page_text_hidden(2));
+        let directory = TaskDirectory::create().unwrap();
+        save_state(directory.path(), &state).unwrap();
+        let mut reloaded = load_state(directory.path()).unwrap();
+        assert!(reloaded.page_settings["0"].print_only && reloaded.is_page_text_hidden(0));
+        assert_eq!(reloaded.global_script, state.global_script);
+        reloaded.set_page_text_hidden(0, false);
+        reloaded.set_page_text_hidden(1, false);
+        assert!(reloaded.page_settings["0"].print_only);
+        assert!(!reloaded.page_settings.contains_key("1"));
+        let serialized = serde_json::to_value(reloaded).unwrap();
+        assert_eq!(
+            serialized["page_settings"],
+            json!({"0":{"print_only":true}})
+        );
+    }
+
+    #[test]
     fn back_cover_is_derived_only_from_the_print_setting_and_last_visible_page() {
         let mut state = ProjectState::default();
         state.print_settings.has_back_cover = true;
@@ -714,9 +762,13 @@ mod tests {
             "body.png".to_owned(),
             "blank://generated-pagination-last".to_owned(),
         ]);
-        state
-            .page_settings
-            .insert("2".to_owned(), super::PageSettings { print_only: true });
+        state.page_settings.insert(
+            "2".to_owned(),
+            super::PageSettings {
+                print_only: true,
+                ..Default::default()
+            },
+        );
         assert!(!state.is_back_cover(0));
         assert!(!state.is_back_cover(1));
         assert!(state.is_back_cover(2));

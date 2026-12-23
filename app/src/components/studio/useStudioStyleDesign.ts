@@ -7,7 +7,7 @@ import type { ProjectInfo } from '../../project/model';
 import { getStoryboard, isStoryboardReferenceFilename } from '../../project/storyboard';
 import { isStudioGeneratedImageFilename, isStudioImageFilename, MAX_STUDIO_REFERENCES,
   type StudioAction, type StudioContext, type StudioDockProps } from '../../storyboard/contract';
-import type { StudioModelSelection } from './studioModels';
+import { codexModelParams, type CodexStudioSelection } from './studioModels';
 import { sameStudioRevision, type StudioStyleDesign, type StudioStyleReferences } from './studioRequests';
 
 interface StyleDesignTarget {
@@ -100,7 +100,7 @@ export async function applyStudioStyleReferences(
 
 export async function drawStudioStyleDesign(
   getProps: () => StudioDockProps, project: ProjectInfo, context: StudioContext, design: StudioStyleDesign,
-  selection: StudioModelSelection, requestId: string, stillActive: () => boolean,
+  selection: CodexStudioSelection, requestId: string, stillActive: () => boolean,
 ): Promise<StyleDesignCandidate | null> {
   const board = getStoryboard(project.state);
   const target = {
@@ -113,7 +113,7 @@ export async function drawStudioStyleDesign(
   requireCurrentRevision(getProps, context);
   const result = await invoke<unknown>('storyboard_generate_style_reference', {
     request: {
-      workspaceId: context.workspaceId, requestId, ...selection, expectedLastModified: context.lastModified, language: context.language,
+      workspaceId: context.workspaceId, requestId, ...codexModelParams(selection), expectedLastModified: context.lastModified, language: context.language,
       style: target.style, description: design.description, instructions: design.instructions,
       references: target.references.filter(isStoryboardReferenceFilename).slice(0, MAX_STUDIO_REFERENCES),
       attachments: design.references.attachmentFilenames, pageIds: design.references.pageIds,

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
 import { isProjectRecord, sameProjectContent, sameProjectValue } from '../../project/history';
@@ -16,13 +17,15 @@ import { buildStudioContext } from '../../storyboard/preview';
 import { prepareStudioStyleActions } from '../../storyboard/studioStyleActions';
 import { drawStudioCharacterDesign, readStudioCharacterDesign, type StudioCharacterDesignCandidate } from './studioCharacterDesign';
 import { applyStudioCharacterExtraction, type CharacterExtractionSummary } from './studioCharacterExtraction';
-import type { StudioModelSelection } from './studioModels';
+import { studioModelName, type CodexStudioSelection, type StudioModelSelection } from './studioModels';
 import { canPaginateStudio, MAX_CLARIFICATION_ANSWER_LENGTH, readStudioChatResult,
   sameStudioRevision, splitStudioChatActions, type IllustrationRequest, type PageFeedbackMode, type Pagination,
   type StudioChatResult, type StudioClarification, type StudioClarificationChoice } from './studioRequests';
 import type { useIllustrationQueue } from './useIllustrationQueue';
+import { readStudioUsage, type StudioTokenUsage } from './studioUsage';
 import { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import { applyStudioStyleReferences, drawStudioStyleDesign, useStudioStyleDesign } from './useStudioStyleDesign';
+import { CONVERSATION_STORAGE_ERROR, StudioConversationArchive, type RestoredStudioConversation } from './studioConversationArchive';
 
 export type { StudioClarification, StudioClarificationOption, StudioClarificationChoice } from './studioRequests';
 
@@ -36,7 +39,7 @@ interface PageFeedbackOptions {
   candidateImage?: string;
   isCandidateCurrent?: () => boolean;
   stageIllustration: (preparedScene: string | undefined, pageId: string, attachments?: string[], instructionOverride?: string,
-    originRequestId?: string) => boolean;
+    originRequestId?: string, imageSelection?: CodexStudioSelection) => boolean;
 }
 
 export interface StudioIntent {
@@ -53,6 +56,10 @@ export interface StudioTurn {
   id: string;
   startedAt: number;
   intent: StudioIntent;
+  selection?: StudioModelSelection;
+  imageSelection?: CodexStudioSelection;
+  modelLabel?: string;
+  usage?: StudioTokenUsage;
   external?: boolean;
   workspaceId?: string;
   requestRevision?: string;
@@ -71,9 +78,25 @@ export interface StudioTurn {
   error?: string;
   enqueued?: number;
   illustrationPageId?: string;
+  illustrationOutcome?: StudioIllustrationOutcome;
   characterExtraction?: CharacterExtractionSummary;
   characterDesign?: { name: string; decision?: 'adopted' | 'discarded' };
   styleDesign?: { decision?: 'adopted' | 'discarded' };
+  paginationDecision?: 'adopted' | 'discarded';
+  archiveInterrupted?: boolean;
+  restored?: boolean;
+  retryRestricted?: boolean;
+  unavailableAttachments?: string[];
+}
+
+export interface StudioIllustrationOutcome {
+  status: 'queued' | 'review' | 'applied' | 'declined' | 'failed';
+  queued: number;
+  review: number;
+  applied: number;
+  declined: number;
+  failed: number;
+  error?: string;
 }
 
 export type StudioChatPhase = 'responding' | 'extracting' | 'drawing-character' | 'drawing-style' | 'applying-formatting' | null;
@@ -92,6 +115,7 @@ export interface StudioPaginationProposal {
   accompanying: StudioAction[];
   source?: string;
   turnId?: string;
+  imageSelection?: CodexStudioSelection;
 }
 
 interface StudioSendOutcome {
@@ -105,7 +129,7 @@ interface StudioResultExecution extends StudioSendOutcome {
   review?: StudioToolReceipt['review'];
 }
 
-interface EditorExecutionReceipt {
+export interface EditorExecutionReceipt {
   threadId: string;
   requestId: string;
   status: StudioToolReceipt['status'] | 'failed' | 'stopped' | 'declined';
@@ -124,6 +148,7 @@ interface ActiveStudioRequest {
   id: string;
   sent: boolean;
   dispatched?: boolean;
+  finished?: boolean;
   external?: boolean;
   signal?: AbortSignal;
   expiresAt?: number;
@@ -138,11 +163,14 @@ interface PendingClarification {
   project: ProjectInfo;
 }
 
+const noArchive = () => null;
+const noArchiveSubscription = () => () => {};
+
 function requireCurrentChatContext(live: StudioDockProps, context: StudioContext, stale: string, requireConnection = true) {
   const project = live.getProjectSnapshot();
-  if (project?.workspace_id !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
+  if (project?.workspace_id !== context.workspaceId || live.assets.workspaceId !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
   const current = live.context();
-  if ((requireConnection && (!live.enabled || !live.available)) || !sameStudioRevision(context, current)
+  if ((requireConnection && !live.enabled) || !sameStudioRevision(context, current)
       || context.lastModified !== project.state.last_modified) throw new Error(stale);
   return { current, project };
 }
@@ -150,12 +178,21 @@ function requireCurrentChatContext(live: StudioDockProps, context: StudioContext
 export function useStudioChat(
   getProps: () => StudioDockProps,
   selection: StudioModelSelection,
-  connected: boolean,
-  enqueue: (requests: IllustrationRequest[], selection: StudioModelSelection) => number,
+  enabled: boolean,
+  enqueue: (requests: IllustrationRequest[], selection: CodexStudioSelection) => number,
   queueTools?: StudioQueueTools,
+  persistence?: { workspaceId: string; illustrationRevision?: string },
 ) {
   const { t } = useTranslation();
   const [turns, setTurns] = useState<StudioTurn[]>([]);
+  const liveTurns = useRef<StudioTurn[]>([]);
+  const replaceTurns = useCallback((next: StudioTurn[]) => {
+    liveTurns.current = next;
+    setTurns(next);
+  }, []);
+  const [archive] = useState(() => persistence ? new StudioConversationArchive(persistence.workspaceId) : null);
+  const archiveState = useSyncExternalStore(archive?.subscribe ?? noArchiveSubscription,
+    archive?.getSnapshot ?? noArchive, archive?.getSnapshot ?? noArchive);
   const [phase, setPhase] = useState<StudioChatPhase>(null);
   const [proposal, setProposal] = useState<StudioPaginationProposal | null>(null);
   const liveProposal = useRef<StudioPaginationProposal | null>(null);
@@ -165,13 +202,16 @@ export function useStudioChat(
   }, []);
   const [proposalError, setProposalError] = useState('');
   const thread = useRef<{ workspaceId: string; id: string } | null>(null);
+  const releasedThread = useRef<string | null>(null);
   const previousExecution = useRef<EditorExecutionReceipt | null>(null);
   const active = useRef<ActiveStudioRequest | null>(null);
   const pendingClarification = useRef<PendingClarification | null>(null);
+  const persistLatest = useRef<() => void>(() => {});
 
   const updateTurn = useCallback((id: string, updates: Partial<StudioTurn>) => {
-    setTurns(current => current.map(turn => turn.id === id ? { ...turn, ...updates } : turn));
-  }, []);
+    replaceTurns(liveTurns.current.map(turn => turn.id === id ? { ...turn, ...updates } : turn));
+    persistLatest.current();
+  }, [replaceTurns]);
 
   const recordDecision = useCallback((id: string, decision: 'adopted' | 'discarded') => {
     const previous = previousExecution.current;
@@ -183,10 +223,17 @@ export function useStudioChat(
     }
   }, [getProps]);
 
-  const recordCharacterDecision = useCallback(({ id, name }: StudioCharacterDesignCandidate, decision: 'adopted' | 'discarded') => {
+  const recordCharacterDecision = useCallback(({ id, name, target }: StudioCharacterDesignCandidate, decision: 'adopted' | 'discarded') => {
     recordDecision(id, decision);
-    updateTurn(id, { status: decision === 'adopted' ? 'applied' : 'replied', characterDesign: { name, decision } });
-  }, [recordDecision, updateTurn]);
+    const project = getProps().getProjectSnapshot();
+    const cards = decision === 'adopted' && project?.workspace_id === target.workspaceId
+      ? getStoryboard(project.state).characters.filter(card => target.original ? card.id === target.original.id : card.name === target.design.name)
+      : [];
+    const adoptedTarget = cards.length === 1 ? { kind: 'character' as const, id: cards[0].id } : undefined;
+    if (adoptedTarget && previousExecution.current?.requestId === id) previousExecution.current = { ...previousExecution.current, target: adoptedTarget };
+    updateTurn(id, { status: decision === 'adopted' ? 'applied' : 'replied', characterDesign: { name, decision },
+      ...(adoptedTarget && { target: adoptedTarget, revealTarget: adoptedTarget }) });
+  }, [getProps, recordDecision, updateTurn]);
   const { stage: stageCharacterDesign, ...characterDesign } = useStudioCharacterDesign(getProps, recordCharacterDecision);
   const recordStyleDecision = useCallback((id: string, decision: 'adopted' | 'discarded') => {
     recordDecision(id, decision);
@@ -194,14 +241,14 @@ export function useStudioChat(
   }, [recordDecision, updateTurn]);
   const { stage: stageStyleDesign, ...styleDesign } = useStudioStyleDesign(getProps, recordStyleDecision);
 
-  const newConversation = () => {
+  const resetTransientConversation = () => {
     if (active.current || liveProposal.current || characterDesign.hasCandidates() || styleDesign.hasCandidates()) return false;
     const previous = thread.current;
     thread.current = null;
     previousExecution.current = null;
     if (previous) void invoke('close_storyboard_chat', { workspaceId: previous.workspaceId, threadId: previous.id }).catch(() => {});
     pendingClarification.current = null;
-    setTurns([]);
+    replaceTurns([]);
     setProposalError('');
     return true;
   };
@@ -216,26 +263,29 @@ export function useStudioChat(
   }, []);
 
   const stop = useCallback(() => {
+    if (active.current?.finished) return;
     const request = stopRequest();
     if (!request) return;
     setPhase(null);
-    updateTurn(request.id, { status: 'stopped' });
     const currentThread = thread.current;
     const snapshot = getProps().getProjectSnapshot();
     if (!request.external && currentThread && snapshot?.workspace_id === currentThread.workspaceId && request.dispatched) {
       previousExecution.current = { threadId: currentThread.id, requestId: request.id, status: 'stopped', projectRevision: snapshot.state.last_modified,
         changed: false, queued: 0 };
     }
+    updateTurn(request.id, { status: 'stopped' });
   }, [getProps, stopRequest, updateTurn]);
 
   useEffect(() => () => {
     stopRequest();
     const previous = thread.current;
-    if (previous) void invoke('close_storyboard_chat', { workspaceId: previous.workspaceId, threadId: previous.id }).catch(() => {});
+    if (previous && releasedThread.current !== previous.id) {
+      void invoke('close_storyboard_chat', { workspaceId: previous.workspaceId, threadId: previous.id }).catch(() => {});
+    }
   }, [stopRequest]);
   useEffect(() => {
-    if (!connected && (!active.current?.external || active.current.sent)) stop();
-  }, [connected, stop]);
+    if (!enabled && (!active.current?.external || active.current.sent)) stop();
+  }, [enabled, stop]);
 
   const getPendingCandidates = useCallback((): StudioPendingCandidates => {
     const live = getProps();
@@ -259,7 +309,7 @@ export function useStudioChat(
     };
   }, [characterDesign, getProps, queueTools, styleDesign]);
 
-  const executionReceipt = useCallback((threadId: string | undefined) => {
+  const executionReceipt = useCallback((threadId: string | undefined): EditorExecutionReceipt | undefined => {
     const previous = previousExecution.current;
     if (!threadId || previous?.threadId !== threadId) return undefined;
     const jobs = queueTools?.getJobOutcomes?.(previous.requestId);
@@ -282,6 +332,105 @@ export function useStudioChat(
       review: status === 'review' ? { kind: 'page', id: job.id } : undefined, ...(job.error && { error: job.error.slice(0, 1000) }) };
   }, [getProps, queueTools]);
 
+  const persistConversation = useCallback(() => {
+    if (!archive || thread.current?.workspaceId !== archive.workspaceId || thread.current.id !== archive.getSnapshot().summary?.id) return;
+    const updated = liveTurns.current.map(turn => {
+      if (!turn.enqueued || turn.restored) return turn;
+      const job = queueTools?.getJobOutcome(turn.id);
+      const jobs = queueTools?.getJobOutcomes?.(turn.id) ?? (job ? [job] : []);
+      if (!jobs.length) return turn;
+      const queued = jobs.filter(job => ['queued', 'drawing', 'applying'].includes(job.status)).length;
+      const review = jobs.filter(job => job.status === 'review').length;
+      const applied = jobs.filter(job => job.status === 'applied').length;
+      const declined = jobs.filter(job => job.status === 'kept').length;
+      const failed = jobs.filter(job => job.status === 'failed').length;
+      const outcome: StudioIllustrationOutcome = { status: queued ? 'queued' : review ? 'review' : failed ? 'failed' : applied ? 'applied' : 'declined',
+        queued, review, applied, declined, failed, error: jobs.find(job => job.status === 'failed')?.error };
+      return sameProjectValue(turn.illustrationOutcome, outcome) ? turn : { ...turn, illustrationOutcome: outcome };
+    });
+    if (updated.some((turn, index) => turn !== liveTurns.current[index])) replaceTurns(updated);
+    archive.stage(liveTurns.current, executionReceipt(thread.current.id) ?? null);
+  }, [archive, executionReceipt, queueTools, replaceTurns]);
+  useLayoutEffect(() => { persistLatest.current = persistConversation; }, [persistConversation]);
+  useEffect(() => { persistConversation(); }, [persistConversation, persistence?.illustrationRevision]);
+
+  const releaseNativeThread = useCallback(async () => {
+    const previous = thread.current;
+    if (!previous || releasedThread.current === previous.id) return;
+    await invoke('close_storyboard_chat', { workspaceId: previous.workspaceId, threadId: previous.id });
+    releasedThread.current = previous.id;
+  }, []);
+
+  const restoreConversation = useCallback((conversation: RestoredStudioConversation) => {
+    if (!archive || getProps().getProjectSnapshot()?.workspace_id !== archive.workspaceId) throw new Error('PROJECT_CHANGED');
+    thread.current = { workspaceId: archive.workspaceId, id: conversation.summary.id };
+    releasedThread.current = null;
+    pendingClarification.current = null;
+    previousExecution.current = conversation.receipt;
+    assignProposal(null);
+    setProposalError('');
+    replaceTurns(conversation.turns);
+  }, [archive, assignProposal, getProps, replaceTurns]);
+
+  const openInitialConversation = useCallback(() => archive?.activate({ kind: 'initial' }, getProps().language,
+    async () => true, restoreConversation), [archive, getProps, restoreConversation]);
+
+  useEffect(() => {
+    if (archive && !archive.getSnapshot().summary && !archive.getSnapshot().loadError) void openInitialConversation();
+  }, [archive, openInitialConversation]);
+
+  useEffect(() => {
+    if (!archive) return;
+    let disposed = false;
+    const unlisten = listen<{ workspaceId: string; warning: string | null }>('storybook-conversation-warning', ({ payload }) => {
+      if (!disposed && payload.workspaceId === archive.workspaceId) archive.setWarning(payload.warning);
+    });
+    return () => { disposed = true; void unlisten.then(stop => stop()).catch(() => {}); };
+  }, [archive]);
+
+  const prepareConversationSwitch = async () => {
+    if (active.current || liveProposal.current || characterDesign.hasCandidates() || styleDesign.hasCandidates()
+      || queueTools?.getPendingJobs().some(job => ['queued', 'drawing', 'applying', 'review'].includes(job.status))) return false;
+    persistLatest.current();
+    if (archive && !(await archive.flush())) return false;
+    await releaseNativeThread();
+    return true;
+  };
+
+  const newConversation = () => archive
+    ? archive.activate({ kind: 'create' }, getProps().language, prepareConversationSwitch, restoreConversation)
+    : resetTransientConversation();
+
+  const openConversation = (id: string) => archive && archive.getSnapshot().summary?.id !== id
+    ? archive.activate({ kind: 'open', id }, getProps().language, prepareConversationSwitch, restoreConversation)
+    : Promise.resolve(false);
+
+  const retryArchive = () => {
+    if (!archive) return Promise.resolve(false);
+    if (archive.getSnapshot().saveError) return archive.flush();
+    if (archive.getSnapshot().loadError) return archive.retryActivation(getProps().language, prepareConversationSwitch, restoreConversation);
+    if (archive.getSnapshot().migrationWarning) return archive.retryMigration();
+    if (!archive.getSnapshot().summary) return openInitialConversation() ?? Promise.resolve(false);
+    return Promise.resolve(true);
+  };
+
+  const prepareWorkspaceChange = useCallback(async (mode: 'switch' | 'save-as') => {
+    if (!archive) return () => {};
+    archive.setLeaving(true);
+    const release = () => archive.setLeaving(false);
+    try {
+      await archive.waitForActivation();
+      if (mode === 'switch') stop();
+      persistLatest.current();
+      if (!(await archive.flush()) && mode === 'switch') throw new Error(archive.getSnapshot().saveError ?? CONVERSATION_STORAGE_ERROR);
+      if (mode === 'switch') await releaseNativeThread();
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }, [archive, releaseNativeThread, stop]);
+
   const recordExecution = useCallback((request: ActiveStudioRequest, threadId: string, context: StudioContext,
     execution: StudioResultExecution) => {
     const snapshot = getProps().getProjectSnapshot();
@@ -291,7 +440,7 @@ export function useStudioChat(
       queued: execution.updates.enqueued ?? 0, target: execution.updates.target, review: execution.review };
   }, [getProps]);
 
-  const apply = useCallback((actions: StudioAction[], context: StudioContext, chosen: StudioModelSelection,
+  const apply = useCallback((actions: StudioAction[], context: StudioContext, chosen: CodexStudioSelection,
     source?: string, stillActive: () => boolean = () => true, attachments?: string[], request?: ActiveStudioRequest,
     feedback?: PageFeedbackOptions) => {
     const live = getProps();
@@ -302,6 +451,7 @@ export function useStudioChat(
     if (!planned) throw new Error(t(actions.some(action => action.type === 'illustrate' && action.regionId)
       ? 'studio.generationRegionLimit' : 'studio.singlePageIllustration'));
     const { edits } = planned;
+    if (planned.requests.length && (!live.enabled || !live.models.canUse(chosen))) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
     const requests = planned.requests.map(drawing => {
       const draft = feedback?.draftScene && drawing.regionId !== undefined && drawing.regionId === feedback.regionId
         && drawing.pageId === feedback.pageId && getStudioImageRegion(context, drawing.pageId, drawing.regionId)?.scene === feedback.draftScene.base
@@ -351,7 +501,7 @@ export function useStudioChat(
   }, [enqueue, getProps, queueTools, t]);
 
   const executeResult = useCallback(async (result: StudioChatResult, context: StudioContext, project: ProjectInfo,
-    intent: StudioIntent, chosen: StudioModelSelection, request: ActiveStudioRequest, currentCandidate: () => boolean): Promise<StudioResultExecution | undefined> => {
+    intent: StudioIntent, chosen: CodexStudioSelection, request: ActiveStudioRequest, currentCandidate: () => boolean): Promise<StudioResultExecution | undefined> => {
     const live = getProps();
     const pageFeedback = intent.pageFeedback;
     const stillActive = () => active.current === request && !request.signal?.aborted
@@ -377,7 +527,7 @@ export function useStudioChat(
     const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external);
     const needsGenerator = Boolean(result.characterDesign || result.styleDesign || illustration
       || result.pageFeedback?.plan.action === 'illustration' || result.pageFeedback?.plan.action === 'refine');
-    if (needsGenerator && (!live.enabled || !live.available || !chosen.model)) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
+    if (needsGenerator && (!live.enabled || !live.models.canUse(chosen))) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
     if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
     if (result.clarification || targetChoices?.length) {
       return finish({ status: 'clarify', reply: result.clarification?.question ?? result.pageFeedback?.plan.reply ?? result.reply });
@@ -434,7 +584,7 @@ export function useStudioChat(
       if (plan.action === 'illustration' || plan.action === 'refine') {
         const scene = plan.action === 'illustration' ? plan.scene : undefined;
         const staged = queueTools
-          ? pageFeedback?.stageIllustration(scene, pageId, intent.attachments?.slice(), undefined, request.id)
+          ? pageFeedback?.stageIllustration(scene, pageId, intent.attachments?.slice(), undefined, request.id, chosen)
           : intent.attachments?.length ? pageFeedback?.stageIllustration(scene, pageId, [...intent.attachments])
             : pageFeedback?.stageIllustration(scene, pageId);
         if (!staged) throw new Error(t('studio.noJobsAdded'));
@@ -484,7 +634,7 @@ export function useStudioChat(
       if (!canPaginateStudio(latest.project.state, context)) throw new Error(t('studio.paginationBlocked'));
       assignProposal({
         context, action: pagination, accompanying: actions.filter(action => action !== pagination),
-        source: intent.source, turnId: request.id,
+        source: intent.source, turnId: request.id, imageSelection: chosen,
       });
       return finish({ reply: result.reply, status: 'review' }, 'proposal');
     }
@@ -496,7 +646,7 @@ export function useStudioChat(
       const controller = new AbortController();
       request.formatting = controller;
       try {
-        const prepared = prepareStudioStyleActions(latest.project.state, context.language, actions, {
+        const prepared = prepareStudioStyleActions(latest.project.state, context.language, actions, live.assets.image, {
           allowRepagination: true, systemFonts: live.systemFonts, signal: controller.signal,
           deadlineMs: request.expiresAt === undefined ? undefined : Math.max(0, request.expiresAt - Date.now()),
         });
@@ -525,14 +675,20 @@ export function useStudioChat(
 
   const send = useCallback(async (input: StudioIntent, retryOf?: StudioTurn, onStarted?: () => void,
     continuation?: PendingClarification): Promise<StudioSendOutcome | undefined> => {
-    if (!selection.model || !connected || input.message.includes('\0') || active.current) return;
+    if (!enabled || input.message.includes('\0') || active.current || archive && !archive.canChat) return;
+    if (retryOf?.archiveInterrupted || retryOf?.restored && (retryOf.retryRestricted || retryOf.unavailableAttachments?.length)) return;
     if (continuation && pendingClarification.current !== continuation) return;
     const start = getProps();
+    const chosen = { ...(retryOf?.selection ?? selection) };
+    const imageSelection = { ...(retryOf?.imageSelection?.model ? retryOf.imageSelection : start.models.codexSelection) };
+    if (!start.enabled || !start.models.canUse(chosen)) {
+      if (retryOf) updateTurn(retryOf.id, { error: t('studio.retryModelUnavailable', { model: retryOf.modelLabel ?? chosen.model }) });
+      return;
+    }
     const rejectStaleContinuation = () => {
       if (retryOf) updateTurn(retryOf.id, { error: t('studio.staleChat') });
       return undefined;
     };
-    if (!start.enabled || !start.available) return rejectStaleContinuation();
     const project = start.getProjectSnapshot();
     let current: StudioContext;
     try {
@@ -589,7 +745,6 @@ export function useStudioChat(
     }
     const context = { ...current, selectedPageId, selectedRegionId };
     const page = context.pages.find(page => page.id === context.selectedPageId);
-    const chosen = { ...selection };
     const mustRefreshFeedback = Boolean(retryOf && (!continuation || !sameStudioRevision(continuation.context, current)
       || ((input.pageFeedback?.candidateImage || input.pageFeedback?.candidateId) && !input.pageFeedback.isCandidateCurrent?.())));
     let pageFeedback = input.pageFeedback && { ...input.pageFeedback,
@@ -618,7 +773,7 @@ export function useStudioChat(
         ...(base && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => findBase()?.id === base.id }),
         stageIllustration: (scene, id, refs, instructionOverride, originRequestId) => queueTools.refine(
           id, instructionOverride ?? input.message, base?.page.id === id ? base : undefined, scene, refs ?? attachments,
-          { originRequestId, selection: chosen, ...(regionId !== undefined && { regionId }) },
+          { originRequestId, selection: imageSelection, ...(regionId !== undefined && { regionId }) },
         ),
       };
     }
@@ -643,7 +798,8 @@ export function useStudioChat(
     }
     const intent = { ...input, pageFeedback, ...(attachments && { attachments: [...attachments] }),
       ...(input.proposal && { proposal: structuredClone(input.proposal) }) };
-    const threadId = thread.current?.workspaceId === context.workspaceId ? thread.current.id : undefined;
+    const threadId = archive?.getSnapshot().summary?.id ?? (thread.current?.workspaceId === context.workspaceId ? thread.current.id : undefined);
+    if (archive && (!threadId || thread.current?.id !== threadId || context.workspaceId !== archive.workspaceId)) return;
     const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false };
     let nativeThreadId = threadId;
     active.current = request;
@@ -651,16 +807,20 @@ export function useStudioChat(
     if (continuation) updateTurn(continuation.turn.id, { clarificationAnswered: true, error: undefined });
     setProposalError('');
     const startedTurn: StudioTurn = {
-      id: request.id, startedAt: performance.now(), intent, target: intent.target,
+      id: request.id, startedAt: performance.now(), intent, target: intent.target, selection: chosen, imageSelection,
+      modelLabel: retryOf?.modelLabel ?? studioModelName(start.models.catalog, chosen, true),
       workspaceId: context.workspaceId, requestRevision: context.lastModified,
       requestPageId: context.selectedPageId, requestRegionId: context.selectedRegionId, pageId: context.selectedPageId,
       page: page && { role: page.role, number: page.number, isBackCover: page.isBackCover }, language: context.language, status: 'pending',
     };
-    setTurns(turns => [...turns, startedTurn]);
+    replaceTurns([...liveTurns.current, startedTurn]);
+    persistLatest.current();
     setPhase('responding');
 
     try {
       onStarted?.();
+      if (archive && !(await archive.flush())) throw new Error(archive.getSnapshot().saveError ?? CONVERSATION_STORAGE_ERROR);
+      if (active.current !== request) return;
       // The model may need the artwork of any page in this revision, including a page that
       // was not selected when the conversation started.
       await getProps().prepareGeneration(context.workspaceId, context.lastModified);
@@ -669,12 +829,14 @@ export function useStudioChat(
       if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
       request.dispatched = true;
       request.sent = true;
+      releasedThread.current = null;
       const rawResult = await invoke<unknown>('storyboard_chat', {
         workspaceId: context.workspaceId,
         requestId: request.id,
         threadId,
         model: chosen.model,
         effort: chosen.effort,
+        ...(chosen.provider === 'agy' && { provider: 'agy' }),
         message: intent.message,
         context: { ...context, pendingCandidates: getPendingCandidates(), ...(intent.proposal && { draftStoryboard: intent.proposal }) },
         executionReceipt: executionReceipt(threadId),
@@ -694,50 +856,61 @@ export function useStudioChat(
       request.sent = false;
       if (isProjectRecord(rawResult) && typeof rawResult.threadId === 'string' && rawResult.threadId.trim()
           && getProps().getProjectSnapshot()?.workspace_id === context.workspaceId) {
+        if (archive && rawResult.threadId !== threadId) throw new Error('STORYBOARD_CONVERSATION_INVALID');
         nativeThreadId = rawResult.threadId;
         thread.current = { workspaceId: context.workspaceId, id: nativeThreadId };
       }
       const result = readStudioChatResult(rawResult, context, intent.target, intent.attachments);
+      const usage = result ? result.usage : isProjectRecord(rawResult) ? readStudioUsage(rawResult.usage) : undefined;
+      if (usage) updateTurn(request.id, { usage });
       if (!result) throw new Error(t('studio.invalidReply'));
       const live = getProps();
       if (live.getProjectSnapshot()?.workspace_id !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
+      if (archive && result.threadId !== threadId) throw new Error('STORYBOARD_CONVERSATION_INVALID');
       thread.current = { workspaceId: context.workspaceId, id: result.threadId };
 
-      const executed = await executeResult(result, context, project, intent, chosen, request, currentCandidate);
+      const executed = await executeResult(result, context, project, intent, imageSelection, request, currentCandidate);
       if (!executed || active.current !== request) return;
       if (executed.status === 'clarify') {
-        pendingClarification.current = { turn: { ...startedTurn, ...executed.updates }, threadId: result.threadId, context, project };
+        pendingClarification.current = { turn: { ...startedTurn, ...executed.updates, usage }, threadId: result.threadId, context, project };
       }
       recordExecution(request, result.threadId, context, executed);
+      persistLatest.current();
       return { destination: executed.destination, revealTarget: executed.revealTarget };
     } catch (error) {
       const code = String(error instanceof Error ? error.message : error).split('|', 1)[0];
       if (active.current === request) {
-        if (code === 'STORYBOARD_THREAD_EXPIRED' && thread.current?.id === threadId) {
+        if (!archive && code === 'STORYBOARD_THREAD_EXPIRED' && thread.current?.id === threadId) {
           thread.current = null;
           previousExecution.current = null;
         } else if (request.dispatched && nativeThreadId) {
           const snapshot = getProps().getProjectSnapshot();
           if (snapshot?.workspace_id === context.workspaceId) {
             previousExecution.current = { threadId: nativeThreadId, requestId: request.id,
-              status: code === 'CODEX_REQUEST_CANCELLED' ? 'stopped' : 'failed', projectRevision: snapshot.state.last_modified,
+              status: code === 'CODEX_REQUEST_CANCELLED' || code === 'AGY_REQUEST_CANCELLED' ? 'stopped' : 'failed', projectRevision: snapshot.state.last_modified,
               changed: snapshot.state.last_modified !== context.lastModified, queued: 0, error: code.slice(0, 1000) };
           }
         }
-        updateTurn(request.id, code === 'CODEX_REQUEST_CANCELLED'
+        updateTurn(request.id, code === 'CODEX_REQUEST_CANCELLED' || code === 'AGY_REQUEST_CANCELLED'
           ? { status: 'stopped' } : { status: 'failed', error: localizeAppError(error) });
       }
     } finally {
+      if (active.current === request) {
+        request.finished = true;
+        persistLatest.current();
+        if (archive) await archive.flush();
+      }
       if (active.current === request) {
         active.current = null;
         setPhase(null);
       }
     }
-  }, [connected, executeResult, executionReceipt, getPendingCandidates, getProps, queueTools, recordExecution, selection, t, updateTurn]);
+  }, [archive, enabled, executeResult, executionReceipt, getPendingCandidates, getProps, queueTools, recordExecution, replaceTurns, selection, t, updateTurn]);
 
   const executeExternal = useCallback(async (input: StudioToolRequest, signal: AbortSignal,
     pageFeedback?: PageFeedbackOptions): Promise<StudioToolReceipt> => {
     signal.throwIfAborted();
+    if (archive && !archive.canChat) throw new Error(archive.getSnapshot().loadError ?? 'STUDIO_TOOL_BUSY');
     if (active.current) throw new Error('STUDIO_TOOL_BUSY');
     const live = getProps();
     const current = live.context();
@@ -755,6 +928,7 @@ export function useStudioChat(
     const currentCandidate = () => (!pageFeedback?.candidateImage && !pageFeedback?.candidateId) || Boolean(pageFeedback.pageId
       && isStudioGeneratedImageFilename(pageFeedback.candidateImage) && pageFeedback.isCandidateCurrent?.());
     if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
+    const imageSelection = { ...live.models.codexSelection };
     const result = readStudioChatResult(input.plan, current, input.target, attachments);
     if (!result) throw new Error(t('studio.invalidReply'));
     const intent: StudioIntent = { message: input.message ?? '', userLabel: input.message || t('studio.externalToolRequest'),
@@ -764,16 +938,18 @@ export function useStudioChat(
     active.current = request;
     pendingClarification.current = null;
     setProposalError('');
-    setTurns(turns => [...turns, { id: request.id, startedAt: performance.now(), intent, external: true, target: intent.target,
+    replaceTurns([...liveTurns.current, { id: request.id, startedAt: performance.now(), intent, external: true, target: intent.target, imageSelection,
       workspaceId: current.workspaceId, requestRevision: current.lastModified,
       requestPageId: current.selectedPageId, requestRegionId: current.selectedRegionId, pageId: current.selectedPageId, page: page && { role: page.role, number: page.number, isBackCover: page.isBackCover },
       language: current.language, status: 'pending' }]);
+    persistLatest.current();
     setPhase('responding');
     const cancel = () => { if (active.current === request) stop(); };
     signal.addEventListener('abort', cancel, { once: true });
     try {
+      if (archive && !(await archive.flush())) throw new Error(archive.getSnapshot().saveError ?? CONVERSATION_STORAGE_ERROR);
       signal.throwIfAborted();
-      const executed = await executeResult(result, current, project, intent, { ...selection }, request, currentCandidate);
+      const executed = await executeResult(result, current, project, intent, imageSelection, request, currentCandidate);
       if (!executed || active.current !== request) {
         signal.throwIfAborted();
         if (Date.now() >= input.expiresAt) throw new Error('STUDIO_REQUEST_EXPIRED');
@@ -793,11 +969,16 @@ export function useStudioChat(
     } finally {
       signal.removeEventListener('abort', cancel);
       if (active.current === request) {
+        request.finished = true;
+        persistLatest.current();
+        if (archive) await archive.flush();
+      }
+      if (active.current === request) {
         active.current = null;
         setPhase(null);
       }
     }
-  }, [executeResult, getProps, selection, stop, t, updateTurn]);
+  }, [archive, executeResult, getProps, replaceTurns, stop, t, updateTurn]);
 
   const answerClarification = useCallback(async (turn: StudioTurn, choice: StudioClarificationChoice,
     fallbackPageFeedback?: (message: string, attachments?: string[]) => PageFeedbackOptions,
@@ -851,8 +1032,8 @@ export function useStudioChat(
         pageFeedback = {
           ...(candidateOnOtherTarget ? { mode: basis!.mode, pageId: studioTargetPageId(target), regionId: targetRegionId }
             : basis ?? { mode: 'auto' as const, pageId }),
-          stageIllustration: (scene, id, refs, instruction, originRequestId) => originRequestId
-            ? stage.stageIllustration(scene, id, refs, instruction ?? message, originRequestId)
+          stageIllustration: (scene, id, refs, instruction, originRequestId, imageSelection) => originRequestId
+            ? stage.stageIllustration(scene, id, refs, instruction ?? message, originRequestId, imageSelection)
             : stage.stageIllustration(scene, id, refs, instruction ?? message),
         };
       }
@@ -869,8 +1050,8 @@ export function useStudioChat(
 
   const dismissProposal = () => {
     if (proposal?.turnId) {
-      updateTurn(proposal.turnId, { status: 'replied' });
       recordDecision(proposal.turnId, 'discarded');
+      updateTurn(proposal.turnId, { status: 'replied', paginationDecision: 'discarded' });
     }
     assignProposal(null);
     setProposalError('');
@@ -881,10 +1062,10 @@ export function useStudioChat(
     if (!proposal) return;
     try {
       const actions = parseStudioActions([proposal.action, ...proposal.accompanying]);
-      apply(actions, proposal.context, selection, proposal.source);
+      apply(actions, proposal.context, proposal.imageSelection ?? getProps().models.codexSelection, proposal.source);
       if (proposal.turnId) {
-        updateTurn(proposal.turnId, { status: 'applied' });
         recordDecision(proposal.turnId, 'adopted');
+        updateTurn(proposal.turnId, { status: 'applied', paginationDecision: 'adopted' });
       }
       assignProposal(null);
       setProposalError('');
@@ -897,7 +1078,9 @@ export function useStudioChat(
 
   return {
     turns, phase, proposal, proposalError, send: sendNormal, executeExternal, getPendingCandidates, stop, newConversation, dismissProposal, confirmProposal, characterDesign, styleDesign,
-    latestClarificationId: turns[turns.length - 1]?.status === 'clarify' && !turns[turns.length - 1].external && !turns[turns.length - 1].clarificationAnswered
+    archive: archiveState, conversationReady: !archive || archive.canChat, openConversation, retryArchive, prepareWorkspaceChange,
+    latestClarificationId: turns[turns.length - 1]?.status === 'clarify' && !turns[turns.length - 1].external
+      && !turns[turns.length - 1].clarificationAnswered && !turns[turns.length - 1].archiveInterrupted
       ? turns[turns.length - 1].id : null,
     answerClarification,
     changeProposal: (action: Pagination) => {

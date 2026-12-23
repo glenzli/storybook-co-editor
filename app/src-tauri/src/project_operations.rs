@@ -108,6 +108,7 @@ fn next_revision(previous: &str) -> String {
 fn update_active_project<F>(
     app: &AppHandle,
     manager: &ProjectManager,
+    expected_workspace: &str,
     expected_last_modified: &str,
     source: &str,
     update: F,
@@ -119,6 +120,9 @@ where
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    // Revisions can coincide across two books. Compare the captured workspace
+    // under the same lock as the read, mutation and write.
+    require_workspace(manager, expected_workspace)?;
     let mut snapshot = load_active_unlocked(app, manager)?;
 
     if snapshot.state.last_modified != expected_last_modified {
@@ -129,6 +133,7 @@ where
     }
 
     update(&mut snapshot.state)?;
+    snapshot.state.synchronize_composition_sources();
     snapshot.state.last_modified = next_revision(expected_last_modified);
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
     project_storage::save_state(&workspace_dir, &snapshot.state)?;
@@ -150,30 +155,39 @@ where
 pub fn replace_story_script(
     app: &AppHandle,
     manager: &ProjectManager,
+    expected_workspace: &str,
     expected_last_modified: &str,
     language: Option<String>,
     script: String,
     source: &str,
 ) -> Result<ActiveProjectSnapshot, String> {
     validate_story_script(&script)?;
-    update_active_project(app, manager, expected_last_modified, source, move |state| {
-        let updates_legacy_language = state.languages.is_empty()
-            && language
-                .as_deref()
-                .map(|language| language == state.default_language_tag())
-                .unwrap_or(true);
-        if updates_legacy_language {
-            state.global_script = Some(script);
-        } else {
-            state.language_mut(language.as_deref())?.script = script;
-        }
-        Ok(())
-    })
+    update_active_project(
+        app,
+        manager,
+        expected_workspace,
+        expected_last_modified,
+        source,
+        move |state| {
+            let updates_legacy_language = state.languages.is_empty()
+                && language
+                    .as_deref()
+                    .map(|language| language == state.default_language_tag())
+                    .unwrap_or(true);
+            if updates_legacy_language {
+                state.global_script = Some(script);
+            } else {
+                state.language_mut(language.as_deref())?.script = script;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn set_page_text_position(
     app: &AppHandle,
     manager: &ProjectManager,
+    expected_workspace: &str,
     expected_last_modified: &str,
     language: Option<String>,
     page_index: usize,
@@ -181,53 +195,60 @@ pub fn set_page_text_position(
     offset_y: f64,
     source: &str,
 ) -> Result<ActiveProjectSnapshot, String> {
-    update_active_project(app, manager, expected_last_modified, source, move |state| {
-        if page_index >= state.visible_images.len() {
-            return Err(format!(
-                "PAGE_OUT_OF_RANGE: page {} does not exist",
-                page_index
-            ));
-        }
-        let page_ids = crate::storyboard_assets::project_page_ids(state);
-        if state.requires_page_composition(&page_ids[page_index]) {
-            return Err("PAGE_REGION_TARGET_REQUIRED".to_string());
-        }
+    update_active_project(
+        app,
+        manager,
+        expected_workspace,
+        expected_last_modified,
+        source,
+        move |state| {
+            if page_index >= state.visible_images.len() {
+                return Err(format!(
+                    "PAGE_OUT_OF_RANGE: page {} does not exist",
+                    page_index
+                ));
+            }
+            let page_ids = crate::storyboard_assets::project_page_ids(state);
+            if state.requires_page_composition(&page_ids[page_index]) {
+                return Err("PAGE_REGION_TARGET_REQUIRED".to_string());
+            }
 
-        let max_x = f64::from(state.canvas_width);
-        let max_y = f64::from(state.canvas_height);
-        if !offset_x.is_finite()
-            || !offset_y.is_finite()
-            || offset_x.abs() > max_x
-            || offset_y.abs() > max_y
-        {
-            return Err(format!(
-                "INVALID_TEXT_POSITION: offsets must stay within +/-{} x +/-{} px",
-                state.canvas_width, state.canvas_height
-            ));
-        }
+            let max_x = f64::from(state.canvas_width);
+            let max_y = f64::from(state.canvas_height);
+            if !offset_x.is_finite()
+                || !offset_y.is_finite()
+                || offset_x.abs() > max_x
+                || offset_y.abs() > max_y
+            {
+                return Err(format!(
+                    "INVALID_TEXT_POSITION: offsets must stay within +/-{} x +/-{} px",
+                    state.canvas_width, state.canvas_height
+                ));
+            }
 
-        let updates_legacy_language = state.languages.is_empty()
-            && language
-                .as_deref()
-                .map(|language| language == state.default_language_tag())
-                .unwrap_or(true);
-        let override_entry = if updates_legacy_language {
-            state
-                .page_text_overrides
-                .get_or_insert_with(Default::default)
-                .entry(page_index.to_string())
-                .or_insert_with(PageTextOverride::default)
-        } else {
-            state
-                .language_mut(language.as_deref())?
-                .page_text_overrides
-                .entry(page_index.to_string())
-                .or_insert_with(PageTextOverride::default)
-        };
-        override_entry.offset_x = Some(offset_x);
-        override_entry.offset_y = Some(offset_y);
-        Ok(())
-    })
+            let updates_legacy_language = state.languages.is_empty()
+                && language
+                    .as_deref()
+                    .map(|language| language == state.default_language_tag())
+                    .unwrap_or(true);
+            let override_entry = if updates_legacy_language {
+                state
+                    .page_text_overrides
+                    .get_or_insert_with(Default::default)
+                    .entry(page_index.to_string())
+                    .or_insert_with(PageTextOverride::default)
+            } else {
+                state
+                    .language_mut(language.as_deref())?
+                    .page_text_overrides
+                    .entry(page_index.to_string())
+                    .or_insert_with(PageTextOverride::default)
+            };
+            override_entry.offset_x = Some(offset_x);
+            override_entry.offset_y = Some(offset_y);
+            Ok(())
+        },
+    )
 }
 
 fn promote_codex_image_candidate(
@@ -297,10 +318,10 @@ pub fn activate_codex_image_variant(
             .state
             .project_asset_sources()
             .contains(&source_image)
-        && !snapshot.state.trashed_images.contains(&source_image)
     {
         snapshot.state.trashed_images.push(source_image);
     }
+    snapshot.state.normalize_artwork_trash();
     snapshot.state.last_modified = next_revision(expected_last_modified);
     if let Err(error) = project_storage::save_state(&workspace_dir, &snapshot.state) {
         if moved_candidate {
@@ -346,11 +367,12 @@ pub fn append_codex_image(
         ));
     }
 
+    let page_index = snapshot
+        .state
+        .insert_generated_image_page(generated_image.clone())?;
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
     let destination = workspace_dir.join(&generated_image);
     let moved_candidate = promote_codex_image_candidate(&workspace_dir, &generated_image)?;
-    let page_index = snapshot.state.visible_images.len();
-    snapshot.state.visible_images.push(generated_image);
     snapshot.state.last_modified = next_revision(expected_last_modified);
     if let Err(error) = project_storage::save_state(&workspace_dir, &snapshot.state) {
         if moved_candidate {
@@ -422,6 +444,19 @@ pub fn story_tag_sequence(script: &str) -> Vec<String> {
 pub fn active_project_from_app(app: &AppHandle) -> Result<ActiveProjectSnapshot, String> {
     let manager = app.state::<ProjectManager>();
     load_active_project(app, &manager)
+}
+
+pub(crate) fn active_project_for_workspace(
+    app: &AppHandle,
+    expected_workspace: &str,
+) -> Result<ActiveProjectSnapshot, String> {
+    let manager = app.state::<ProjectManager>();
+    let _guard = manager
+        .operation_lock
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    require_workspace(&manager, expected_workspace)?;
+    load_active_unlocked(app, &manager)
 }
 
 #[cfg(test)]

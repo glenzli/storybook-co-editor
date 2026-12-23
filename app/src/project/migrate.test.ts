@@ -4,6 +4,15 @@ import { createProjectLanguage } from './languages';
 import fixture from '../../../fixtures/project-v2.json';
 
 describe('migrateProjectState', () => {
+  it('bounds older single-image/legacy recovery lists while excluding active artwork', () => {
+    const migrated = migrateProjectState({ ...fixture, trashed_images: [
+      ...Array.from({ length: 40 }, (_, i) => `old-${i}.png`), 'old-20.png', fixture.visible_images[0], 'blank://empty-old',
+    ] });
+    expect(migrated.trashed_images).toHaveLength(30);
+    expect(migrated.trashed_images[migrated.trashed_images.length - 1]).toBe('old-20.png');
+    expect(migrated.trashed_images).not.toContain(fixture.visible_images[0]);
+    expect(migrated.trashed_images).not.toContain('blank://empty-old');
+  });
   it('moves the v2 contract fixture into its publication language', () => {
     const migrated = migrateProjectState(fixture);
 

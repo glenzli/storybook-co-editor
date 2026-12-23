@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { ProjectState, RegionRect } from './model';
+import type { PageRegionEdit, ProjectState, RegionRect } from './model';
 import { createProjectLanguage, resolveProjectLanguageState } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 import {
-  adoptPageRegionArtwork, applyPageRegionEdits, getActiveArtworkSources, getPageComposition, getPageRegionText,
+  adoptPageRegionArtwork, applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getActiveArtworkSources, getPageComposition, getPageRegionText,
   getPageRegionTextStyle, hasPageComposition, requiresPageComposition, setPageLayout,
+  normalizeArtworkTrash,
 } from './pageComposition';
-import { deletePage, insertBlankPage, movePage, setStoryPageBlank } from '../editor/pageCollection';
+import { canSetStoryPageBlank, clearPageArtwork, deletePage, insertBlankPage, movePage, pageHasArtwork, setStoryPageBlank } from '../editor/pageCollection';
 import { ProjectHistory, sameProjectContent } from './history';
 import { parseStoryScript } from '../story/script';
 import { getStoryboard } from './storyboard';
@@ -29,6 +30,216 @@ function book(): ProjectState {
 }
 
 describe('canonical page compositions', () => {
+  it('keeps the latest thirty unique unreferenced assets in deterministic page/region order', () => {
+    let state = book();
+    state = { ...state, ...setPageLayout(state, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png') };
+    const ref = `style-ref-${'a'.repeat(64)}.png`;
+    state.storyboard = { ...getStoryboard(state), references: ['style.png'], characters: [{ id: 'bird', name: 'Bird', description: 'Blue', reference: ref }] };
+    state.trashed_images = [...Array.from({ length: 35 }, (_, i) => `old-${i}.png`), 'old-10.png', 'body.png', 'right.png', 'style.png', ref, 'blank://empty-old'];
+    state.trashed_images = normalizeArtworkTrash(state);
+    expect(state.trashed_images).toHaveLength(ARTWORK_TRASH_LIMIT);
+    expect(state.trashed_images[state.trashed_images.length - 1]).toBe('old-10.png');
+    for (const source of ['body.png', 'right.png', 'style.png', ref]) expect(state.trashed_images).not.toContain(source);
+    const cleared = { ...state, ...clearPageArtwork(state, 2) };
+    expect(cleared.trashed_images).toHaveLength(ARTWORK_TRASH_LIMIT);
+    expect(cleared.trashed_images.slice(-2)).toEqual(['body.png', 'right.png']);
+    expect(new Set(cleared.trashed_images).size).toBe(ARTWORK_TRASH_LIMIT);
+    const history = new ProjectHistory<ProjectState>(structuredClone, 10, sameProjectContent);
+    history.reset(state);
+    history.push(cleared);
+    expect(history.undo()?.trashed_images).toEqual(state.trashed_images);
+    expect(history.redo()?.trashed_images).toEqual(cleared.trashed_images);
+  });
+  it('keeps the selected full-page artwork, merges editions by slot, retains primary style and trashes only unowned assets', () => {
+    let state = book();
+    state = { ...state, ...setPageLayout(state, 'first', 'grid') };
+    for (const [id, source] of [['image-2', 'right.png'], ['image-3', 'cover.png'], ['image-4', 'discard.png']]) {
+      state = { ...state, ...adoptPageRegionArtwork(state, 'first', id, source) };
+    }
+    state = { ...state, storyboard: { ...getStoryboard(state), references: ['body.png'] },
+      page_settings: { '2': { print_only: true, hide_text: true } }, global_script: '[Cover]\nLegacy\n[Title]\nTitle\n[1.3]\nThird\n[1]\nBase\n[1.2]\nSecond\n[2]\nLast',
+      languages: { ...state.languages!, 'en-US': { ...state.languages!['en-US'],
+        script: '[Cover]\nBook\n[Author]\nLin\n[Title]\nTitle\n[1.3]\nThird\n[1]\nFirst\n[1.2]\nSuperseded\n[1.2]\nSecond\n[2]\nLast' },
+        'zh-CN': { ...state.languages!['zh-CN'], script: '[封面]\n绘本\n[作者]\n林\n[扉页]\n扉页\n[1.3]\n第三\n[1]\n第一\n[1.2]\n第二\n[2]\n最后' } } };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-2', kind: 'image', action: 'update', scene: 'Right scene', fit: 'contain', adjustments: { scale: 1.3, brightness: 14 } },
+      { id: 'text-1', kind: 'text', action: 'update', auto_height: false, style: { font_size: 33 }, language_rect: { x: 0.1, width: 0.3 } },
+      { id: 'text-2', kind: 'text', action: 'update', style: { font_size: 41 } },
+    ]) };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'zh-CN', [
+      { id: 'text-1', kind: 'text', action: 'update', style: { text_color: '#123456' }, language_rect: { x: 0.15, width: 0.2 } },
+    ]) };
+    const survivor = state.page_compositions!.first.image_regions[1];
+    const collapsed = { ...state, ...setPageLayout(state, 'first', 'single', 'image-2') };
+    const composition = collapsed.page_compositions!.first;
+    expect(composition.image_regions).toEqual([{ ...survivor, rect: { x: 0, y: 0, width: 1, height: 1 } }]);
+    expect(composition.text_regions).toMatchObject([{ id: 'text-1', slot: 1, auto_height: false, rect: { x: 0.05, y: 0.68, width: 0.9, height: 0.28 } }]);
+    expect(composition.retired_region_ids).toEqual(expect.arrayContaining(['image-1', 'image-3', 'image-4', 'text-2', 'text-3', 'text-4']));
+    expect(collapsed.visible_images).toEqual(['cover.png', 'title.png', 'right.png', 'last.png']);
+    expect(collapsed.trashed_images).toContain('discard.png');
+    expect(collapsed.trashed_images).not.toContain('cover.png');
+    expect(collapsed.trashed_images).not.toContain('body.png');
+    expect(collapsed.storyboard!.scenes.first).toBe('An old scene');
+    expect(collapsed.page_settings).toEqual(state.page_settings);
+    for (const [script, expected] of [[collapsed.languages!['en-US'].script, 'First\nSecond\nThird'],
+      [collapsed.languages!['zh-CN'].script, '第一\n第二\n第三'], [collapsed.global_script!, 'Base\nSecond\nThird']]) {
+      const parsed = parseStoryScript(script);
+      expect(parsed.pageText.get(2)).toBe(expected);
+      expect([...parsed.pageRegions.get(2)!.keys()]).toEqual([1]);
+      expect(parsed.pageText.get(3)).toBeTruthy();
+    }
+    expect(collapsed.languages!['en-US'].region_text_overrides?.['first/text-1']).toEqual({ style: { font_size: 33 } });
+    expect(collapsed.languages!['en-US'].region_text_overrides?.['first/text-2']).toBeUndefined();
+    expect(collapsed.languages!['zh-CN'].region_text_overrides?.['first/text-1']).toEqual({ style: { text_color: '#123456' } });
+    const expanded = { ...collapsed, ...setPageLayout(collapsed, 'first', 'columns') };
+    expect(expanded.page_compositions!.first.image_regions[0].id).toBe('image-2');
+    expect(composition.retired_region_ids).not.toContain(expanded.page_compositions!.first.image_regions[1].id);
+    expect(composition.retired_region_ids).not.toContain(expanded.page_compositions!.first.text_regions[1].id);
+    const history = new ProjectHistory<ProjectState>(structuredClone, 10, sameProjectContent);
+    history.reset(state); history.push(collapsed);
+    expect(history.undo()).toEqual(state);
+    expect(history.redo()).toEqual(collapsed);
+    expect(() => setPageLayout(collapsed, 'first', 'columns', 'image-2')).toThrow('INVALID_PAGE_LAYOUT');
+    expect(() => setPageLayout(collapsed, 'first', 'single', 'image-1')).toThrow('REGION_NOT_FOUND');
+    expect(() => setPageLayout(collapsed, 'first', 'single', 'text-1')).toThrow('REGION_NOT_FOUND');
+  });
+
+  it('retains the independent cover author and promotes a title-only secondary caption without losing title identity', () => {
+    let state = book();
+    state = { ...state, ...setPageLayout(state, 'cover', 'columns') };
+    state = { ...state, ...applyPageRegionEdits(state, 'cover', 'en-US', [
+      { id: 'text-2', kind: 'text', action: 'update', text: 'Subtitle' },
+      { id: 'author', kind: 'text', action: 'update', style: { font_size: 14 }, language_rect: { x: 0.1, width: 0.8 } },
+    ]) };
+    const author = getPageComposition(state, 'cover', 'en-US')!.text_regions.find(region => region.role === 'author');
+    state = { ...state, ...setPageLayout(state, 'cover', 'single') };
+    expect(parseStoryScript(state.languages!['en-US'].script)).toMatchObject({ author: 'Lin', hasTitle: true });
+    expect(parseStoryScript(state.languages!['en-US'].script).pageText.get(0)).toBe('Book\nSubtitle');
+    expect(getPageComposition(state, 'cover', 'en-US')!.text_regions.find(region => region.role === 'author')).toEqual(author);
+    expect(state.languages!['en-US'].region_text_overrides?.['cover/author']?.style?.font_size).toBe(14);
+    const title = getPageComposition(state, 'title')!;
+    state = { ...state, page_compositions: { ...state.page_compositions, title: { ...title,
+      text_regions: [{ id: 'subtitle', name: 'Half title', slot: 2, rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.2 }, auto_height: false }] } },
+      languages: { ...state.languages!, 'en-US': { ...state.languages!['en-US'], script: '[Cover]\nBook\n[Author]\nLin\n[Title.2]\nHalf title\n[1]\nFirst\n[2]\nLast' },
+        'zh-CN': { ...state.languages!['zh-CN'], script: '[封面]\n绘本\n[作者]\n林\n[扉页.2]\n半标题\n[1]\n第一段\n[2]\n最后' } } };
+    const singleTitle = { ...state, ...setPageLayout(state, 'title', 'single') };
+    expect(getPageComposition(singleTitle, 'title')!.text_regions).toMatchObject([{ id: 'subtitle', slot: 1, auto_height: false }]);
+    for (const [language, expected] of [['en-US', 'Half title'], ['zh-CN', '半标题']]) {
+      const parsed = parseStoryScript(singleTitle.languages![language].script);
+      expect(parsed.hasTitle).toBe(true);
+      expect(parsed.pageText.get(1)).toBe(expected);
+      expect([...parsed.pageRegions.get(1)!.keys()]).toEqual([1]);
+      expect(parsed.pageText.get(2)).toBeTruthy();
+    }
+  });
+
+  it('defaults to the first region with real artwork even when the first region is empty', () => {
+    let state = book();
+    state = { ...state, ...setPageLayout(state, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png') };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-1', kind: 'image', action: 'update', clear_artwork: true },
+    ]) };
+    const next = { ...state, ...setPageLayout(state, 'first', 'single') };
+    expect(next.visible_images[2]).toBe('right.png');
+    expect(next.page_compositions!.first.image_regions.map(region => region.id)).toEqual(['image-2']);
+    const empty = { ...state, ...setPageLayout(state, 'first', 'single', 'image-1') };
+    expect(empty.visible_images[2]).toBe('blank://story-first');
+    expect(empty.trashed_images).toContain('right.png');
+  });
+
+  it('preserves legacy and old explicit fixed height while new text and geometry default to automatic', () => {
+    const original = book();
+    const implicit = getPageComposition(original, 'first', 'en-US')!.text_regions[0];
+    expect(implicit.legacy_layout).toBe(true);
+    expect(implicit.auto_height).toBeUndefined();
+    let state = { ...original, ...applyPageRegionEdits(original, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', auto_height: true },
+    ]) };
+    expect(getPageComposition(state, 'first', 'en-US')!.text_regions[0]).toMatchObject({ rect: implicit.rect, auto_height: true });
+    expect(state.page_compositions!.first.text_regions[0].legacy_layout).toBeUndefined();
+    state = { ...state, ...setPageLayout(state, 'first', 'columns') };
+    expect(state.page_compositions!.first.text_regions.map(region => region.auto_height)).toEqual([true, true]);
+    // Old canonical layouts stored no flag for explicitly positioned text.
+    const old = structuredClone(state);
+    delete old.page_compositions!.first.text_regions[0].auto_height;
+    state = { ...old, ...setPageLayout(old, 'first', 'grid') };
+    expect(state.page_compositions!.first.text_regions.map(region => region.auto_height)).toEqual([undefined, true, true, true]);
+    const shared = state.page_compositions!.first.text_regions[1].rect;
+    const changed = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-2', kind: 'text', action: 'update', auto_height: false, language_rect: { height: 0.1 } },
+      { id: 'new-caption', kind: 'text', action: 'create', name: 'New', rect: { x: 0, y: 0, width: 0.3, height: 0.1 } },
+    ]) };
+    expect(changed.page_compositions!.first.text_regions[1]).toMatchObject({ rect: shared, auto_height: false });
+    expect(getPageComposition(changed, 'first', 'en-US')!.text_regions[1].rect.height).toBe(0.1);
+    expect(getPageComposition(changed, 'first', 'zh-CN')!.text_regions[1].rect).toEqual(shared);
+    expect(changed.page_compositions!.first.text_regions.find(region => region.id === 'new-caption')?.auto_height).toBe(true);
+    const migrated = migrateProjectState(JSON.parse(JSON.stringify(changed)));
+    expect(migrated.page_compositions!.first.text_regions.map(region => region.auto_height)).toEqual([undefined, false, true, true, true]);
+    const preset = { ...migrated, ...setPageLayout(migrated, 'first', 'rows') };
+    expect(preset.page_compositions!.first.text_regions.slice(0, 2).map(region => region.auto_height)).toEqual([undefined, false]);
+    for (const invalid of [
+      { id: 'image-1', kind: 'image', action: 'update', auto_height: false },
+      { id: 'text-1', kind: 'text', action: 'remove', auto_height: true },
+      { id: 'text-1', kind: 'text', action: 'update', auto_height: 'yes' },
+    ]) expect(() => applyPageRegionEdits(state, 'first', 'en-US', [invalid as PageRegionEdit])).toThrow('INVALID_REGION_EDIT');
+  });
+
+  it('clears exact image sources without retiring the regions or losing shared assets or layout', () => {
+    const original = book();
+    let state = { ...original, ...setPageLayout(original, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png', 'A far bank') };
+    state = { ...state, storyboard: { ...getStoryboard(state), references: ['body.png'] } };
+    const before = structuredClone(state);
+    const composition = state.page_compositions!.first;
+    const clear = { id: 'image-1', kind: 'image', action: 'update', clear_artwork: true } as const;
+    const first = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [clear]) };
+    const emptyFirst = { ...composition.image_regions[0] };
+    delete emptyFirst.source;
+    expect(first.page_compositions!.first.image_regions[0]).toEqual(emptyFirst);
+    expect(first.page_compositions!.first.image_regions[1]).toEqual(composition.image_regions[1]);
+    expect(first.page_compositions!.first.text_regions).toEqual(composition.text_regions);
+    expect(first.page_compositions!.first.preset).toBe('columns');
+    expect(first.visible_images[2]).toBe('right.png');
+    expect(first.trashed_images).not.toContain('body.png'); // still a shared style reference
+    expect(applyPageRegionEdits(first, 'first', 'en-US', [clear])).toEqual({});
+    const all = { ...first, ...clearPageArtwork(first, 2) };
+    expect(all.visible_images[2]).toBe('blank://story-first');
+    expect(pageHasArtwork(all, 2)).toBe(false);
+    expect(all.page_compositions!.first.image_regions.map(region => [region.id, region.source])).toEqual([['image-1', undefined], ['image-2', undefined]]);
+    expect(all.page_compositions!.first.preset).toBe('columns');
+    expect(all.page_compositions!.first.background_color).toBe(composition.background_color);
+    expect(all.trashed_images).toContain('right.png');
+    expect(all.trashed_images).not.toContain('body.png');
+    expect(all.languages).toEqual(before.languages);
+    expect(all.storyboard).toEqual(before.storyboard);
+    expect(clearPageArtwork(all, 2)).toEqual({});
+    expect(state).toEqual(before);
+  });
+
+  it('only trashes a shared source after the final clear and rejects combining clear with unrelated region fields', () => {
+    const original = book();
+    let state = { ...original, ...setPageLayout(original, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'body.png') };
+    const first = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-1', kind: 'image', action: 'update', clear_artwork: true },
+    ]) };
+    expect(first.visible_images[2]).toBe('body.png');
+    expect(first.trashed_images).not.toContain('body.png');
+    const last = { ...first, ...applyPageRegionEdits(first, 'first', 'en-US', [
+      { id: 'image-2', kind: 'image', action: 'update', clear_artwork: true },
+    ]) };
+    expect(last.trashed_images.filter(source => source === 'body.png')).toHaveLength(1);
+    for (const invalid of [
+      { id: 'text-1', kind: 'text', action: 'update', clear_artwork: true },
+      { id: 'image-1', kind: 'image', action: 'remove', clear_artwork: true },
+      { id: 'new', kind: 'image', action: 'create', clear_artwork: true },
+      { id: 'image-1', kind: 'image', action: 'update', clear_artwork: false },
+      { id: 'image-1', kind: 'image', action: 'update', clear_artwork: true, scene: 'Replacement direction' },
+      { id: 'image-1', kind: 'image', action: 'update', source: 'arbitrary.png' },
+    ]) expect(() => applyPageRegionEdits(state, 'first', 'en-US', [invalid as PageRegionEdit])).toThrow('INVALID_REGION_EDIT');
+  });
   it.each(['diagonal-down', 'diagonal-up'] as const)('projects %s as two mirrored rectangular illustrations and opposite captions', preset => {
     const original = book();
     const state = { ...original, ...setPageLayout(original, 'first', preset) };
@@ -174,8 +385,14 @@ describe('canonical page compositions', () => {
     expect(getPageComposition(cleared, 'first', 'en-US')!.text_regions[1].rect).toEqual(split.text_regions[1].rect);
     expect(getPageRegionTextStyle(cleared, 'first', englishRegion, 'en-US').overrides?.font_size).toBe(22);
     const smaller = { ...cleared, ...setPageLayout(cleared, 'first', 'single') };
-    expect(smaller.page_compositions?.first.preset).toBe('free');
-    expect(smaller.page_compositions?.first.image_regions).toEqual(state.page_compositions?.first.image_regions);
+    expect(smaller.page_compositions?.first.preset).toBe('single');
+    expect(smaller.page_compositions?.first.image_regions).toEqual([{ ...state.page_compositions!.first.image_regions[0],
+      rect: { x: 0, y: 0, width: 1, height: 1 } }]);
+    expect(smaller.page_compositions?.first.retired_region_ids).toContain('image-2');
+    expect(smaller.trashed_images).toContain('right.png');
+    expect(parseStoryScript(smaller.languages!['en-US'].script).pageText.get(2)).toBe('First\nSecond caption');
+    expect(parseStoryScript(smaller.languages!['zh-CN'].script).pageText.get(2)).toBe('第一段\n另一段文字');
+    expect(getPageComposition(smaller, 'first')!.text_regions.map(region => region.id)).toEqual(['text-1']);
   });
 
   it('retires deleted identities and trashes shared artwork only after its final region is removed', () => {
@@ -272,5 +489,45 @@ describe('canonical page compositions', () => {
     expect(parseStoryScript(next.languages!['en-US'].script).pageRegions.get(2)?.get(2)).toBeUndefined();
     expect(getPageComposition(next, 'first')!.text_regions).toEqual([]);
     expect(() => adoptPageRegionArtwork(next, 'first', 'image-1', 'stale.png')).toThrow('REGION_NOT_FOUND');
+  });
+
+  it('makes a drawn composed page entirely blank, including every language, while retaining its retired identities', () => {
+    const original = book();
+    let state = { ...original, ...setPageLayout(original, 'first', 'columns') };
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-2', 'right.png', 'A second illustration') };
+    for (const [language, text] of [['en-US', 'Second caption'], ['zh-CN', '第二文字框']]) {
+      state = { ...state, ...applyPageRegionEdits(state, 'first', language, [
+        { id: 'text-2', kind: 'text', action: 'update', text, style: { font_size: 24 } },
+      ]) };
+    }
+    state = { ...state, page_compositions: { ...state.page_compositions, first: {
+      ...state.page_compositions!.first, retired_region_ids: ['retired-art'],
+    } },
+    region_text_overrides: { 'first/stale': { style: { font_size: 30 } }, 'last/text-1': { style: { font_size: 18 } } },
+    languages: { ...state.languages!, 'zh-CN': { ...state.languages!['zh-CN'], region_text_overrides: {
+      ...state.languages!['zh-CN'].region_text_overrides, 'first/stale': { style: { font_size: 33 } }, 'last/text-1': { style: { font_size: 19 } },
+    } } } };
+    expect(canSetStoryPageBlank(state, 2)).toBe(true);
+    const next = { ...state, ...setStoryPageBlank(state, 2) };
+    expect(next.page_compositions!.first).toEqual({ image_regions: [], text_regions: [],
+      retired_region_ids: ['retired-art', 'image-1', 'image-2', 'text-1', 'text-2'] });
+    expect(next.visible_images).toEqual(['cover.png', 'title.png', 'blank://empty-first', 'last.png']);
+    expect(getStoryboard(next).page_ids).toEqual(getStoryboard(state).page_ids);
+    expect(next.storyboard?.scenes.first).toBeUndefined();
+    expect(next.page_settings).toEqual(state.page_settings);
+    for (const language of Object.values(next.languages!)) {
+      expect(parseStoryScript(language.script).pageRegions.get(2)?.get(1)).toBe('');
+      expect(parseStoryScript(language.script).pageRegions.get(2)?.has(2)).toBe(false);
+      expect(parseStoryScript(language.script).pageRegions.get(3)?.get(1)).toBeTruthy();
+      expect(Object.keys(language.region_text_overrides || {}).some(key => key.startsWith('first/'))).toBe(false);
+    }
+    expect(next.region_text_overrides).toEqual({ 'last/text-1': { style: { font_size: 18 } } });
+    expect(next.languages!['zh-CN'].region_text_overrides).toEqual({ 'last/text-1': { style: { font_size: 19 } } });
+    expect(next.trashed_images).toEqual(expect.arrayContaining(['body.png', 'right.png']));
+    expect(canSetStoryPageBlank(next, 2)).toBe(false);
+    expect(setStoryPageBlank(next, 2)).toEqual({});
+    const relaid = { ...next, ...setPageLayout(next, 'first', 'columns') };
+    expect(getPageComposition(relaid, 'first')!.image_regions.map(region => region.id)).toEqual(['image-3', 'image-4']);
+    expect(() => adoptPageRegionArtwork(relaid, 'first', 'image-1', 'old-candidate.png')).toThrow('REGION_NOT_FOUND');
   });
 });

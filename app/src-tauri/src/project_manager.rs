@@ -1,8 +1,11 @@
+use crate::app_instance::{self, canonical_open_project, canonical_save_project, ProjectFileLease};
+use crate::conversation_store::{self, ConversationBinding};
 use crate::project_archive;
 use crate::project_model::{NewStorybookOptions, ProjectState};
 use crate::project_operations;
 use crate::project_storage;
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::watch;
@@ -11,6 +14,8 @@ use uuid::Uuid;
 pub struct ProjectManager {
     pub active_workspace: watch::Sender<Option<String>>,
     pub operation_lock: Mutex<()>,
+    pub(crate) conversation_binding: Mutex<Option<ConversationBinding>>,
+    project_file: Mutex<Option<ProjectFileLease>>,
 }
 
 impl Default for ProjectManager {
@@ -18,6 +23,8 @@ impl Default for ProjectManager {
         Self {
             active_workspace: watch::channel(None).0,
             operation_lock: Mutex::new(()),
+            conversation_binding: Mutex::new(None),
+            project_file: Mutex::new(None),
         }
     }
 }
@@ -26,6 +33,21 @@ impl Default for ProjectManager {
 pub struct ProjectInfo {
     pub workspace_id: String,
     pub state: ProjectState,
+}
+
+fn prepare_file_lease(
+    app: &AppHandle,
+    current: Option<&ProjectFileLease>,
+    path: &Path,
+) -> Result<Option<ProjectFileLease>, String> {
+    if current
+        .map(|lease| lease.matches(path))
+        .transpose()?
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    ProjectFileLease::acquire(app, PathBuf::from(path)).map(Some)
 }
 
 #[tauri::command]
@@ -39,6 +61,10 @@ pub fn create_project(
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    let mut file = manager
+        .project_file
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
     let workspace_id = Uuid::new_v4().to_string();
     let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
 
@@ -47,9 +73,17 @@ pub fn create_project(
     std::fs::create_dir_all(workspace_dir.join("trash")).map_err(|error| error.to_string())?;
 
     project_storage::save_state(&workspace_dir, &state)?;
+    conversation_store::activate_unsaved(&manager, &workspace_id);
     manager
         .active_workspace
         .send_replace(Some(workspace_id.clone()));
+    *file = None;
+    app_instance::publish_project(
+        &app,
+        Some(workspace_id.clone()),
+        Some(state.project_name.clone()),
+        None,
+    );
 
     Ok(ProjectInfo {
         workspace_id,
@@ -67,15 +101,38 @@ pub async fn open_project(
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    let mut file = manager
+        .project_file
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    let canonical = canonical_open_project(Path::new(&archive_path))?;
+    let replacement = prepare_file_lease(&app, file.as_ref(), &canonical)?;
+    if canonical_open_project(Path::new(&archive_path))? != canonical {
+        return Err("PROJECT_PATH_CHANGED".into());
+    }
+    let canonical_path = canonical
+        .to_str()
+        .ok_or("PROJECT_PATH_INVALID")?
+        .to_string();
     let workspace_id = Uuid::new_v4().to_string();
     let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
     std::fs::create_dir_all(&workspace_dir).map_err(|error| error.to_string())?;
 
-    project_archive::extract(&archive_path, &workspace_dir)?;
+    project_archive::extract(&canonical_path, &workspace_dir)?;
     let state = project_storage::load_state(&workspace_dir)?;
+    conversation_store::activate_saved(&app, &manager, &workspace_id, &canonical_path);
     manager
         .active_workspace
         .send_replace(Some(workspace_id.clone()));
+    if let Some(replacement) = replacement {
+        *file = Some(replacement);
+    }
+    app_instance::publish_project(
+        &app,
+        Some(workspace_id.clone()),
+        Some(state.project_name.clone()),
+        Some(canonical_path),
+    );
 
     Ok(ProjectInfo {
         workspace_id,
@@ -97,12 +154,30 @@ pub async fn save_project(
     if let Some(workspace_id) = workspace_id.as_deref() {
         project_operations::require_workspace(&manager, workspace_id)?;
     }
+    let mut file = manager
+        .project_file
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    let canonical = canonical_save_project(Path::new(&target_path))?;
+    let replacement = prepare_file_lease(&app, file.as_ref(), &canonical)?;
+    if canonical_save_project(Path::new(&target_path))? != canonical {
+        return Err("PROJECT_PATH_CHANGED".into());
+    }
+    let canonical = if replacement.is_none() {
+        file.as_ref().ok_or("PROJECT_LOCK_FAILED")?.path.clone()
+    } else {
+        canonical
+    };
+    let canonical_path = canonical
+        .to_str()
+        .ok_or("PROJECT_PATH_INVALID")?
+        .to_string();
     let workspace_id = project_operations::active_workspace_id(&manager)?;
     let workspace_dir = project_storage::get_workspace_dir(&app, &workspace_id)?;
     let state = project_storage::load_state(&workspace_dir)?;
     project_archive::write(
         &workspace_dir,
-        &target_path,
+        &canonical_path,
         state.storyboard.as_ref(),
         |current, total| {
             let _ = app.emit(
@@ -110,16 +185,37 @@ pub async fn save_project(
                 serde_json::json!({ "current": current, "total": total }),
             );
         },
-    )
+    )?;
+    // Keep both file leases until the source conversation snapshot has been
+    // forked or its deferred migration recorded. A failed archive write never
+    // changes the existing binding or releases the current project's lease.
+    conversation_store::project_saved(&app, &manager, &workspace_id, &canonical_path);
+    if let Some(replacement) = replacement {
+        *file = Some(replacement);
+    }
+    app_instance::publish_project(
+        &app,
+        Some(workspace_id),
+        Some(state.project_name.clone()),
+        Some(canonical_path),
+    );
+    Ok(())
 }
 
 #[tauri::command]
-pub fn close_project(manager: State<ProjectManager>) -> Result<(), String> {
+pub fn close_project(app: AppHandle, manager: State<ProjectManager>) -> Result<(), String> {
     let _guard = manager
         .operation_lock
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    let mut file = manager
+        .project_file
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    conversation_store::project_closed(&manager);
     manager.active_workspace.send_replace(None);
+    *file = None;
+    app_instance::publish_project(&app, None, None, None);
     Ok(())
 }
 

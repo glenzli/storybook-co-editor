@@ -23,7 +23,17 @@ pub struct CodexMcpInstallResult {
 #[tauri::command]
 pub fn install_mcp_into_codex(app: AppHandle) -> Result<CodexMcpInstallResult, String> {
     let connection = mcp_server::get_mcp_connection_info(app.clone())?;
+    if !connection.broker_available {
+        return Err("STORYBOOK_MCP_BROKER_UNAVAILABLE".into());
+    }
     let config_path = codex_config_path(&app)?;
+    let lock_path = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "CODEX_CONFIG_INSTALL_FAILED")?
+        .join("codex-mcp-install.lock");
+    let _lock =
+        crate::app_instance::lock_file(&lock_path).map_err(|_| "CODEX_CONFIG_INSTALL_FAILED")?;
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

@@ -1,3 +1,4 @@
+import { createWorkspaceAssets } from '../project/instance';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProjectLanguage } from '../project/languages';
 import type { ProjectState } from '../project/model';
@@ -7,6 +8,7 @@ import type { StudioAction } from './contract';
 import { applyStudioBatch } from './operations';
 import { prepareStudioStyleActions, STUDIO_STYLE_SAMPLING_TIMEOUT_MS } from './studioStyleActions';
 
+const resolveImageSource = createWorkspaceAssets('http://127.0.0.1:18649', 'style-book').image;
 const sample = vi.hoisted(() => vi.fn());
 vi.mock('../text-design/backdropTint', () => ({ sampleNaturalBackdropTint: sample }));
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));
@@ -35,7 +37,7 @@ describe('Studio natural backdrop preparation', () => {
       { type: 'edit', pageId: 'cover', color: '#aabbcc', fontSize: 35 },
       { type: 'select', pageId: 'first' },
     ];
-    expect(prepareStudioStyleActions(project, 'en-US', actions)).toBe(actions);
+    expect(prepareStudioStyleActions(project, 'en-US', actions, resolveImageSource)).toBe(actions);
     expect(sample).not.toHaveBeenCalled();
   });
 
@@ -49,9 +51,9 @@ describe('Studio natural backdrop preparation', () => {
       { type: 'edit', pageId: 'first', brightness: 12, temperature: 25, contrast: 10, tint: -5, scale: 1.2, imageOffsetX: 6, canvasColor: '#ffeecc' },
     ];
     sample.mockResolvedValueOnce('#abc123');
-    const prepared = await prepareStudioStyleActions(project, 'zh-CN', actions, { systemFonts: ['Local System Font'] });
+    const prepared = await prepareStudioStyleActions(project, 'zh-CN', actions, resolveImageSource, { systemFonts: ['Local System Font'] });
     expect(sample).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      image: expect.objectContaining({ source: 'http://127.0.0.1:14320/images/first%20page.png', scale: 1.2, offsetX: 6,
+      image: expect.objectContaining({ source: 'http://127.0.0.1:18649/workspaces/style-book/images/first%20page.png', scale: 1.2, offsetX: 6,
         backgroundColor: '#ffeecc', adjustments: expect.objectContaining({ brightness: 12, temperature: 25, contrast: 10, tint: -5 }) }),
       textLayers: [expect.objectContaining({ id: 'main', text: '最终中文配文', fontFamily: 'Local System Font', fontWeight: 400,
         fontSize: 32, lineHeightFactor: 1.8, alignment: 'right', color: '#223344', offsetX: 35, offsetY: -20, maxWidthPercent: 72 })],
@@ -77,7 +79,7 @@ describe('Studio natural backdrop preparation', () => {
       { type: 'edit', pageId: 'waiting', readability: 'wash' },
     ];
     sample.mockImplementation(async (_page: StoryPage, layerId: string) => layerId === 'author' ? '#654321' : '#112233');
-    const prepared = await prepareStudioStyleActions(book(), 'en-US', actions);
+    const prepared = await prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource);
     expect(sample).toHaveBeenCalledTimes(2);
     expect(sample).toHaveBeenNthCalledWith(1, expect.objectContaining({ index: 2, textLayers: [expect.objectContaining({
       effects: expect.objectContaining({ strength: 70, feather: 40 }) })] }), 'main', expect.any(AbortSignal));
@@ -94,16 +96,16 @@ describe('Studio natural backdrop preparation', () => {
       { type: 'edit', pageId: 'title', readability: 'wash' }, { type: 'edit', pageId: 'title', readability: 'none' },
       { type: 'edit', pageId: 'waiting', readability: 'wash' },
     ];
-    expect(prepareStudioStyleActions(book(), 'en-US', actions)).toBe(actions);
+    expect(prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource)).toBe(actions);
     expect(sample).not.toHaveBeenCalled();
   });
 
   it('falls back to the untouched action when local sampling fails', async () => {
     const actions: StudioAction[] = [{ type: 'edit', pageId: 'first', readability: 'wash' }];
     sample.mockRejectedValueOnce(new Error('image failed'));
-    expect(await prepareStudioStyleActions(book(), 'en-US', actions)).toBe(actions);
+    expect(await prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource)).toBe(actions);
     sample.mockResolvedValueOnce('not-a-color');
-    expect(await prepareStudioStyleActions(book(), 'en-US', actions)).toBe(actions);
+    expect(await prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource)).toBe(actions);
   });
 
   it('bounds concurrent requests and time, retaining completed samples while ignoring late results', async () => {
@@ -111,7 +113,7 @@ describe('Studio natural backdrop preparation', () => {
     const actions: StudioAction[] = ['cover', 'first', 'second', 'title'].map(pageId => ({ type: 'edit', pageId, readability: 'wash' }));
     const late: ((color: string) => void)[] = [];
     sample.mockResolvedValueOnce('#123abc').mockImplementation(() => new Promise<string>(resolve => { late.push(resolve); }));
-    const pending = prepareStudioStyleActions(book(), 'en-US', actions);
+    const pending = prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource);
     expect(sample).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(0);
     expect(sample).toHaveBeenCalledTimes(3);
@@ -130,7 +132,7 @@ describe('Studio natural backdrop preparation', () => {
     const controller = new AbortController();
     const reason = new Error('stopped');
     sample.mockImplementationOnce(() => new Promise(() => {}));
-    const pending = prepareStudioStyleActions(book(), 'en-US', actions, { signal: controller.signal });
+    const pending = prepareStudioStyleActions(book(), 'en-US', actions, resolveImageSource, { signal: controller.signal });
     controller.abort(reason);
     await expect(pending).rejects.toBe(reason);
     expect(sample.mock.calls[0][2].aborted).toBe(true);

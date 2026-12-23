@@ -47,4 +47,9 @@ it.each([['left', 'start', 220], ['center', 'middle', 270], ['right', 'end', 320
     expect(markup).toContain('left:110px;top:150px;width:50px;height:30px');
     expect(markup).toContain('text-anchor="' + anchor + '"');
     expect(markup.match(new RegExp('<text x="' + x + '"', 'g'))).toHaveLength(4);
+    // WebKit does not inherit dominant-baseline from the group onto these
+    // text nodes. Both actual text and halo must opt in directly.
+    const textTags = markup.match(/<text\b[^>]*>/g) ?? [];
+    expect(textTags).toHaveLength(4);
+    expect(textTags.every(tag => tag.includes('dominant-baseline="text-after-edge"'))).toBe(true);
   });
