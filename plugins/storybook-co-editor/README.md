@@ -1,8 +1,8 @@
 # Storybook Co-Editor for Codex
 
-Plugin version 0.3.0 supports the page layout and region tools in Storybook Co-Editor 1.9.0.
+Plugin version 0.4.0 supports the shared editing tools and multi-window project selection in Storybook Co-Editor 1.10.0.
 
-1. In Storybook Co-Editor 1.9.0 or later, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
+1. In Storybook Co-Editor 1.10.0 or later, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
 2. From the Storybook Co-Editor repository, register this local plugin catalog.
 
    ```sh
@@ -11,7 +11,7 @@ Plugin version 0.3.0 supports the page layout and region tools in Storybook Co-E
 
 3. Restart the desktop client. In the Plugins Directory, choose **Storybook Co-Editor Local** and install **Storybook Co-Editor**. Start a local Codex session and invoke the plugin or ask it to read the selected page. Keep the Storybook editor open. [Codex local plugin instructions](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli)
 
-The plugin provides the editor-tool skill for the app’s existing MCP registration. The app exposes the same canonical editor tool catalog to built-in Codex and MCP, including page and manuscript reads, sparse edits, navigation, clarification, pagination, and image or reference requests. To enable illustration requests from an external session, turn on AI in Storybook Co-Editor and choose a Codex model in the Studio. The editor returns application, review, or queue receipts and handles image generation and candidate adoption.
+The plugin provides the editor-tool skill for the app’s existing MCP registration. The app exposes the same canonical editor tool catalog to built-in Codex, optional AGY/Gemini, and MCP, including page and manuscript reads, sparse edits, navigation, clarification, pagination, and image or reference requests. To enable illustration requests from an external session, turn on AI in Storybook Co-Editor and configure a suitable Codex model for illustration requests in the Studio. The editor returns application, review, or queue receipts and handles image generation and candidate adoption.
 
 For multiple open editor windows, the stable MCP endpoint remains `http://127.0.0.1:14320/mcp`. Call `list_open_projects` to discover each book and its `workspace_id`. Use `select_project({"workspace_id":"…"})` to bind the session for unscoped tools. `get_editor_context` also accepts `workspace_id` for a direct read of any open book. An initial unscoped read can bind the sole open book. If the bound book closes, select another explicitly. Pass the exact workspace ID, revision and language to canonical scoped tools, and reread the current context if an operation has no confirmed receipt. Each window uses a separate private editor service. When the public endpoint's owner closes, another running instance can take over the same endpoint with the existing external token.
 

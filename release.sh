@@ -134,19 +134,19 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新 / What's New
 
-- 每一页支持多幅插画与多段文字。新增满版、左右、上下、网格、两个方向的对角布局与自由布局，图文区域可直接在画布上移动、缩放并分别编辑。对角布局按行交替安排插画与对侧配文。
-- 在「本页」分别编辑每个文字区域的内容、每幅插画的配图方向和候选版本。各幅插画可独立绘制、精修、审核与采用，生成时使用该区域的宽高比例、全书画风、角色参考及已有邻近插画。
-- 可在现有绘本页之前或之后插入待配图故事页或普通空白页，也可以将未采用插画的草稿页转为普通空白页。剧本支持按指定范围和步长批量调整正文页号，同时处理同页的多个文字槽与页号冲突。
-- 改进草稿、插画候选和队列的状态恢复。页面或区域变化后可基于当前目标重试，失效的单个任务不会阻塞队列中的其他区域。旧绘本继续保留原有单图页面、剧本、已采用插画和排版设置。
-- 内置 Codex App Server 与本机 Storybook MCP 共用图文布局和区域编辑工具，可用自然语言直接设置布局、创建或修改区域、检查独立原画与整页预览，并在同一轮请求同页多幅插画。页面与区域均以稳定 ID 定位，审核及修订状态同步校验。Codex 插件升级为 0.3.0，与应用 1.9.0 配套。
-- 同一套多区域排版可用于编辑画布、印刷 PDF、电子 PDF 和多语言网页出版包。各内容语言共享插画并独立保存文字、样式及文字区域布局。网页出版包支持新增 20261222.01 格式，符合旧格式的绘本仍可输出 20260908.02 版本。
+- 新增可选的 Antigravity CLI（AGY/Gemini）。Codex 与 Gemini 共用绘本会话和编辑工具，可分别选择模型和推理强度，并指定默认润色模型。插画继续由 Codex 绘制。两个 CLI 都支持自动检测及手动配置，模型列表提前加载，界面显示可获得的额度状态与单轮 Token 用量。
+- 会话按需读取绘本上下文、工具定义、原稿、历史和参考图，减少重复发送的数据。本地会话记录按绘本持久保存，支持恢复和切换历史会话、继续对话，已采用的角色和画风参考可跨会话复用。
+- 可以同时打开多个绘本，每本书只允许一个可写实例。各窗口独立管理图片服务、会话和绘图任务；外部 MCP 可列出打开的绘本并显式选择项目，使用稳定 ID 与修订版本校验操作。配套 Codex 插件更新为 0.4.0。
+- macOS 标题栏融入编辑器工具栏，支持查看和自定义快捷键。优化文字按词换行、文本区域高度自适应、隐藏本页配文、页面缩略图和菜单交互。多图页面可以恢复单图满版，并保留优先选择的插画、归并配文。
+- 图片和页面操作各自独立。支持复制原图、粘贴到指定图像区域、粘贴为新页，以及清空单幅图或全页插画。插页、删页支持同时调整剧本或保留原剧本页号。图片回收站保留最近 30 张可恢复的图片，可复制原图并粘贴到需要的位置，常用编辑操作可撤销。
+- 现有单图、多图绘本和各语言独立版式可继续使用，出版支持电子 PDF、印刷 PDF 和多语言网页出版包。
 
-- Each page can contain multiple illustrations and text areas. Choose full-page, side-by-side, top-and-bottom, grid, either diagonal direction, or a free layout. Move, resize, and edit each region on the canvas. The diagonal presets alternate rectangular illustrations and opposite captions down the page.
-- Edit every caption, illustration direction, and candidate in This Page. Illustrations can be generated, refined, reviewed, and adopted independently, using the region's aspect ratio, the book's art direction and character references, and neighboring artwork.
-- Insert planned story pages or ordinary blank pages before or after existing pages, and convert unillustrated draft pages to ordinary blanks. Shift a chosen range of script page numbers by a specified amount, including secondary text slots, with collision checks.
-- Draft, illustration candidate, and queue recovery have been improved. Retry against the current page or region after changes, while an invalid individual request no longer blocks the remaining queue. Existing books retain their original single-picture pages, scripts, approved artwork, and layout settings.
-- The built-in Codex App Server and local Storybook MCP share layout and region tools. Use natural language to set layouts, create or modify regions, inspect individual artwork or whole-page previews, and request several independent illustrations on the same page in one turn. Stable page and region IDs, revisions, and review status are checked. The Codex plugin advances to 0.3.0 for app version 1.9.0.
-- Multi-region page layouts work across the editing canvas, print PDF, electronic PDF, and multilingual web publication packages. Editions share illustrations and retain their own text, styles, and text-region layouts. Web publication supports the new 20261222.01 format, while compatible legacy layouts continue to export as 20260908.02.
+- Optional Antigravity CLI (AGY/Gemini) joins Codex in a shared conversation and editor toolset. Choose models and reasoning effort, set a preferred proofreading model, and use Codex for illustration. Both CLIs support automatic discovery and manual configuration, model lists load in advance, and available quota and per-turn token usage are displayed.
+- Conversations retrieve book context, tool definitions, manuscripts, history, and reference images on demand to reduce repeated input. Local conversations persist per book, with history selection and continued editing. Approved character and style references remain available across conversations.
+- Open multiple books at once, with one writable instance per book. Each window manages its image service, conversation, and illustration tasks independently. External MCP clients can list open books and select a project explicitly, with stable IDs and revision checks. The companion Codex plugin is now 0.4.0.
+- The macOS title bar integrates with the editor toolbar. Keyboard shortcuts can be viewed and customized. Text wrapping, auto-height text regions, page caption visibility, thumbnails, and menu behavior have been improved. Return a multi-image page to a full-page layout while keeping the preferred illustration and merging captions.
+- Image and page operations are now distinct. Copy original artwork, paste into a specific image region, paste as a new page, or clear one or all images on a page. Insert or remove pages with corresponding script changes or keep existing script numbering. Copy originals from the latest 30 eligible images in Trash and paste into the desired region. Common edits can be undone.
+- Existing single- and multi-image books retain their editable layouts and per-language styles. Electronic PDF, imposed print PDF, and multilingual web publication exports remain available.
 
 ### 下载内容 / Downloads
 
