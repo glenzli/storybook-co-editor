@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { TFunction } from 'i18next';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isProjectRecord } from '../../project/history';
 import type { AiProvider } from '../ai/aiSettings';
@@ -66,10 +67,55 @@ export function quotaPercentLabel(value: number, locale?: string) {
   return new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }).format(value / 100);
 }
 
-export function lowestStudioQuotaPercent(entry?: StudioQuotaEntry) {
+export function lowestStudioQuotaWindow(entry?: StudioQuotaEntry) {
   if (entry?.failed || !entry?.snapshot) return undefined;
-  const balances = entry.snapshot.windows.flatMap(window => window.remainingPercent === undefined ? [] : [window.remainingPercent]);
-  return balances.length ? Math.min(...balances) : undefined;
+  let lowest: (StudioQuotaWindow & { remainingPercent: number }) | undefined;
+  for (const window of entry.snapshot.windows) {
+    const { remainingPercent } = window;
+    const betterLabel = lowest && remainingPercent === lowest.remainingPercent && window.windowMinutes !== undefined && lowest.windowMinutes === undefined;
+    if (remainingPercent !== undefined && (!lowest || remainingPercent < lowest.remainingPercent || betterLabel)) {
+      lowest = { ...window, remainingPercent };
+    }
+  }
+  return lowest;
+}
+
+export function quotaProviderName(t: TFunction, provider: AiProvider) {
+  return provider === 'codex' ? 'Codex' : t('ai.runtimeNames.agy');
+}
+
+export function quotaGroupName(t: TFunction, group: string) {
+  if (group === 'Gemini Models') return t('studio.quota.geminiGroup');
+  if (group === 'Claude and GPT models') return t('studio.quota.claudeGptGroup');
+  return group;
+}
+
+function quotaDuration(t: TFunction, minutes: number) {
+  if (minutes % 1440 === 0) return t('studio.quota.days', { count: minutes / 1440 });
+  if (minutes % 60 === 0) return t('studio.quota.hours', { count: minutes / 60 });
+  return t('studio.quota.minutes', { count: minutes });
+}
+
+export function quotaWindowName(t: TFunction, window: StudioQuotaWindow, compact = false) {
+  const label = window.label.trim();
+  const slot = label.toLowerCase();
+  const minutes = window.windowMinutes;
+  if (slot === 'weekly limit remaining') return t('studio.quota.weekly');
+  if (slot === 'five hour limit remaining') return t('studio.quota.fiveHour');
+  const standard = slot === 'primary' || slot === 'secondary';
+  if (compact && standard) {
+    if (minutes === 300) return t('studio.quota.fiveHour');
+    if (minutes === 10080) return t('studio.quota.weekly');
+    return minutes ? t('studio.quota.durationWindow', { duration: quotaDuration(t, minutes) }) : '';
+  }
+  const name = standard ? t(`studio.quota.${slot}`) : label;
+  return minutes ? `${name} · ${quotaDuration(t, minutes)}` : name;
+}
+
+export function quotaWindowSummary(t: TFunction, provider: AiProvider, window: StudioQuotaWindow) {
+  const group = window.group.trim();
+  const primaryGroup = [provider, quotaProviderName(t, provider).toLowerCase()].includes(group.toLowerCase());
+  return [primaryGroup ? '' : quotaGroupName(t, group), quotaWindowName(t, window, true)].filter(Boolean).join(' · ');
 }
 
 export function useStudioQuota(provider: AiProvider, active: boolean, open: boolean,

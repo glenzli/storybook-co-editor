@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use toml_edit::{InlineTable, Value as TomlValue};
 use uuid::Uuid;
@@ -54,9 +54,11 @@ pub(crate) struct CodexSession {
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<ChildStdout>,
     message_limit: u64,
+    structured_visual_input: bool,
     next_dynamic_request_id: i64,
     last_dynamic_turn_id: Option<String>,
     dynamic_usage_baseline: Option<(String, ChatTokenUsage)>,
+    pub(crate) user_agent: Option<String>,
 }
 
 const MAX_SAFE_TOKEN_COUNT: u64 = 9_007_199_254_740_991;
@@ -98,7 +100,7 @@ impl ChatTokenUsage {
         }
     }
 
-    fn from_codex(value: &Value) -> Option<Self> {
+    pub(crate) fn from_codex(value: &Value) -> Option<Self> {
         Self {
             input_tokens: token_count(&value["inputTokens"]),
             cached_input_tokens: token_count(&value["cachedInputTokens"]),
@@ -237,21 +239,8 @@ impl CodexSession {
     }
 
     pub(crate) async fn next_message(&mut self) -> Result<Value, String> {
-        loop {
-            let mut line = Vec::new();
-            let size = (&mut self.stdout)
-                .take(self.message_limit + 1)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| "CODEX_PROTOCOL_ERROR")?;
-            if size == 0 || size as u64 > self.message_limit {
-                return Err("CODEX_PROTOCOL_ERROR".to_string());
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            return serde_json::from_slice(&line).map_err(|_| "CODEX_PROTOCOL_ERROR".to_string());
-        }
+        let limit = notification_message_limit(self.message_limit, self.structured_visual_input);
+        read_protocol_message(&mut self.stdout, limit).await
     }
 
     pub(crate) async fn response(&mut self, id: i64) -> Result<Value, String> {
@@ -294,6 +283,10 @@ impl CodexSession {
         } else {
             self.response(1).await?
         };
+        self.user_agent = response["userAgent"]
+            .as_str()
+            .filter(|value| value.len() <= 512 && !value.chars().any(char::is_control))
+            .map(str::to_owned);
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "initialized"
@@ -348,6 +341,11 @@ impl CodexSession {
         input: Vec<Value>,
         output_schema: Option<Value>,
     ) -> Result<(), String> {
+        // App Server echoes inline images in userMessage item notifications.
+        // Apply the existing visual limit to this input, even with image
+        // generation disabled. The next text-only structured turn restores
+        // the original per-session budget.
+        self.structured_visual_input = input.iter().any(is_inline_image);
         let mut params = json!({"threadId": thread_id, "input": input, "model": model});
         if let Some(effort) = effort {
             params["effort"] = json!(effort);
@@ -361,6 +359,62 @@ impl CodexSession {
 
     pub(crate) async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
+    }
+}
+
+fn is_inline_image(item: &Value) -> bool {
+    item["type"] == "image"
+        && item["url"].as_str().is_some_and(|url| {
+            url.split_once(";base64,").is_some_and(|(mime, payload)| {
+                mime.starts_with("data:image/") && !payload.is_empty()
+            })
+        })
+}
+
+fn notification_message_limit(base: u64, structured_visual_input: bool) -> u64 {
+    if structured_visual_input {
+        MAX_MESSAGE_BYTES
+    } else {
+        base
+    }
+}
+
+async fn read_protocol_message(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: u64,
+) -> Result<Value, String> {
+    loop {
+        let mut line = Vec::new();
+        let size = (&mut *reader)
+            .take(limit + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|error| {
+                log::warn!("Codex App Server message read failed ({:?})", error.kind());
+                "CODEX_PROTOCOL_ERROR|READ_FAILED"
+            })?;
+        if size == 0 {
+            return Err("CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF".into());
+        }
+        if size as u64 > limit {
+            log::warn!("Codex App Server message exceeds the configured {limit}-byte limit");
+            return Err("CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED".into());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        return serde_json::from_slice(&line).map_err(|error| {
+            if !line.ends_with(b"\n") && error.is_eof() {
+                "CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF".into()
+            } else {
+                log::warn!(
+                    "Codex App Server returned invalid JSON at line {}, column {}",
+                    error.line(),
+                    error.column()
+                );
+                "CODEX_PROTOCOL_ERROR|INVALID_JSON".into()
+            }
+        });
     }
 }
 
@@ -479,6 +533,7 @@ impl CodexSession {
         tool_names: &HashSet<String>,
         handler: &mut impl RegisteredToolHandler,
     ) -> Result<DynamicTurnOutcome, String> {
+        self.structured_visual_input = false;
         let request_id = self.next_dynamic_request_id;
         self.next_dynamic_request_id = self
             .next_dynamic_request_id
@@ -820,9 +875,11 @@ pub(crate) fn spawn_session(
         stdin,
         stdout: BufReader::new(stdout),
         message_limit,
+        structured_visual_input: false,
         next_dynamic_request_id: 100,
         last_dynamic_turn_id: None,
         dynamic_usage_baseline: None,
+        user_agent: None,
     })
 }
 
@@ -966,6 +1023,7 @@ async fn scoped_candidate(
 pub(crate) struct StoryboardCodex {
     pub(crate) session: CodexSession,
     pub(crate) codex_home: Option<PathBuf>,
+    pub(crate) reported_model: Option<String>,
     profile: String,
 }
 
@@ -1034,6 +1092,7 @@ async fn prepare_storyboard_codex(
         session,
         profile,
         codex_home,
+        reported_model: None,
     })
 }
 
@@ -1069,6 +1128,7 @@ impl StoryboardCodex {
         dynamic_tools: Vec<Value>,
     ) -> Result<String, String> {
         let dynamic = !dynamic_tools.is_empty();
+        self.session.structured_visual_input = false;
         if dynamic {
             // Dynamic image read results also appear in item notifications.
             self.session.message_limit = MAX_MESSAGE_BYTES;
@@ -1126,6 +1186,7 @@ impl StoryboardCodex {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .ok_or("CODEX_PROTOCOL_ERROR")?;
+        self.reported_model = response["model"].as_str().map(str::to_owned);
         if dynamic {
             self.session.dynamic_usage_baseline =
                 Some((thread_id.to_owned(), ChatTokenUsage::zero()));
@@ -1140,6 +1201,67 @@ mod tests {
     use super::*;
     use crate::storyboard_jobs::TaskDirectory;
     use std::fs;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn structured_visual_notification_over_text_cap_is_readable() {
+        let payload = "A".repeat((MAX_TEXT_MESSAGE_BYTES + 1024) as usize);
+        let input = [json!({"type":"image","url":format!("data:image/png;base64,{payload}")})];
+        assert!(input.iter().any(is_inline_image));
+        let visual_limit =
+            notification_message_limit(MAX_TEXT_MESSAGE_BYTES, input.iter().any(is_inline_image));
+        assert_eq!(visual_limit, MAX_MESSAGE_BYTES);
+
+        let event = json!({"method":"item/started","params":{"threadId":"visual-fixture",
+            "item":{"type":"userMessage","content":input}}});
+        let mut encoded = serde_json::to_vec(&event).unwrap();
+        encoded.push(b'\n');
+        assert!(encoded.len() as u64 > MAX_TEXT_MESSAGE_BYTES);
+        let prior_error = read_protocol_message(&mut Cursor::new(&encoded), MAX_TEXT_MESSAGE_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(prior_error, "CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED");
+        let actual = read_protocol_message(&mut Cursor::new(&encoded), visual_limit)
+            .await
+            .unwrap();
+        assert_eq!(actual["params"]["item"]["type"], "userMessage");
+        let url = actual["params"]["item"]["content"][0]["url"]
+            .as_str()
+            .unwrap();
+        assert_eq!(url.len(), "data:image/png;base64,".len() + payload.len());
+
+        let other_inputs = [
+            json!({"type":"text","text":"data:image/png;base64,A"}),
+            json!({"type":"image","url":"https://example.invalid/image.png"}),
+            json!({"type":"localImage","path":"illustration.png"}),
+        ];
+        assert_eq!(
+            notification_message_limit(
+                MAX_TEXT_MESSAGE_BYTES,
+                other_inputs.iter().any(is_inline_image)
+            ),
+            MAX_TEXT_MESSAGE_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_reads_distinguish_visual_cap_eof_and_invalid_json() {
+        let mut oversized = BufReader::new(tokio::io::repeat(b'A'));
+        let error = read_protocol_message(&mut oversized, MAX_MESSAGE_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED");
+        for (line, expected) in [
+            (&b""[..], "CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF"),
+            (&b"{\"id\":"[..], "CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF"),
+            (&b"{\"id\":\n"[..], "CODEX_PROTOCOL_ERROR|INVALID_JSON"),
+        ] {
+            let error = read_protocol_message(&mut Cursor::new(line), MAX_TEXT_MESSAGE_BYTES)
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+        }
+    }
 
     fn usage_snapshot(input: u64, cached: u64, output: u64, thought: u64) -> ChatTokenUsage {
         ChatTokenUsage {
@@ -1604,6 +1726,7 @@ for index in range(1 if mode=="blocked" else 2):
                 session: spawn_session(command, root.path(), MAX_TEXT_MESSAGE_BYTES).unwrap(),
                 profile: "fixture-profile".to_owned(),
                 codex_home: None,
+                reported_model: None,
             };
             let thread = codex
                 .start_thread_with_tools(root.path(), "fixture-model", "Fixture", specs.clone())

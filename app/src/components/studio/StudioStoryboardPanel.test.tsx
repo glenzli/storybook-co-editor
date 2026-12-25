@@ -8,7 +8,7 @@ import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
 import { PageIllustrations } from './IllustrationPanel';
 import type { useIllustrationQueue } from './useIllustrationQueue';
-import { StudioPaginationPanel, StudioStoryboardPanel, type StudioDirectionDraft } from './StudioPanels';
+import { IllustrationDirectionField, StudioPaginationPanel, StudioStoryboardPanel, type StudioDirectionDraft } from './StudioPanels';
 
 vi.mock('../../i18n', () => ({ localizeAppError: String }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -40,7 +40,9 @@ describe('selected-page inspector identity', () => {
         key={region.id} assets={createWorkspaceAssets('http://127.0.0.1:18648', 'book')} page={page} region={region} artwork={region.source} jobs={[]} queue={queue} ready busy={false}
         saveScene={vi.fn()} draw={vi.fn()} focusFeedback={vi.fn()} />)}
     </StudioStoryboardPanel>);
-    expect(markup.match(/<textarea\b/g)).toHaveLength(5);
+    expect(markup.match(/<textarea\b/g)).toHaveLength(3);
+    expect(markup.match(/data-studio-illustration-direction-preview/g)).toHaveLength(2);
+    expect(markup.match(/data-studio-edit-illustration-direction="true" aria-expanded="false"/g)).toHaveLength(2);
     for (const content of ['Caption one', 'Caption two', 'Caption three', 'Trees in daylight.', 'A roof at night.', 'Forest', 'Cottage']) {
       expect(markup).toContain(content);
     }
@@ -64,13 +66,13 @@ describe('selected-page inspector identity', () => {
       selectPage={vi.fn()} save={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>null</StudioStoryboardPanel>);
     expect(renderPage(1)).toContain('Title caption');
     expect(renderPage(1)).toContain('Title direction');
-    expect(renderPage(1).match(/<textarea\b/g)).toHaveLength(2);
+    expect(renderPage(1).match(/<textarea\b/g)).toHaveLength(1);
     expect(renderPage(2)).toContain('Body caption');
     expect(renderPage(2)).toContain('Print direction');
-    expect(renderPage(2).match(/<textarea\b/g)).toHaveLength(2);
+    expect(renderPage(2).match(/<textarea\b/g)).toHaveLength(1);
   });
 
-  it('gives the fields and artwork separate page- and language-specific keys and renders one form pair', () => {
+  it('gives the fields and artwork separate page- and language-specific keys and previews the exact scene', () => {
     const script = '[Cover]\nCover caption\n[1]\nFirst caption\n[2]\nSecond caption';
     const project: ProjectState = {
       project_name: 'Test book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
@@ -89,10 +91,25 @@ describe('selected-page inspector identity', () => {
       expect(siblings.map(child => child.key).filter(Boolean)).toEqual([`fields/${language}/${pageId}`, `art/${language}/${pageId}`]);
       const markup = renderToStaticMarkup(rendered);
       expect(markup.match(/class="studio-page-fields"/g)).toHaveLength(1);
-      expect(markup.match(/<textarea\b/g)).toHaveLength(2);
+      expect(markup.match(/<textarea\b/g)).toHaveLength(1);
+      expect(markup).toContain('data-studio-illustration-direction="@page"');
+      expect(markup).toContain('data-studio-edit-illustration-direction="true" aria-expanded="false"');
       expect(markup).toContain(page.scene);
       for (const other of context.pages.filter(item => item.id !== pageId)) expect(markup).not.toContain(other.scene);
     }
+  });
+
+  it('offers an explicit edit action for an empty scene and shows a bounded, read-only unsaved draft', () => {
+    const render = (text?: string) => renderToStaticMarkup(<IllustrationDirectionField value="" label="Direction"
+      regionId="image-2" maxLength={4000} fitContents conflict="Conflict" saveLabel="Save" save={vi.fn()}
+      draftControl={{ draft: text ? { base: '', text } : null, setDraft: vi.fn() }} />);
+    expect(render()).toContain('studio.illustrationDirection.add');
+    const draft = render('👩'.repeat(400));
+    expect(draft).toContain('data-studio-illustration-direction="image-2"');
+    expect(draft).toContain('studio.illustrationDirection.edit');
+    expect(draft).toContain(`${'👩'.repeat(320)}…`);
+    expect(draft).not.toContain('👩'.repeat(321));
+    expect(draft).not.toContain('<textarea');
   });
 });
 

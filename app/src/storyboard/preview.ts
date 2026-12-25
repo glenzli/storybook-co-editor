@@ -3,7 +3,7 @@ import type { ProjectInfo } from '../project/model';
 import type { WorkspaceImageResolver } from '../project/instance';
 import { isBackCoverPage, isPagePrintOnly, isPageTextHidden } from '../project/pageSettings';
 import { getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
-import { getStoryboard } from '../project/storyboard';
+import { getStoryboard, storyboardStyleReferences } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
 import { getStudioFontOptions, waitForProjectFonts } from '../utils/fonts';
 import { boundedRasterSize, buildStoryPages, loadImage, renderStoryPageArtworkToCanvas, renderStoryPageToCanvas,
@@ -50,7 +50,7 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
     author: script.author,
     coverText: script.pageText.get(0) ?? '',
     style: board.style,
-    referenceCount: board.references.length,
+    referenceCount: storyboardStyleReferences(board).length,
     characters: board.characters.map(({ id, name, description }) => ({ id, name, description })),
     fontOptions: getStudioFontOptions(state, systemFonts),
     bodyDefaultTypography: resolveStoryTextTypography(state.inner_text_settings, 20),

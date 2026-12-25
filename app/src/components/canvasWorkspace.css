@@ -10,6 +10,20 @@
   flex: 1 1 0;
 }
 
+.composition-transparency {
+  background-image: conic-gradient(#e5e5e5 25%, #fff 0 50%, #e5e5e5 0 75%, #fff 0);
+  background-size: 20px 20px;
+}
+
+.canvas-pending-target[role='button'] {
+  cursor: pointer;
+}
+
+.canvas-pending-target[role='button']:focus-visible {
+  outline: 3px solid #217bdc;
+  outline-offset: -3px;
+}
+
 .composition-empty-image {
   position: absolute;
   inset: 0;

@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react';
+import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState,
+  type Dispatch, type ReactNode, type Ref, type SetStateAction } from 'react';
 import type { TFunction } from 'i18next';
 import { BookOpen, Check, ChevronDown, ChevronRight, Clipboard, Ellipsis, FileText, ImagePlus, Plus, RefreshCw, Sparkles, Trash2, X, ZoomIn } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -13,6 +14,10 @@ import type { useStudioMaterials } from './useStudioMaterials';
 import { StudioTurnUsage } from './StudioTurnUsage';
 
 export type StudioDirectionDraft = { base: string; text: string };
+export interface StudioDirectionDraftControl {
+  draft: StudioDirectionDraft | null;
+  setDraft: Dispatch<SetStateAction<StudioDirectionDraft | null>>;
+}
 
 interface DirectionFieldProps {
   value: string;
@@ -26,21 +31,28 @@ interface DirectionFieldProps {
   regionId?: string;
   onFocus?: () => void;
   draftRef?: Ref<() => StudioDirectionDraft | null>;
+  draftControl?: StudioDirectionDraftControl;
   save: (value: string, base: string) => boolean;
 }
 
-export function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLength, fitContents, minRows = 1, draftRef, save,
+function activeDirectionDraft(stored: StudioDirectionDraft | null, value: string) {
+  return stored && stored.text !== stored.base && stored.text !== value ? stored : null;
+}
+
+export function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLength, fitContents, minRows = 1, draftRef, draftControl, save,
   regionId, onFocus }: DirectionFieldProps) {
   const id = useId();
   const { t } = useTranslation();
-  const [storedDraft, setDraft] = useState<StudioDirectionDraft | null>(null);
-  const draft = storedDraft && storedDraft.text !== storedDraft.base && storedDraft.text !== value ? storedDraft : null;
+  const [localDraft, setLocalDraft] = useState<StudioDirectionDraft | null>(null);
+  const storedDraft = draftControl ? draftControl.draft : localDraft;
+  const setDraft = draftControl?.setDraft ?? setLocalDraft;
+  const draft = activeDirectionDraft(storedDraft, value);
   const conflicting = draft && draft.base !== value;
   const text = draft?.text ?? value;
   useImperativeHandle(draftRef, () => () => draft, [draft]);
   useEffect(() => {
     if (storedDraft?.text === value) setDraft(current => current?.text === value ? null : current);
-  }, [storedDraft, value]);
+  }, [setDraft, storedDraft, value]);
   const field = <textarea id={id} value={text} rows={fitContents ? minRows : 2} placeholder={placeholder} maxLength={maxLength}
     data-studio-region-field={regionId} onFocus={onFocus}
     onChange={event => {
@@ -72,6 +84,39 @@ export function DirectionField({ value, label, placeholder, conflict, saveLabel,
   );
 }
 
+export function IllustrationDirectionField({ draftControl, draftRef, ...props }: DirectionFieldProps) {
+  const { t } = useTranslation();
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [localDraft, setLocalDraft] = useState<StudioDirectionDraft | null>(null);
+  const field = useRef<HTMLDivElement>(null);
+  const storedDraft = draftControl ? draftControl.draft : localDraft;
+  const setDraft = draftControl?.setDraft ?? setLocalDraft;
+  const draft = activeDirectionDraft(storedDraft, props.value);
+  const text = (draft?.text ?? props.value).trim();
+  const excerpt = Array.from(text).slice(0, 320).join('');
+  useImperativeHandle(draftRef, () => () => draft, [draft]);
+  useEffect(() => {
+    if (storedDraft?.text === props.value) setDraft(current => current?.text === props.value ? null : current);
+  }, [props.value, setDraft, storedDraft]);
+  useLayoutEffect(() => {
+    if (expanded) field.current?.querySelector('textarea')?.focus({ preventScroll: true });
+  }, [expanded]);
+  return <section className="studio-field studio-scene-preview" data-studio-illustration-direction={props.regionId ?? '@page'}>
+    <div className="studio-field-heading">
+      {!expanded && <span className="studio-field-label">{props.label}</span>}
+      <button type="button" className="studio-rail-button" data-studio-edit-illustration-direction
+        aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(open => !open)}>
+        {t(expanded ? 'studio.illustrationDirection.collapse' : text ? 'studio.illustrationDirection.edit' : 'studio.illustrationDirection.add')}
+      </button>
+    </div>
+    <div id={id} ref={field}>
+      {expanded ? <DirectionField {...props} draftControl={{ draft: storedDraft, setDraft }} />
+        : <p className="studio-scene-excerpt" data-studio-illustration-direction-preview>{excerpt ? `${excerpt}${excerpt.length < text.length ? '…' : ''}` : t('studio.noSceneDirection')}</p>}
+    </div>
+  </section>;
+}
+
 interface ManuscriptProps {
   source: string;
   filename?: string;
@@ -83,11 +128,11 @@ interface ManuscriptProps {
   chooseSource: () => void;
   attachSource: () => void;
   paginate: () => void;
-  makePages: () => void;
+  editAsScript: () => void;
 }
 
 export function StudioManuscriptPanel({ source, filename, attached, loading, canSend, canPaginate,
-  setSource, chooseSource, attachSource, paginate, makePages }: ManuscriptProps) {
+  setSource, chooseSource, attachSource, paginate, editAsScript }: ManuscriptProps) {
   const { t } = useTranslation();
   const id = useId();
   return (
@@ -105,7 +150,9 @@ export function StudioManuscriptPanel({ source, filename, attached, loading, can
           disabled={!source.trim() || !canSend || !canPaginate}>
           <Sparkles size={14} aria-hidden="true" />{t('studio.paginate')}
         </button>
-        <button type="button" className="studio-button" onClick={makePages} disabled={!source.trim() || !canPaginate}>{t('studio.createFromScript')}</button>
+        <button type="button" className="studio-button" data-studio-stage-script onClick={editAsScript} disabled={!source.trim() || loading}>
+          {t('studio.editAsScript')}
+        </button>
       </div>
       {!canPaginate && <p className="studio-help">{t('studio.paginationBlocked')}</p>}
       {canPaginate && <p className="studio-help">{t('studio.scriptHint')}</p>}
@@ -300,10 +347,12 @@ function StudioStyleDesignCandidate({ assets, candidate, adopt, discard }: {
   </li>;
 }
 
-export function StudioStylePanel({ assets, style, references, materials, save, ready, usePageArt, requestDesign, candidates, adopt, discard }: {
+export function StudioStylePanel({ assets, style, references, presetSample, detachPresetSample, materials, save, ready, usePageArt, requestDesign, candidates, adopt, discard, tools, draftRef }: {
   assets: WorkspaceAssets;
   style: string;
   references: string[];
+  presetSample?: string;
+  detachPresetSample?: () => void;
   materials: ReturnType<typeof useStudioMaterials>;
   save: DirectionFieldProps['save'];
   ready: boolean;
@@ -312,6 +361,8 @@ export function StudioStylePanel({ assets, style, references, materials, save, r
   candidates: StyleDesignCandidate[];
   adopt: (id: string) => Promise<boolean>;
   discard: (id: string) => void;
+  tools?: ReactNode;
+  draftRef?: Ref<() => StudioDirectionDraft | null>;
 }) {
   const { t } = useTranslation();
   const [preview, setPreview] = useState<{ filename: string; label: string } | null>(null);
@@ -334,8 +385,20 @@ export function StudioStylePanel({ assets, style, references, materials, save, r
   const addLabel = t('studio.addStyleReference');
   return (
     <div className="studio-style-fields" data-studio-style-panel>
+      {tools}
       <DirectionField value={style} label={t('studio.style')} placeholder={t('studio.styleHint')}
-        conflict={t('studio.styleChanged')} saveLabel={t('studio.saveStyle')} save={save} maxLength={8000} fitContents minRows={2} />
+        conflict={t('studio.styleChanged')} saveLabel={t('studio.saveStyle')} save={save} maxLength={8000} fitContents minRows={2} draftRef={draftRef} />
+      {presetSample && <div className="studio-style-preset-sample" data-studio-preset-style-sample={presetSample}>
+        <button type="button" aria-label={t('studio.enlargeImage', { image: t('studio.styleTools.activePresetSample') })}
+          onClick={() => setPreview({ filename: presetSample, label: t('studio.styleTools.activePresetSample') })}>
+          <img src={assets.image(presetSample)} alt="" loading="lazy" />
+          <span>{t('studio.styleTools.activePresetSample')}</span>
+        </button>
+        {detachPresetSample && <button type="button" className="studio-icon-button" data-studio-detach-preset-style-sample
+          aria-label={t('studio.styleTools.removePresetSample')} title={t('studio.styleTools.removePresetSample')} onClick={detachPresetSample}>
+          <X size={14} aria-hidden="true" />
+        </button>}
+      </div>}
       <section className="studio-field studio-style-references" aria-label={t('studio.styleReferencesLabel')}>
         <div className="studio-field-heading">
           <span className="studio-field-label" title={t('studio.styleReferencesLabel')}>{t('studio.references')}</span>
@@ -376,7 +439,7 @@ export function StudioStylePanel({ assets, style, references, materials, save, r
   );
 }
 
-export function StudioStoryboardPanel({ context, page, pageSource, selectPage, selectRegion, save, saveRegion, sceneDraftRef, children }: {
+export function StudioStoryboardPanel({ context, page, pageSource, selectPage, selectRegion, save, saveRegion, sceneDraftRef, getDraft, artworkFirst, children }: {
   context: StudioContext;
   page?: StudioPageContext;
   pageSource?: string;
@@ -385,10 +448,13 @@ export function StudioStoryboardPanel({ context, page, pageSource, selectPage, s
   save: (pageId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
   saveRegion?: (pageId: string, regionId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
   sceneDraftRef: Ref<() => StudioDirectionDraft | null>;
+  getDraft?: (pageId: string, field: 'text' | 'scene', regionId?: string) => StudioDirectionDraftControl;
+  artworkFirst?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
   if (context.pages.length === 0) return <p className="studio-help">{t('studio.storyEmpty')}</p>;
+  const artwork = page && <Fragment key={`art/${context.language}/${page.id}`}>{children}</Fragment>;
   return (
     <div className="studio-page-panel">
       <div className="studio-page-tabs" role="group" aria-label={t('studio.thisPage')}>
@@ -397,23 +463,27 @@ export function StudioStoryboardPanel({ context, page, pageSource, selectPage, s
             onClick={() => selectPage(item.index)}>{describeStudioPage(t, item)}</button>
         ))}
       </div>
+      {artworkFirst && artwork}
       {page && (
-        <div className="studio-page-fields" key={`fields/${context.language}/${page.id}${pageSource?.startsWith('blank://empty-') ? '/empty' : ''}`}>
+        <div className="studio-page-fields" data-studio-storyboard-fields key={`fields/${context.language}/${page.id}${pageSource?.startsWith('blank://empty-') ? '/empty' : ''}`}>
           {page.composed ? page.regions?.filter(region => region.kind === 'text').map(region => (
             <DirectionField key={region.id} regionId={region.id} value={region.text}
               label={`${t('studio.caption')} · ${regionLabel(region, t)}`} conflict={t('studio.captionChanged')}
+              draftControl={getDraft?.(page.id, 'text', region.id)}
               saveLabel={t('studio.saveCaption')} save={(value, base) => saveRegion?.(page.id, region.id, 'text', value, base) ?? false}
               onFocus={() => selectRegion?.(page.id, region.id)} maxLength={8000} fitContents />
           )) : <>
             <DirectionField value={page.text} label={t('studio.caption')} conflict={t('studio.captionChanged')}
+              draftControl={getDraft?.(page.id, 'text')}
               saveLabel={t('studio.saveCaption')} save={(value, base) => save(page.id, 'text', value, base)} maxLength={8000} fitContents />
-            <DirectionField value={page.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
+            <IllustrationDirectionField value={page.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
+              draftControl={getDraft?.(page.id, 'scene')}
               conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')}
               save={(value, base) => save(page.id, 'scene', value, base)} maxLength={4000} fitContents draftRef={sceneDraftRef} />
           </>}
         </div>
       )}
-      {page && <Fragment key={`art/${context.language}/${page.id}`}>{children}</Fragment>}
+      {!artworkFirst && artwork}
     </div>
   );
 }
@@ -445,7 +515,7 @@ export type StudioResultAction = { label: string } & (
   { kind: 'proposal' }
   | { kind: 'characters'; id?: string; candidateId?: string }
   | { kind: 'style'; candidateId: string }
-  | { kind: 'target'; target: StudioTarget }
+  | { kind: 'target'; target: StudioTarget; jobId?: string }
 );
 
 interface StudioTurnControls {
@@ -468,6 +538,7 @@ function studioTurnStatus(t: TFunction, turn: StudioTurn) {
     outcome.applied && t('studio.historyIllustrationsApplied', { count: outcome.applied }),
     outcome.declined && t('studio.historyIllustrationsDeclined', { count: outcome.declined }),
     outcome.failed && t('studio.historyIllustrationsFailed', { count: outcome.failed }),
+    outcome.retained && t('studio.historyIllustrationAttemptsRetained', { count: outcome.retained }),
     !turn.archiveInterrupted && outcome.review && t('studio.historyIllustrationsReview', { count: outcome.review }),
     !turn.archiveInterrupted && outcome.queued && t('studio.historyIllustrationsQueued', { count: outcome.queued }),
   ].filter(Boolean)).join(' · ') : '';
@@ -511,6 +582,7 @@ function StudioTurnActions({ turn, action, canRespond, retry, retryLabel, open, 
     && (turn.status === 'failed' || turn.status === 'stopped');
   return <>
     {action && <button type="button" className="studio-turn-action" data-studio-result-action
+      data-studio-view-illustration-job={action.kind === 'target' ? action.jobId : undefined}
       data-studio-view-character-design={turn.characterDesign ? turn.id : undefined}
       data-studio-view-style-design={turn.styleDesign && !turn.styleDesign.decision ? turn.id : undefined}
       onClick={() => open(action, turn)}>{action.label}<ChevronRight size={13} aria-hidden="true" /></button>}

@@ -141,10 +141,11 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "block2",
  "chrono",
  "font-kit",
  "hex",
@@ -152,8 +153,10 @@ dependencies = [
  "libc",
  "log",
  "lopdf",
+ "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-user-notifications",
  "printpdf",
  "rand 0.9.4",
  "reqwest",
@@ -3303,6 +3306,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.12.1",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3464,6 +3468,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags 2.12.1",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]

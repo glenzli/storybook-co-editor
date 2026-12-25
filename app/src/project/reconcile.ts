@@ -268,6 +268,7 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     trashed_images: Object.keys(merged.trashed_images).filter(image => merged.trashed_images[image]),
     storyboard: getStoryboard({
       visible_images: visibleImages,
+      page_compositions: compositions,
       storyboard: { ...merged.storyboard, page_ids: ids },
     }),
     image_adjustments: imageAdjustments,

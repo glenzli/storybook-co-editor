@@ -896,6 +896,32 @@ describe('unified Storybook Studio conversation', () => {
     expect(apply).toHaveBeenCalledTimes(1);
   });
 
+  it('applies a deferred style library plan through the shared native revision path and reports the resulting revision', async () => {
+    const { chat, project, updateProject, apply, prepareGeneration } = setup();
+    const profileId = '5834e784-bfcc-4d99-bb58-6e58d9e41e5c';
+    const target = { kind: 'style' };
+    transport.invoke.mockResolvedValueOnce({ ...response, target, reply: 'Apply Pastel.', styleProfileApply: { profileId } });
+    transport.invoke.mockImplementationOnce(async () => {
+      updateProject(state => ({ ...state, last_modified: 'native-style-revision',
+        storyboard: { ...getStoryboard(state), style: 'Fine pastel' } }));
+      return project();
+    });
+    const before = project();
+    await expect(chat.send({ message: 'Use the Pastel style from the library.' })).resolves.toMatchObject({ destination: 'style', revealTarget: target });
+    expect(transport.invoke.mock.calls[1]).toEqual(['style_profile_apply', { request: {
+      workspaceId: 'lantern-book', expectedLastModified: 'revision-0', profileId,
+    } }]);
+    expect(prepareGeneration).toHaveBeenCalledTimes(2);
+    expect(apply).not.toHaveBeenCalled();
+    expect(getStoryboard(project())).toMatchObject({ style: 'Fine pastel', references: getStoryboard(before).references });
+    expect(project().visible_images).toEqual(before.visible_images);
+    transport.invoke.mockResolvedValueOnce({ ...response, reply: 'Ready.' });
+    await chat.send({ message: 'Continue.' });
+    expect(transport.invoke.mock.lastCall?.[1]).toMatchObject({
+      executionReceipt: { status: 'applied', changed: true, projectRevision: 'native-style-revision', target },
+    });
+  });
+
   it('preserves a pending pagination proposal through independent model operations and refuses its stale confirmation', async () => {
     const { chat, project, apply } = setup(false, true);
     const source = 'Source text';
@@ -1221,6 +1247,68 @@ describe('unified Storybook Studio conversation', () => {
     ] });
     await chat.send({ message: '让灯光先落到纸上。' });
     expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...drawing, review: review ?? true, proposedScene: revisedScene }], selection);
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it.for(['chat', 'mcp'] as const)('queues one bounded auto-refine job from %s and stages the changed scene without applying it', async route => {
+    const { chat, pageId, enqueue, apply, project, original } = setup(false);
+    const drawing = { type: 'illustrate', pageId, instructions: 'Draw the lantern and check it.', autoRefine: { maxAttempts: 3 } };
+    const plan = { ...response, actions: [{ type: 'edit', pageId, scene: revisedScene }, drawing] };
+    if (route === 'chat') {
+      transport.invoke.mockResolvedValueOnce(plan);
+      await chat.send({ message: '画完帮我检查，最多试三次。' });
+    } else {
+      const input: StudioToolRequest = { workspaceId: 'lantern-book', requestId: 'auto-refine-mcp',
+        expectedLastModified: 'revision-0', language: 'en-US', expiresAt: Date.now() + 10_000,
+        plan: { ...plan, threadId: 'external-mcp' } };
+      await expect(chat.executeExternal(input, new AbortController().signal))
+        .resolves.toMatchObject({ status: 'queued', queued: 1, changed: false });
+    }
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...drawing, review: true, proposedScene: revisedScene }], selection);
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it.each([undefined, 1])('carries the targeted composer budget and valid legacy scene draft, honoring an explicit tool budget of %s', async attempts => {
+    const { chat, pageId, enqueue, apply, stageIllustration } = setup();
+    const drawing = { type: 'illustrate', pageId, instructions: 'Change the flame to blue.', review: true,
+      ...(attempts && { autoRefine: { maxAttempts: attempts } }) };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [drawing] });
+    await chat.send({ message: 'Make the flame blue.', target: { kind: 'page', id: pageId },
+      pageFeedback: { mode: 'auto', pageId, maxAttempts: 4, draftScene: { base: scene, text: revisedScene }, stageIllustration } });
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...drawing, autoRefine: { maxAttempts: attempts ?? 4 },
+      proposedScene: revisedScene, preparedSceneIsDraft: true }], selection);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('queues only the exact restyle target and turn style sample, preserving the matching unsaved scene without a project edit', async () => {
+    const { chat, pageId, otherPageId, enqueue, apply, project, original } = setup();
+    const drawing = { type: 'illustrate', pageId, instructions: 'Preserve the action.', review: true,
+      restyle: { styleSource: 'attachments', styleAttachmentFilenames: [uploaded], maxAttempts: 2 } };
+    transport.invoke.mockResolvedValueOnce({ ...response, actions: [drawing] });
+    const restyleDraft = vi.fn((id: string) => ({ base: scene, text: id === pageId ? revisedScene : 'Wrong page draft' }));
+    await expect(chat.send({ message: 'Use the first image as the art style.', attachments: [uploaded, approvedStyle], restyleDraft }))
+      .resolves.toMatchObject({ revealTarget: { kind: 'page', id: pageId } });
+    expect(restyleDraft).toHaveBeenCalledExactlyOnceWith(pageId, undefined);
+    expect(restyleDraft).not.toHaveBeenCalledWith(otherPageId, undefined);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...drawing, attachments: [uploaded],
+      proposedScene: revisedScene, preparedSceneIsDraft: true }], selection);
+    expect(transport.invoke.mock.calls[0][1]).not.toHaveProperty('restyleDraft');
+    expect(apply).not.toHaveBeenCalled();
+    expect(project()).toBe(original);
+  });
+
+  it('shares the restyle route with MCP and ignores a draft recorded against an obsolete scene', async () => {
+    const { chat, pageId, enqueue, apply, project, original } = setup();
+    const drawing = { type: 'illustrate', pageId, instructions: '', review: true,
+      restyle: { styleSource: 'project', maxAttempts: 2 } };
+    const input: StudioToolRequest = { workspaceId: 'lantern-book', requestId: 'restyle-mcp',
+      expectedLastModified: 'revision-0', language: 'en-US', expiresAt: Date.now() + 10_000,
+      plan: { ...response, threadId: 'external-mcp', actions: [drawing] } };
+    await expect(chat.executeExternal(input, new AbortController().signal, undefined, () => ({ base: 'obsolete', text: revisedScene })))
+      .resolves.toMatchObject({ status: 'queued', queued: 1, changed: false });
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([drawing], selection);
     expect(apply).not.toHaveBeenCalled();
     expect(project()).toBe(original);
   });

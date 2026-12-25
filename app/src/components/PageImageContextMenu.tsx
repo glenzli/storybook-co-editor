@@ -1,7 +1,6 @@
-import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpToLine, Check, ClipboardPaste, Copy, Download, Eraser, File, ImagePlus, Printer, Sparkles, Trash2 } from 'lucide-react';
+import { Check, ClipboardPaste, Copy, Download, Eraser, ImagePlus, Printer, Sparkles } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { PageDeletionMode, PageInsertionDirection, PageInsertionKind, PageInsertionRange } from '../editor/pageCollection';
 import type { ArtworkTarget } from '../editor/artworkTargets';
 import { useMenuDismissal } from '../editor/editorMenus';
 
@@ -20,10 +19,6 @@ export interface PageImageMenuTarget {
 export interface PageImageMenuInfo {
   hasArtwork: boolean;
   canCopyPage: boolean;
-  canSetBlank: boolean;
-  canDelete: boolean;
-  canMoveToTop: boolean;
-  canMoveToBottom: boolean;
   artwork?: ArtworkTarget;
 }
 
@@ -34,13 +29,7 @@ interface PageImageContextMenuProps {
   composed?: boolean;
   hasArtwork?: boolean;
   canCopyPage?: boolean;
-  canDelete?: boolean;
-  canMoveToTop?: boolean;
-  canMoveToBottom?: boolean;
   printOnly?: boolean;
-  insertionRange?: PageInsertionRange;
-  onInsert?: (target: PageImageMenuTarget, direction: PageInsertionDirection, kind: PageInsertionKind) => void;
-  onSetBlank?: (target: PageImageMenuTarget) => void;
   onClearPageArtwork?: (target: PageImageMenuTarget) => void;
   onCopyArtwork?: (target: ArtworkTarget) => void;
   onClearArtwork?: (target: ArtworkTarget) => void;
@@ -54,19 +43,7 @@ interface PageImageContextMenuProps {
   onDismiss: () => void;
   onCopyPage?: (target: PageImageMenuTarget) => void;
   onExportPage?: (target: PageImageMenuTarget) => void;
-  onDelete?: (target: PageImageMenuTarget, mode: PageDeletionMode) => void;
-  onMoveToTop?: (target: PageImageMenuTarget) => void;
-  onMoveToBottom?: (target: PageImageMenuTarget) => void;
 }
-
-const insertItems = [
-  { direction: 'before', kind: 'story', Icon: ArrowUp, label: 'sidebar.insertStoryBefore' },
-  { direction: 'before', kind: 'blank', Icon: ArrowUp, label: 'sidebar.insertBlankBefore' },
-  { direction: 'before', kind: 'keep-script', Icon: ArrowUp, label: 'sidebar.insertKeepScriptBefore' },
-  { direction: 'after', kind: 'story', Icon: ArrowDown, label: 'sidebar.insertStoryAfter' },
-  { direction: 'after', kind: 'blank', Icon: ArrowDown, label: 'sidebar.insertBlankAfter' },
-  { direction: 'after', kind: 'keep-script', Icon: ArrowDown, label: 'sidebar.insertKeepScriptAfter' },
-] as const;
 
 export function PageImageContextMenu({
   target,
@@ -75,13 +52,7 @@ export function PageImageContextMenu({
   composed = false,
   hasArtwork = false,
   canCopyPage = false,
-  canDelete = false,
-  canMoveToTop = false,
-  canMoveToBottom = false,
   printOnly = false,
-  insertionRange,
-  onInsert,
-  onSetBlank,
   onClearPageArtwork,
   onCopyArtwork,
   onClearArtwork,
@@ -95,9 +66,6 @@ export function PageImageContextMenu({
   onDismiss,
   onCopyPage,
   onExportPage,
-  onDelete,
-  onMoveToTop,
-  onMoveToBottom,
 }: PageImageContextMenuProps) {
   const { t } = useTranslation();
   const artwork = target.artwork;
@@ -107,19 +75,14 @@ export function PageImageContextMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
-  const showOrdering = pageMenu && onMoveToTop && onMoveToBottom;
-  const visibleInsertItems = pageMenu && onInsert && insertionRange ? insertItems.filter(({ direction }) => {
-    const index = target.index + (direction === 'after' ? 1 : 0);
-    return index >= insertionRange.first && index <= insertionRange.last;
-  }) : [];
-  const canSetBlank = Boolean(onSetBlank);
+  const showPageImages = pageMenu && Boolean(onCopyPage || onExportPage || (onClearPageArtwork && hasArtwork));
 
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu) return;
     const bounds = menu.getBoundingClientRect();
     setPosition({ left: Math.max(8, Math.min(target.x, window.innerWidth - bounds.width - 8)), top: Math.max(8, Math.min(target.y, window.innerHeight - bounds.height - 8)) });
-  }, [target.x, target.y, visibleInsertItems.length, canSetBlank, showArtworkGroup, showArtworkHint, hasArtwork, pageMenu]);
+  }, [target.x, target.y, showPageImages, showArtworkGroup, showArtworkHint, hasArtwork, onTogglePrintOnly]);
   useLayoutEffect(() => {
     const focused = document.activeElement;
     previousFocus.current = target.focusReturn ?? (focused instanceof HTMLElement && !focused.closest('[data-page-options-menu]') ? focused : null);
@@ -196,100 +159,32 @@ export function PageImageContextMenu({
         </div>
       </>}
       {showArtworkHint && <p data-artwork-target-hint className="max-w-60 px-3 py-1.5 text-xs leading-4 text-muted-foreground">{t('sidebar.selectArtworkHint')}</p>}
-      {pageMenu && <>
-      {(showArtworkGroup || showArtworkHint) && <><div className="my-1 h-px bg-border" />
-        <p className="px-3 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">{t('sidebar.pageActions')}</p></>}
-      {visibleInsertItems.length > 0 && (
-        <>
-          {visibleInsertItems.map(({ direction, kind, Icon, label }) => (
-            <button key={label} type="button" role="menuitem"
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
-              onClick={() => run(() => onInsert?.(target, direction, kind))}>
-              <Icon size={14} aria-hidden="true" />
-              {t(label)}
-            </button>
-          ))}
-          <div className="my-1 h-px bg-border" />
-        </>
-      )}
-      {showOrdering && (
-        <>
-          <button
-            type="button"
-            role="menuitem"
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-50"
-            disabled={!canMoveToTop}
-            onClick={() => run(() => onMoveToTop?.(target))}
-          >
-            <ArrowUpToLine size={14} />
-            {t('sidebar.moveTop')}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-50"
-            disabled={!canMoveToBottom}
-            onClick={() => run(() => onMoveToBottom?.(target))}
-          >
-            <ArrowDownToLine size={14} />
-            {t('sidebar.moveBottom')}
-          </button>
-          <div className="my-1 h-px bg-border" />
-        </>
-      )}
-      {onTogglePrintOnly && <button type="button" role="menuitemcheckbox" aria-checked={printOnly} data-page-print-only
-        title={t('rightSidebar.printOnlyHint')} onClick={() => run(() => onTogglePrintOnly(target))}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted focus-visible:outline-none focus-visible:bg-muted">
-        <Printer size={14} aria-hidden="true" />{t('rightSidebar.printOnly')}
-        {printOnly && <Check size={14} className="ml-auto" aria-hidden="true" />}
-      </button>}
-      {onCopyPage && <button
-        type="button"
-        role="menuitem"
-        data-page-copy disabled={!canCopyPage || copyDisabled}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
-        onClick={() => run(() => onCopyPage(target))}
-      >
-        <Copy size={14} />
-        {t('layout.copyPage')}
-      </button>}
-      {onClearPageArtwork && hasArtwork && <button type="button" role="menuitem" data-page-clear-artwork
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
-        onClick={() => run(() => onClearPageArtwork(target))}>
-        <Eraser size={14} aria-hidden="true" />{t('sidebar.clearPageArtwork')}
-      </button>}
-      {onSetBlank && <button type="button" role="menuitem" data-page-set-blank
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
-        onClick={() => run(() => onSetBlank(target))}>
-        <File size={14} aria-hidden="true" />{t('sidebar.setBlank')}
-      </button>}
-      <div className="my-1 h-px bg-border" />
-      {onExportPage && <button
-        type="button"
-        role="menuitem" data-page-export
-        disabled={!canCopyPage}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
-        onClick={() => run(() => onExportPage(target))}
-      >
-        <Download size={14} />
-        {t('layout.exportPage')}
-      </button>}
-      {onDelete && <>
-      <button
-        type="button"
-        role="menuitem" data-page-delete data-page-delete-mode="with-script" disabled={!canDelete}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-500 transition-colors hover:bg-red-500/10 disabled:opacity-40"
-        title={t('sidebar.deletePageWithScriptHint')}
-        onClick={() => run(() => onDelete(target, 'with-script'))}
-      >
-        <Trash2 size={14} />
-        {t('sidebar.deletePageWithScript')}
-      </button>
-      <button type="button" role="menuitem" data-page-delete data-page-delete-mode="keep-script" disabled={!canDelete}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-500 transition-colors hover:bg-red-500/10 disabled:opacity-40"
-        title={t('sidebar.deletePageKeepScriptHint')} onClick={() => run(() => onDelete(target, 'keep-script'))}>
-        <Trash2 size={14} aria-hidden="true" />{t('sidebar.deletePageKeepScript')}
-      </button></>}
+      {showPageImages && <>
+        {(showArtworkGroup || showArtworkHint) && <div className="my-1 h-px bg-border" />}
+        {onCopyPage && <button type="button" role="menuitem" data-page-copy disabled={!canCopyPage || copyDisabled}
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
+          onClick={() => run(() => onCopyPage(target))}>
+          <Copy size={14} aria-hidden="true" />{t('layout.copyPage')}
+        </button>}
+        {onClearPageArtwork && hasArtwork && <button type="button" role="menuitem" data-page-clear-artwork
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
+          onClick={() => run(() => onClearPageArtwork(target))}>
+          <Eraser size={14} aria-hidden="true" />{t('sidebar.clearPageArtwork')}
+        </button>}
+        {onExportPage && <button type="button" role="menuitem" data-page-export disabled={!canCopyPage}
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
+          onClick={() => run(() => onExportPage(target))}>
+          <Download size={14} aria-hidden="true" />{t('layout.exportPage')}
+        </button>}
+      </>}
+      {!pageMenu && onTogglePrintOnly && <>
+        {(showArtworkGroup || showArtworkHint) && <div className="my-1 h-px bg-border" />}
+        <button type="button" role="menuitemcheckbox" aria-checked={printOnly} data-page-print-only
+          title={t('rightSidebar.printOnlyHint')} onClick={() => run(() => onTogglePrintOnly(target))}
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted focus-visible:outline-none focus-visible:bg-muted">
+          <Printer size={14} aria-hidden="true" />{t('rightSidebar.printOnly')}
+          {printOnly && <Check size={14} className="ml-auto" aria-hidden="true" />}
+        </button>
       </>}
     </div>
   );

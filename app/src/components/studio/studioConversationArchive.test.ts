@@ -81,13 +81,16 @@ describe('durable conversation archive', () => {
     await Promise.resolve();
     expect(transport.mock.calls.filter(([command]) => command === 'save_storyboard_conversation')).toHaveLength(1);
     archive.stage([{ ...pending, status: 'review', reply: 'Draft' }], null);
-    archive.stage([{ ...pending, status: 'applied', reply: 'Changed.' }], receipt);
+    const illustrationOutcome = { status: 'declined' as const, queued: 0, review: 0, applied: 0, declined: 0, failed: 0, retained: 2,
+      attempts: [{ candidate: 'session-only-render.png' }] };
+    archive.stage([{ ...pending, status: 'applied', reply: 'Changed.', illustrationOutcome }], receipt);
     unblock!();
     expect(await archive.flush()).toBe(true);
     const saves = transport.mock.calls.filter(([command]) => command === 'save_storyboard_conversation');
     expect(saves).toHaveLength(2);
     expect(saves[1][1]).toMatchObject({ conversationId: receipt.threadId, receipt, turns: [{ status: 'applied', retryRestricted: true }] });
-    expect(JSON.stringify(saves[1][1])).not.toMatch(/Temporary manuscript|stageIllustration|candidateId/);
+    expect(saves[1][1]).toMatchObject({ turns: [{ illustrationOutcome: { retained: 2 } }] });
+    expect(JSON.stringify(saves[1][1])).not.toMatch(/Temporary manuscript|stageIllustration|candidateId|session-only-render/);
     expect(await archive.activate({ kind: 'create' }, 'zh-CN', () => archive.flush(), restore)).toBe(true);
     expect(archive.getSnapshot().summary?.id).toBe('conversation-2');
     expect(await archive.activate({ kind: 'open', id: 'conversation-1' }, 'zh-CN', () => archive.flush(), restore)).toBe(true);

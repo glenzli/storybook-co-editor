@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { PageRegionEdit, RegionRect } from '../../project/model';
+import { getProjectLanguage, getProjectLanguageTags } from '../../project/languages';
+import type { PageRegionEdit, ProjectState, RegionRect } from '../../project/model';
+import { canMakeLegacyTextGeometryAutomatic, regionTextKey } from '../../project/pageComposition';
 import { getStoryTextRegionRects, type StoryPage, type StoryTextLayer } from '../../utils/storyPageRenderer';
 import type { CompositionRegion } from './compositionGeometry';
 
@@ -31,7 +33,7 @@ export function useStoryRegionRects(page?: StoryPage): StoryRegionRects {
 }
 
 export function automaticTextHeight(region: CompositionRegion): boolean {
-  return region.kind === 'text' && region.auto_height === true;
+  return region.kind === 'text' && (region.auto_height === true || region.legacy_layout === true);
 }
 
 export function effectiveRegionRect(region: CompositionRegion, textRects: StoryRegionRects): RegionRect {
@@ -51,13 +53,33 @@ export function storyPageWithTextRect(page: StoryPage, region: TextRegion, rect:
   const replace = (layer: StoryTextLayer): StoryTextLayer => {
     const matches = layer.id === region.id || region.legacy_layout && ((layer.id === 'main' && region.slot === 1)
       || (layer.id === 'author' && region.role === 'author'));
-    return matches ? { ...layer, id: region.id, rect, autoHeight: Boolean(region.auto_height || region.legacy_layout), offsetX: 0, offsetY: 0 } : layer;
+    const autoHeight = region.legacy_layout ? !layer.legacyFixedFrame : region.auto_height === true;
+    return matches ? { ...layer, id: region.id, rect, autoHeight, offsetX: 0, offsetY: 0 } : layer;
   };
-  return { ...page, textLayers: page.textLayers.map(replace), ...(page.hiddenTextLayers && { hiddenTextLayers: page.hiddenTextLayers.map(replace) }) };
+  return {
+    ...page,
+    textLayers: page.textLayers.map(replace),
+    ...(page.hiddenTextLayers && { hiddenTextLayers: page.hiddenTextLayers.map(replace) }),
+    ...(page.emptyLegacyTextLayers && { emptyLegacyTextLayers: page.emptyLegacyTextLayers.map(replace) }),
+  };
 }
 
 /** Persist the measured result of an actual geometry change, including any changed wrapping height. */
 export function measureEditedRegionRect(page: StoryPage | undefined, region: CompositionRegion, rect: RegionRect): RegionRect {
-  if (!page || region.kind !== 'text' || !region.auto_height && !region.legacy_layout) return rect;
+  if (!page || region.kind !== 'text' || !automaticTextHeight(region)) return rect;
   return measureStoryRegionRects(storyPageWithTextRect(page, region, rect))[region.id] ?? rect;
+}
+
+/** Commit the same measured frame from numeric controls and canvas gestures. */
+export function regionGeometryEdit(state: ProjectState, pageId: string, language: string, page: StoryPage | undefined,
+  region: CompositionRegion, rect: RegionRect, scope?: 'language' | 'shared'): PageRegionEdit {
+  const measured = measureEditedRegionRect(page, region, rect);
+  if (region.kind === 'image') return { id: region.id, kind: 'image', action: 'update', rect: measured };
+  const existingLocal = getProjectLanguage(state, language).region_text_overrides?.[regionTextKey(pageId, region.id)]?.rect;
+  const local = scope ? scope === 'language' : Boolean(existingLocal || region.legacy_layout && getProjectLanguageTags(state).length > 1);
+  return {
+    id: region.id, kind: 'text', action: 'update',
+    ...(local ? { language_rect: measured } : { rect: measured }),
+    ...(region.legacy_layout && { auto_height: canMakeLegacyTextGeometryAutomatic(state, pageId, region.id) }),
+  };
 }

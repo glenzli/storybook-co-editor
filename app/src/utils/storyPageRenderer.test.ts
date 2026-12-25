@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { effectiveRegionRect, regionGeometryEdit, storyPageWithTextRect } from '../components/canvas-tools/storyRegionRects';
 import { applyPageRegionEdits, adoptPageRegionArtwork, getPageComposition, setPageLayout } from '../project/pageComposition';
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectState } from '../project/model';
@@ -54,6 +55,84 @@ function measuringContext() {
 }
 
 describe('shared region rendering', () => {
+  it.each(['left', 'right'] as const)('projects a legacy %s-aligned box and preserves unedited anchors through promotion', alignment => {
+    const state: ProjectState = { ...base, default_language: 'en-US', languages: {
+      'en-US': { ...base.languages!['en-US'], script: '[Cover]\nCover\n[Author]\nAuthor\n[1]\nSmall birds sing\nA lantern is lit',
+        page_text_overrides: { '1': { offset_x: -58, offset_y: -325, text_align: alignment, max_width_percent: 62, readability_mode: 'panel' } } },
+    } };
+    const snapshot = structuredClone(state);
+    const { context } = measuringContext();
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    const page = buildStoryPages(resolveProjectLanguageState(state, 'en-US'))[1];
+    const legacy = layoutStoryPageText(context, page)[0];
+    const region = { ...getPageComposition(state, 'body', 'en-US')!.text_regions[0], kind: 'text' as const };
+    const frame = effectiveRegionRect(region, getStoryTextRegionRects(context, page));
+    expect(frame.y).toBeLessThan(.6);
+    expect(frame.y).not.toBe(region.rect.y);
+    expect(state).toEqual(snapshot);
+    expect(page.textLayers[0].rect).toBeUndefined();
+
+    const movedX = { ...frame, x: frame.x + .05 };
+    const movedY = { ...frame, y: frame.y + .05 };
+    const previewX = layoutStoryPageText(context, storyPageWithTextRect(page, region, movedX))[0];
+    const previewY = layoutStoryPageText(context, storyPageWithTextRect(page, region, movedY))[0];
+    expect(previewX.fontSize).toBe(legacy.fontSize);
+    expect(previewX.lines.map(line => line.text)).toEqual(legacy.lines.map(line => line.text));
+    expect(previewX.lines[0].y).toBeCloseTo(legacy.lines[0].y);
+    expect(previewX.lines[0].x - legacy.lines[0].x).toBeCloseTo(page.width * .05);
+    expect(previewY.lines[0].x).toBeCloseTo(legacy.lines[0].x);
+    expect(previewY.lines[0].y - legacy.lines[0].y).toBeCloseTo(page.height * .05);
+
+    const edit = regionGeometryEdit(state, 'body', 'en-US', page, region, movedX);
+    expect(edit).toMatchObject({ rect: { x: movedX.x, y: movedX.y }, auto_height: true });
+    const next = { ...state, ...applyPageRegionEdits(state, 'body', 'en-US', [edit]) };
+    const saved = buildStoryPages(resolveProjectLanguageState(next, 'en-US'))[1];
+    expect(layoutStoryPageText(context, saved)[0]).toEqual(previewX);
+    expect(next.languages!['en-US'].page_text_overrides).toEqual(state.languages!['en-US'].page_text_overrides);
+  });
+
+  it('converts only the selected edition and the independent byline on a legacy cover', () => {
+    const state: ProjectState = { ...base, languages: {
+      'en-US': { ...base.languages!['en-US'], cover_text_settings: { offset_x: -50, offset_y: -276 },
+        author_text_settings: { offset_x: 76, offset_y: -195, text_align: 'right' } },
+      'zh-CN': { ...base.languages!['zh-CN'], author_text_settings: { offset_x: -182, offset_y: 4 } },
+    } };
+    const { context } = measuringContext();
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    const before = (language: string) => buildStoryPages(resolveProjectLanguageState(state, language))[0];
+    const page = before('en-US');
+    const author = { ...getPageComposition(state, 'cover', 'en-US')!.text_regions[1], kind: 'text' as const };
+    const frames = getStoryTextRegionRects(context, page);
+    expect(frames['text-1'].y).not.toBe(frames.author.y);
+    const moved = { ...frames.author, x: frames.author.x - .04 };
+    const edit = regionGeometryEdit(state, 'cover', 'en-US', page, author, moved);
+    expect(edit).toMatchObject({ language_rect: { x: moved.x, y: moved.y }, auto_height: true });
+    expect(edit.rect).toBeUndefined();
+    const next = { ...state, ...applyPageRegionEdits(state, 'cover', 'en-US', [edit]) };
+    const english = buildStoryPages(resolveProjectLanguageState(next, 'en-US'))[0];
+    const chinese = buildStoryPages(resolveProjectLanguageState(next, 'zh-CN'))[0];
+    const preview = layoutStoryPageText(context, storyPageWithTextRect(page, author, moved));
+    expect(layoutStoryPageText(context, english)[1]).toEqual(preview[1]);
+    expect(layoutStoryPageText(context, english)[1].lines[0].y).toBeCloseTo(layoutStoryPageText(context, page)[1].lines[0].y);
+    expect(layoutStoryPageText(context, english)[0].lines).toEqual(layoutStoryPageText(context, page)[0].lines);
+    expect(chinese.textLayers[1].rect).toBeUndefined();
+    expect(layoutStoryPageText(context, chinese)[1].lines).toEqual(layoutStoryPageText(context, before('zh-CN'))[1].lines);
+    expect(next.languages!['zh-CN']).toEqual(state.languages!['zh-CN']);
+  });
+
+  it('measures empty legacy cover and hidden title boxes without publishing either', () => {
+    const state: ProjectState = { ...base, visible_images: ['cover.png', 'title.png'], page_settings: { '1': { hide_text: true } },
+      global_script: '[Cover]\n[Author]\n[Title]\nThe title', title_text_settings: { offset_y: -205 }, author_text_settings: { offset_y: -65 } };
+    const { context } = measuringContext();
+    const [cover, title] = buildStoryPages(state);
+    expect(layoutStoryPageText(context, cover)).toEqual([]);
+    expect(layoutStoryPageText(context, title)).toEqual([]);
+    const coverFrames = getStoryTextRegionRects(context, cover);
+    expect(coverFrames['text-1'].height).toBeGreaterThan(0);
+    expect(coverFrames.author.y).not.toBe(coverFrames['text-1'].y);
+    expect(getStoryTextRegionRects(context, title)['text-1'].y).toBeLessThan(.68);
+  });
+
   it('keeps legacy cover/byline and artwork settings until layout is actually activated', () => {
     const state = resolveProjectLanguageState(base, 'en-US');
     const [cover, body] = buildStoryPages(state, state.visible_images.map(url), url);
@@ -79,6 +158,20 @@ describe('shared region rendering', () => {
     expect(body.textLayers.map(layer => layer.text)).toEqual(['Forest', 'A bird in the trees.']);
     expect(body.textLayers[1]).toMatchObject({ id: secondText, rect: { x: .55, y: .7, width: .4, height: .25 }, color: '#112233', fontSize: 42, alignment: 'right' });
     expect(zh[1].textLayers[1].rect).not.toEqual(body.textLayers[1].rect);
+  });
+
+  it('writes existing explicit local and shared geometry back to their respective fields', () => {
+    const { state, secondText } = makeComposition(true);
+    const local = { ...getPageComposition(state, 'body', 'en-US')!.text_regions.find(region => region.id === secondText)!, kind: 'text' as const };
+    const shared = { ...getPageComposition(state, 'body', 'zh-CN')!.text_regions.find(region => region.id === secondText)!, kind: 'text' as const };
+    const localTarget = { ...local.rect, y: local.rect.y - .03 };
+    const sharedTarget = { ...shared.rect, y: shared.rect.y - .03 };
+    expect(regionGeometryEdit(state, 'body', 'en-US', undefined, local, localTarget)).toEqual({
+      id: secondText, kind: 'text', action: 'update', language_rect: localTarget,
+    });
+    expect(regionGeometryEdit(state, 'body', 'zh-CN', undefined, shared, sharedTarget)).toEqual({
+      id: secondText, kind: 'text', action: 'update', rect: sharedTarget,
+    });
   });
 
   it('fits and wraps each text box independently at a consistent logical resolution', () => {

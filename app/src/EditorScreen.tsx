@@ -1,7 +1,7 @@
 import { version as appVersion } from '../package.json';
 import { useContext, useEffect, useState, useMemo, useRef, useCallback, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { DragEndEvent } from '@dnd-kit/core';
+import { listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { Image as ImageIcon, BookOpen, Copy, Info, LayoutTemplate, Type, XOctagon, Trash2, ZoomIn } from 'lucide-react';
@@ -26,7 +26,6 @@ import {
   updateProjectLanguage,
   updateProjectLanguageScript,
 } from './project/languages';
-import { ProImage } from './components/ProImage';
 import { createLogger } from './utils/logger';
 import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
@@ -36,15 +35,14 @@ import { CanvasTools, type CanvasTool } from './components/CanvasTools';
 import { CompositionCanvas } from './components/CompositionCanvas';
 import { canClearRegionSelectionOnEscape, compositionRegions, regionForCanvasTool, regionLabel, sameRegionRect, selectedFullPageArtwork,
   type CompositionRegion } from './components/canvas-tools/compositionGeometry';
-import { useStoryRegionRects } from './components/canvas-tools/storyRegionRects';
+import { regionGeometryEdit, useStoryRegionRects } from './components/canvas-tools/storyRegionRects';
 import { ProjectConfigurationDialog } from './components/ProjectConfigurationDialog';
-import { ScriptPanel } from './components/right-sidebar/ScriptPanel';
+import { ScriptPanel, type ScriptDraftRequest } from './components/right-sidebar/ScriptPanel';
 import './components/canvasWorkspace.css';
 import { PageImageContextMenu, type PageImageMenuInfo, type PageImageMenuTarget } from './components/PageImageContextMenu';
 import { AiIntegrationDialog } from './components/ai/AiIntegrationDialog';
 import type { useAiSettings } from './components/ai/aiSettings';
 import { waitForProjectFonts } from './utils/fonts';
-import { StoryTextOverlay } from './components/StoryTextOverlay';
 import {
   buildStoryPages,
   getDefaultExportFilename,
@@ -66,34 +64,15 @@ import { ElectronicPdfExportDialog } from './components/ElectronicPdfExportDialo
 import type { ElectronicPdfExportSecrets } from './utils/electronicPdfSettings';
 import { writeElectronicPdf } from './utils/pdfExportFinalizer';
 import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n';
-import {
-  deletePage,
-  canDeletePage,
-  canMovePage,
-  clearPageArtwork,
-  canSetStoryPageBlank,
-  pageHasArtwork,
-  getFrontMatterPageCount,
-  getPageInsertionIndex,
-  getPageInsertionRange,
-  getPageMoveRange,
-  hasPlannedPages,
-  insertBlankPage,
-  insertPageKeepingScript,
-  insertStoryPage,
-  movePage,
-  setStoryPageBlank,
-  type PageInsertionDirection,
-  type PageInsertionKind,
-  type PageDeletionMode,
-} from './editor/pageCollection';
+import { clearPageArtwork, pageHasArtwork, getFrontMatterPageCount, hasPlannedPages } from './editor/pageCollection';
+import { planScriptPages } from './editor/scriptPages';
 import { captureUnambiguousArtworkTarget, resolveArtworkTarget, type ArtworkTarget } from './editor/artworkTargets';
 import { artworkClipboardAction, artworkClipboardFocus, useArtworkClipboard, type ArtworkClipboardFocus,
   type ClipboardCopyNotice } from './editor/artworkClipboard';
-import { planAnchoredImageImport, type ImageImportAnchor, type ImageImportMode, type ImageImportResult, type ImportedImage } from './editor/localImageImport';
+import { planAnchoredImageImport, type ImageImportAnchor, type ImageImportResult, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport, type ImageDropRoute } from './editor/useLocalImageImport';
 import { getStoryboard } from './project/storyboard';
-import { applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getPageComposition, getPageRegionText, newPageRegionId, regionTextKey, requiresPageComposition, setPageLayout } from './project/pageComposition';
+import { applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getPageComposition, newPageRegionId, setPageLayout } from './project/pageComposition';
 import { reconcileExternalProject } from './project/reconcile';
 import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
@@ -101,6 +80,7 @@ import type { StudioActivity } from './storyboard/contract';
 import type { WorkspaceAssets } from './project/instance';
 import { loadPreviewImage } from './editor/imagePreview';
 import { StudioDock } from './components/studio/StudioDock';
+import { ILLUSTRATION_NOTIFICATION_OPEN, isIllustrationNotificationTarget, type IllustrationNotificationOpen } from './components/studio/illustrationNotifications';
 import { StudioBlankPage, type StudioBlankPageProps } from './components/studio/StudioBlankPage';
 import type { useStudioModels } from './components/studio/studioModels';
 import { getElectronicStoryPageCount, isBackCoverPage, isPagePrintOnly, isPageTextHidden, isStoryDraftPlaceholder,
@@ -117,7 +97,10 @@ interface ConversationRequests {
   workspaceId: string | null;
   composer: number;
   manuscript: number;
+  script: number;
+  scriptDraft?: ScriptDraftRequest;
   redraw?: { id: number; pageId: string; regionId?: string };
+  illustrationNotification?: IllustrationNotificationOpen;
 }
 
 interface EditorScreenProps {
@@ -155,7 +138,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const trashedImages = useMemo(() => [...(projectState?.trashed_images ?? [])].slice(-ARTWORK_TRASH_LIMIT).reverse(), [projectState?.trashed_images]);
   const { notice: clipboardNotice, copying: isCopyingArtwork, copy: copyArtworkTransfer, read: readArtworkTransfer, fail: reportCopyError } = useArtworkClipboard();
   const pageIds = useMemo(() => projectState ? getStoryboard(projectState).page_ids : [], [projectState]);
-  const insertionRange = useMemo(() => projectState ? getPageInsertionRange(projectState) : undefined, [projectState]);
   const [selection, setSelection] = useState<{ workspaceId: string; pageId: string | null } | null>(null);
   const selectionRef = useRef<typeof selection>(null);
   const [regionSelection, setRegionSelection] = useState<{ workspaceId: string; pageId: string; regionId: string } | null>(null);
@@ -274,10 +256,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     tool: null, active: 'conversation',
   });
   const [conversationRequests, setConversationRequests] = useState<ConversationRequests>({
-    workspaceId: activeWorkspaceId, composer: 0, manuscript: 0,
+    workspaceId: activeWorkspaceId, composer: 0, manuscript: 0, script: 0,
   });
   if (conversationRequests.workspaceId !== activeWorkspaceId) {
-    setConversationRequests({ workspaceId: activeWorkspaceId, composer: 0, manuscript: 0 });
+    setConversationRequests({ workspaceId: activeWorkspaceId, composer: 0, manuscript: 0, script: 0 });
     setRightWorkspace({ tool: null, active: 'conversation' });
   }
   const [studioActivity, setStudioActivity] = useState<StudioActivity>('idle');
@@ -286,7 +268,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     setIsRightOpen(true);
     setRightWorkspace(previous => previous.active === 'conversation' ? previous : { ...previous, active: 'conversation' });
   }, []);
-  const openConversation = useCallback((target: 'composer' | 'manuscript') => {
+  const openConversation = useCallback((target: 'composer' | 'manuscript' | 'script') => {
     showConversation();
     setConversationRequests(previous => ({ ...previous, [target]: previous[target] + 1 }));
   }, [showConversation]);
@@ -296,6 +278,22 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       ...previous, redraw: { id: (previous.redraw?.id ?? 0) + 1, pageId, ...(regionId && { regionId }) },
     }));
   }, [showConversation]);
+  useEffect(() => {
+    let disposed = false;
+    const unsubscribe = listen<unknown>(ILLUSTRATION_NOTIFICATION_OPEN, ({ payload }) => {
+      if (disposed || !isIllustrationNotificationTarget(payload)) return;
+      const snapshot = getProjectSnapshot();
+      if (!snapshot || snapshot.workspace_id !== payload.workspaceId) return;
+      if (getProjectLanguageTags(snapshot.state).includes(payload.language)) setActiveContentLanguage(payload.language);
+      clearRegionSelection();
+      showConversation();
+      setConversationRequests(previous => previous.workspaceId === payload.workspaceId ? {
+        ...previous, illustrationNotification: { ...payload, request: (previous.illustrationNotification?.request ?? 0) + 1 },
+      } : previous);
+    });
+    const stop = unsubscribe.catch(() => undefined);
+    return () => { disposed = true; void stop.then(unlisten => unlisten?.()); };
+  }, [clearRegionSelection, getProjectSnapshot, showConversation]);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
   const [webPublicationProgress, setWebPublicationProgress] = useState<PublicationExportProgress | null>(null);
   const [isElectronicPdfExportOpen, setIsElectronicPdfExportOpen] = useState(false);
@@ -319,11 +317,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   // Canvas & Viewport
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const textRef = useRef<HTMLDivElement>(null);
-  const authorTextRef = useRef<HTMLDivElement>(null);
   const [canvasScale, setCanvasScale] = useState(1);
-  const [xyBounds, setXyBounds] = useState({ minX: -500, maxX: 500, minY: -500, maxY: 500 });
-  const [authorBounds, setAuthorBounds] = useState({ minX: -500, maxX: 500, minY: -500, maxY: 40 });
   const [extractedColors, setExtractedColors] = useState<string[]>([]);
 
 
@@ -339,6 +333,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const resolvedContentLanguage = contentLanguages.includes(activeContentLanguage)
     ? activeContentLanguage
     : defaultContentLanguage;
+  const openScript = useCallback(() => openConversation('script'), [openConversation]);
+  const stageScriptDraft = useCallback((text: string) => {
+    showConversation();
+    setConversationRequests(previous => ({
+      ...previous, script: previous.script + 1,
+      scriptDraft: { id: previous.script + 1, text, language: resolvedContentLanguage },
+    }));
+  }, [resolvedContentLanguage, showConversation]);
   const activeProjectState = useMemo(
     () => projectState ? resolveProjectLanguageState(projectState, resolvedContentLanguage) : null,
     [projectState, resolvedContentLanguage],
@@ -349,6 +351,17 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const selectedRegionId = regionSelection && regionSelection.workspaceId === activeWorkspaceId && regionSelection.pageId === selectedPageId
     && selectedComposition && compositionRegions(selectedComposition).some(region => region.id === regionSelection.regionId)
     ? regionSelection.regionId : null;
+  const canvasTool = images.length ? rightWorkspace.tool : null;
+  const canvasToolActive = canvasTool !== null && rightWorkspace.active === 'tool';
+  const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
+  const inspectorRegionId = canvasTool && selectedComposition
+    ? regionForCanvasTool(canvasTool, compositionRegions(selectedComposition), selectedRegionId) : selectedRegionId;
+  const getInspectorRegionId = useCallback((state: ProjectState) => {
+    const pageId = getSelectedPageId(state);
+    const selection = getSelectedRegionId(state);
+    const composition = pageId && getPageComposition(state, pageId, resolvedContentLanguage);
+    return canvasTool && composition ? regionForCanvasTool(canvasTool, compositionRegions(composition), selection) : selection;
+  }, [canvasTool, getSelectedPageId, getSelectedRegionId, resolvedContentLanguage]);
 
   const updateActiveProjectState = useCallback((updates: Partial<ProjectState>) => {
     if (!activeWorkspaceId || !projectState || getProjectSnapshot()?.workspace_id !== activeWorkspaceId) return;
@@ -363,9 +376,41 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return false;
     const patch = updateProjectLanguageScript(snapshot.state, resolvedContentLanguage, script, expectedScript);
     if (!patch) return false;
-    updateProjectState(patch, { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
-    return true;
+    return script === expectedScript || Boolean(updateProjectState(patch, {
+      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+    }));
   }, [activeWorkspaceId, getProjectSnapshot, resolvedContentLanguage, updateProjectState]);
+
+  const applyScriptDraft = useCallback((script: string, expectedScript: string): boolean => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId
+        || getProjectLanguage(snapshot.state, resolvedContentLanguage).script !== expectedScript) return false;
+    const plan = planScriptPages(snapshot.state, resolvedContentLanguage, script);
+    if (!plan.ok) return false;
+    if ((plan.removedWithArtwork || plan.removedWithTranslations) && !window.confirm(t('rightSidebar.scriptConfirmRemoval', {
+      count: plan.removed, artwork: plan.removedWithArtwork, translations: plan.removedWithTranslations,
+    }))) return false;
+
+    const before = getStoryboard(snapshot.state).page_ids;
+    const selected = getSelectedPageId(snapshot.state);
+    try {
+      const updated = updateProjectState(plan.updates, {
+        workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+      });
+      if (!updated) return false;
+      if (plan.structureChanged) {
+        const after = getStoryboard(updated).page_ids;
+        if (!selected || !after.includes(selected)) {
+          const index = selected ? before.indexOf(selected) : 0;
+          selectPageId(after[Math.max(0, Math.min(index, after.length - 1))] ?? null);
+        }
+      }
+      return true;
+    } catch (error) {
+      alert(localizeAppError(error));
+      return false;
+    }
+  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, resolvedContentLanguage, selectPageId, t, updateProjectState]);
 
   const handleAddContentLanguage = useCallback((language: string, seed?: ProjectLanguageSeed) => {
     if (!activeWorkspaceId) return;
@@ -456,7 +501,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [activeWorkspaceId, getProjectSnapshot, updateProjectState, workspaceImageUrl]);
 
   const selectedPageImageUrl = selectedIdx === null ? null : images[selectedIdx] || null;
-  const selectedImageRegion = selectedComposition?.image_regions.find(region => region.id === selectedRegionId);
+  const imageRegionId = canvasTool === 'image' ? inspectorRegionId : selectedRegionId;
+  const selectedImageRegion = selectedComposition?.image_regions.find(region => region.id === imageRegionId);
   const selectedImageUrl = selectedImageRegion
     ? selectedImageRegion.source ? workspaceImageUrl(selectedImageRegion.source) : null
     : selectedPageImageUrl;
@@ -493,28 +539,21 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [selectedImageUrl]);
 
   const parsedStory = useMemo(() => parseStoryScript(globalScript), [globalScript]);
-  const parsedAuthor = parsedStory.author;
   const storyPages = useMemo(() => {
     if (!activeProjectState) return [];
     return buildStoryPages(activeProjectState, images, workspaceImageUrl);
   }, [activeProjectState, images, workspaceImageUrl]);
   const getPageMenuInfo = useCallback((index: number): PageImageMenuInfo => {
-    if (!projectState || !activeWorkspaceId || !pageIds[index]) return { hasArtwork: false, canCopyPage: false, canSetBlank: false,
-      canDelete: false, canMoveToTop: false, canMoveToBottom: false };
+    if (!projectState || !activeWorkspaceId || !pageIds[index]) return { hasArtwork: false, canCopyPage: false };
     const hasArtwork = pageHasArtwork(projectState, index);
-    const artwork = captureUnambiguousArtworkTarget({ workspace_id: activeWorkspaceId, state: projectState }, pageIds[index]);
-    const range = getPageMoveRange(projectState);
-    const canMove = canMovePage(projectState, index);
+    const artwork = captureUnambiguousArtworkTarget({ workspace_id: activeWorkspaceId, state: projectState },
+      pageIds[index], index === selectedIdx ? selectedRegionId ?? undefined : undefined);
     return {
       hasArtwork,
       canCopyPage: hasArtwork || Boolean(storyPages[index]?.textLayers.some(layer => layer.text.trim())),
-      canSetBlank: canSetStoryPageBlank(projectState, index),
-      canDelete: canDeletePage(projectState, index),
-      canMoveToTop: canMove && index > range.first,
-      canMoveToBottom: canMove && index < range.last,
       artwork,
     };
-  }, [activeWorkspaceId, pageIds, projectState, storyPages]);
+  }, [activeWorkspaceId, pageIds, projectState, selectedIdx, selectedRegionId, storyPages]);
 
   const selectedPage = selectedIdx !== null ? storyPages[selectedIdx] : undefined;
   const textRegionRects = useStoryRegionRects(selectedPage);
@@ -534,21 +573,12 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [pageIds, parsedStory, projectState, storyPages, t]);
   const selectedPlaceholder = selectedIdx === null ? undefined : storyPlaceholders[selectedIdx];
   if (!images.length && rightWorkspace.tool) setRightWorkspace({ tool: null, active: 'conversation' });
-  const canvasTool = images.length ? rightWorkspace.tool : null;
-  const canvasToolActive = canvasTool !== null && rightWorkspace.active === 'tool';
-  const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
-  const regionSelectionCanClear = composed || canvasToolActive && canvasTool === 'layout';
-  const previewTextLayout = Boolean(selectedPlaceholder && !composed && activeCanvasTool === 'text');
-  const currentText = selectedPage?.textLayers.find(layer => layer.id === 'main' || layer.slot === 1)?.text || '';
+  const regionSelectionCanClear = composed || Boolean(activeCanvasTool);
 
-  const editRegions = (edits: PageRegionEdit[], expectedText?: { regionId: string; text: string }): boolean => {
+  const editRegions = (edits: PageRegionEdit[]): boolean => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || !selectedPageId || getSelectedPageId(snapshot.state) !== selectedPageId) return false;
     const state = snapshot.state;
-    if (expectedText) {
-      const region = getPageComposition(state, selectedPageId, resolvedContentLanguage)?.text_regions.find(item => item.id === expectedText.regionId);
-      if (!region || getPageRegionText(state, selectedPageId, region, resolvedContentLanguage) !== expectedText.text) return false;
-    }
     try {
       const updated = updateProjectState(applyPageRegionEdits(state, selectedPageId, resolvedContentLanguage, edits), {
         workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified,
@@ -586,7 +616,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }
   };
   const openRegionTool = (region: CompositionRegion) => {
-    if (!selectedPageId || (!composed && !chooseLayout('free'))) return;
+    if (!selectedPageId) return;
     selectRegionId(selectedPageId, region.id);
     setIsRightOpen(true);
     setRightWorkspace({ tool: region.kind, active: 'tool' });
@@ -602,7 +632,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       return;
     }
     const regions = selectedComposition ? compositionRegions(selectedComposition) : [];
-    const nextRegionId = regionForCanvasTool(tool, composed, regions, selectedRegionId);
+    const nextRegionId = regionForCanvasTool(tool, regions, selectedRegionId);
     if (nextRegionId === null) clearRegionSelection();
     else if (nextRegionId !== selectedRegionId) selectRegionId(selectedPageId, nextRegionId);
     setIsRightOpen(true);
@@ -625,21 +655,16 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       : { x: .08 + (count % 3) * .12, y: .48 + (count % 3) * .08, width: .6, height: .25 };
     if (editRegions([{ id, kind, action: 'create', rect }])) selectRegionId(selectedPageId, id);
   };
-  const commitRegionRect = (region: CompositionRegion, rect: RegionRect) => {
+  const commitRegionRect = (region: CompositionRegion, rect: RegionRect, scope?: 'language' | 'shared') => {
     const snapshot = getProjectSnapshot();
-    if (!snapshot || !selectedPageId || snapshot.workspace_id !== activeWorkspaceId || getSelectedPageId(snapshot.state) !== selectedPageId) return;
+    if (!snapshot || !selectedPageId || snapshot.workspace_id !== activeWorkspaceId || getSelectedPageId(snapshot.state) !== selectedPageId
+        || snapshot.state.last_modified !== projectState?.last_modified || getInspectorRegionId(snapshot.state) !== region.id) return;
     const currentComposition = getPageComposition(snapshot.state, selectedPageId, resolvedContentLanguage);
     const current = currentComposition && compositionRegions(currentComposition).find(item => item.id === region.id);
     if (!current || current.kind !== region.kind || !sameRegionRect(current.rect, region.rect)
-        || current.kind === 'text' && region.kind === 'text' && current.auto_height !== region.auto_height
-        || getSelectedRegionId(snapshot.state) !== region.id) return;
-    const local = region.kind === 'text' && getProjectLanguage(snapshot.state, resolvedContentLanguage).region_text_overrides?.[regionTextKey(selectedPageId, region.id)]?.rect;
-    editRegions([{ id: region.id, kind: region.kind, action: 'update', ...(local ? { language_rect: rect } : { rect }) }]);
-  };
-  const askAiRegion = (region: CompositionRegion) => {
-    if (!selectedPageId || !isAiAvailable) return;
-    selectRegionId(selectedPageId, region.id);
-    openIllustrationConversation(selectedPageId, region.id);
+        || current.kind === 'text' && region.kind === 'text'
+        && (current.auto_height !== region.auto_height || current.legacy_layout !== region.legacy_layout)) return;
+    editRegions([regionGeometryEdit(snapshot.state, selectedPageId, resolvedContentLanguage, selectedPage, current, rect, scope)]);
   };
 
   useEffect(() => {
@@ -675,65 +700,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (viewportRef.current) ro.observe(viewportRef.current);
     return () => ro.disconnect();
   }, [canvasW, canvasH]);
-
-  // Measure each rendered text layer independently in unscaled canvas coordinates.
-  useEffect(() => {
-    if (selectedIdx === null || (!textRef.current && !authorTextRef.current)) return;
-    const boundsFor = (element: HTMLDivElement) => {
-      const horizontalOffset = Math.max(0, (canvasW - element.scrollWidth) / 2);
-      return {
-        minX: -Math.floor(horizontalOffset),
-        maxX: Math.floor(horizontalOffset),
-        minY: Math.min(40, Math.floor(-(canvasH - 40 - element.scrollHeight))),
-        maxY: 40,
-      };
-    };
-    const measureBounds = () => {
-      if (textRef.current) setXyBounds(boundsFor(textRef.current));
-      if (authorTextRef.current) setAuthorBounds(boundsFor(authorTextRef.current));
-    };
-
-    measureBounds();
-    const ro = new ResizeObserver(measureBounds);
-    if (textRef.current) ro.observe(textRef.current);
-    if (authorTextRef.current) ro.observe(authorTextRef.current);
-    return () => ro.disconnect();
-  }, [selectedIdx, currentText, parsedAuthor, canvasW, canvasH, previewTextLayout, activeProjectState?.cover_text_settings?.font_size, activeProjectState?.inner_text_settings?.font_size, activeProjectState?.author_text_settings?.font_size]);
-
-
-  const warnAboutFrontMatter = useCallback(() => alert(t('studio.frontMatterFixed', {
-    defaultValue: 'The cover and title page stay before the story. You can edit their text or replace their artwork.',
-  })), [t]);
-
-  const movePageById = useCallback((movingId: string, targetId: string) => {
-    const snapshot = getProjectSnapshot();
-    if (!snapshot) return;
-    const state = snapshot.state;
-    const ids = getStoryboard(state).page_ids;
-    const from = ids.indexOf(movingId);
-    const to = ids.indexOf(targetId);
-    if (from < 0 || to < 0 || from === to) return;
-    if (!canMovePage(state, from)) { alert(t('sidebar.fixedPageOrder')); return; }
-    updateProjectState(movePage(state, from, to), { workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified });
-  }, [getProjectSnapshot, updateProjectState, t]);
-
-  const handleDragEnd = useCallback((event: DragEndEvent) => {
-    if (event.over && event.active.id !== event.over.id) movePageById(String(event.active.id), String(event.over.id));
-  }, [movePageById]);
-
-  const handleMoveToTop = useCallback((target: PageImageMenuTarget) => {
-    const current = getMenuPageTarget(target);
-    if (!current || !canMovePage(current.snapshot.state, current.index)) return;
-    const first = getPageMoveRange(current.snapshot.state).first;
-    movePageById(target.pageId, getStoryboard(current.snapshot.state).page_ids[first]);
-  }, [getMenuPageTarget, movePageById]);
-
-  const handleMoveToBottom = useCallback((target: PageImageMenuTarget) => {
-    const current = getMenuPageTarget(target);
-    if (!current || !canMovePage(current.snapshot.state, current.index)) return;
-    const last = getPageMoveRange(current.snapshot.state).last;
-    movePageById(target.pageId, getStoryboard(current.snapshot.state).page_ids[last]);
-  }, [getMenuPageTarget, movePageById]);
 
   const performElectronicPdfExport = useCallback(async (
     electronicPdfSettings: ElectronicPdfSettings,
@@ -939,24 +905,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }), source);
   }, [copyArtworkTransfer, copyOriginal, getProjectSnapshot, reportCopyError]);
 
-  const handleDelete = useCallback((target: PageImageMenuTarget, mode: PageDeletionMode) => {
-    const current = getMenuPageTarget(target);
-    if (!current) return;
-    const { snapshot, index, pageId } = current;
-    if (!canDeletePage(snapshot.state, index)) {
-      warnAboutFrontMatter();
-      return;
-    }
-    const selected = getSelectedPageId(snapshot.state) === pageId;
-    const updated = updateProjectState(deletePage(snapshot.state, index, mode), {
-      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
-    });
-    if (selected && updated) {
-      const remaining = getStoryboard(updated).page_ids;
-      selectPageId(remaining[Math.min(index, remaining.length - 1)] ?? null);
-    }
-  }, [getMenuPageTarget, getSelectedPageId, selectPageId, updateProjectState, warnAboutFrontMatter]);
-
   const handleOpenTrash = () => setShowTrashModal(true);
 
   const handleCopyTrash = (filename: string) => {
@@ -968,11 +916,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }, true), filename);
   };
 
-  const getLocalImageImportAnchor = useCallback((mode: ImageImportMode): ImageImportAnchor | undefined => {
+  const getLocalImageImportAnchor = useCallback((): ImageImportAnchor | undefined => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return undefined;
     const pageId = getSelectedPageId(snapshot.state);
-    if (mode === 'new-pages') return { pageId };
     const target = pageId && captureUnambiguousArtworkTarget(snapshot, pageId, getSelectedRegionId(snapshot.state) ?? undefined);
     return target ? { pageId: target.pageId, regionId: target.regionId, source: target.source } : undefined;
   }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId]);
@@ -980,38 +927,36 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const getImageDropRoute = useCallback((element: Element | null): ImageDropRoute | undefined => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
-    const pageId = getSelectedPageId(snapshot.state);
-    if (element?.closest('[data-page-sidebar]')) {
-      const hovered = element.closest<HTMLElement>('[data-page-thumbnail-id]')?.dataset.pageThumbnailId;
-      return { mode: 'new-pages', anchor: { pageId: hovered && getStoryboard(snapshot.state).page_ids.includes(hovered) ? hovered : pageId } };
-    }
+    const onSidebar = Boolean(element?.closest('[data-page-sidebar]'));
     const onInspector = Boolean(element?.closest('[data-canvas-inspector="image"]'));
-    if (!onInspector && !element?.closest('[data-canvas-viewport]')) return;
-    if (!pageId) return { error: 'IMAGE_IMPORT_PAGE_REQUIRED' };
-    const preferred = onInspector ? getSelectedRegionId(snapshot.state) ?? undefined
+    if (!onSidebar && !onInspector && !element?.closest('[data-canvas-viewport]')) return;
+    const current = getSelectedPageId(snapshot.state);
+    const pageId = onSidebar ? element?.closest<HTMLElement>('[data-page-thumbnail-id]')?.dataset.pageThumbnailId : current;
+    if (!pageId) return { error: snapshot.state.visible_images.length ? 'IMAGE_IMPORT_ARTWORK_TARGET_REQUIRED' : 'IMAGE_IMPORT_PAGE_REQUIRED' };
+    const preferred = onInspector ? getInspectorRegionId(snapshot.state) ?? undefined
+      : onSidebar && pageId === current ? getSelectedRegionId(snapshot.state) ?? undefined
       : element?.closest<HTMLElement>('[data-composition-region][data-region-kind="image"]')?.dataset.compositionRegion
         ?? element?.closest<HTMLElement>('[data-resize-region]')?.dataset.resizeRegion
         ?? element?.closest<HTMLElement>('[data-image-region]')?.dataset.imageRegion;
     const target = captureUnambiguousArtworkTarget(snapshot, pageId, preferred);
-    return target ? { mode: 'artwork', anchor: { pageId: target.pageId, regionId: target.regionId, source: target.source } }
+    return target ? { anchor: { pageId: target.pageId, regionId: target.regionId, source: target.source } }
       : { error: 'IMAGE_IMPORT_ARTWORK_TARGET_REQUIRED' };
-  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId]);
+  }, [activeWorkspaceId, getInspectorRegionId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId]);
 
-  const handleImportedImages = useCallback((imported: ImportedImage[], anchor: ImageImportAnchor, mode: ImageImportMode) => {
+  const handleImportedImages = useCallback((imported: ImportedImage[], anchor: ImageImportAnchor) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot) return { added: 0, duplicates: 0, trashed: 0 };
     const state = snapshot.state;
-    const plan = planAnchoredImageImport(state, imported, anchor, mode);
+    const plan = planAnchoredImageImport(state, imported, anchor, 'artwork');
     if (plan.added > 0) {
       const updated = updateProjectState(plan.updates, { workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified });
       if (updated && plan.selectedIndex !== null) {
         const pageId = getStoryboard(updated).page_ids[plan.selectedIndex];
-        if (mode === 'new-pages') selectPageId(pageId);
-        else if (anchor.regionId && getSelectedPageId(updated) === pageId) selectRegionId(pageId, anchor.regionId);
+        if (anchor.regionId && getSelectedPageId(updated) === pageId) selectRegionId(pageId, anchor.regionId);
       }
     }
     return { added: plan.added, duplicates: plan.duplicates, trashed: plan.trashed };
-  }, [getProjectSnapshot, getSelectedPageId, selectPageId, selectRegionId, updateProjectState]);
+  }, [getProjectSnapshot, getSelectedPageId, selectRegionId, updateProjectState]);
 
   const localImportEnabled = isLoaded && activeTab === 'edit' && !isSaving && !showTrashModal
     && !isAiIntegrationOpen && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
@@ -1025,15 +970,16 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     getDropRoute: getImageDropRoute,
     readClipboard: readClipboardImage,
     onImported: handleImportedImages,
+    onPageRequired: openScript,
   });
   const { pasteImage: pasteLocalImage, chooseFiles: chooseLocalFiles, reportError: reportImportError } = localImport;
   const handlePasteArtwork = useCallback((target: ArtworkTarget) => {
     if (!resolveArtworkTarget(getProjectSnapshot(), target)) { reportImportError('STALE_PROJECT_STATE'); return; }
-    void pasteLocalImage('artwork', { pageId: target.pageId, regionId: target.regionId, source: target.source });
+    void pasteLocalImage({ pageId: target.pageId, regionId: target.regionId, source: target.source });
   }, [getProjectSnapshot, pasteLocalImage, reportImportError]);
   const handleImportArtwork = (target: ArtworkTarget) => {
     if (!resolveArtworkTarget(getProjectSnapshot(), target)) { reportImportError('STALE_PROJECT_STATE'); return; }
-    void chooseLocalFiles('artwork', { pageId: target.pageId, regionId: target.regionId, source: target.source });
+    void chooseLocalFiles({ pageId: target.pageId, regionId: target.regionId, source: target.source });
   };
 
   const performArtworkClipboard = useCallback((action: 'copy' | 'paste', focus: ArtworkClipboardFocus) => {
@@ -1041,27 +987,36 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
     const pageId = focus.kind === 'thumbnail' ? focus.pageId : getSelectedPageId(snapshot.state);
-    if (!pageId || !getStoryboard(snapshot.state).page_ids.includes(pageId)) { fail('IMAGE_IMPORT_PAGE_REQUIRED'); return; }
-    const preferred = focus.kind === 'canvas' ? getSelectedRegionId(snapshot.state) ?? undefined : undefined;
+    if (!pageId || !getStoryboard(snapshot.state).page_ids.includes(pageId)) {
+      if (action === 'paste' && !snapshot.state.visible_images.length) openScript();
+      fail('IMAGE_IMPORT_PAGE_REQUIRED');
+      return;
+    }
+    const preferred = focus.kind === 'canvas'
+      ? (action === 'paste' && activeCanvasTool === 'image' ? getInspectorRegionId(snapshot.state) : getSelectedRegionId(snapshot.state)) ?? undefined
+      : undefined;
     const target = captureUnambiguousArtworkTarget(snapshot, pageId, preferred);
     if (!target) { fail('IMAGE_IMPORT_ARTWORK_TARGET_REQUIRED'); return; }
     if (action === 'copy') handleCopyArtwork(target);
     else handlePasteArtwork(target);
-  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId, handleCopyArtwork, handlePasteArtwork,
+  }, [activeCanvasTool, activeWorkspaceId, getInspectorRegionId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId, handleCopyArtwork, handlePasteArtwork, openScript,
     reportCopyError, reportImportError]);
 
   useEffect(() => {
     if (!localImportEnabled) return;
-    const focusFor = (event: Event) => {
+    const focusFor = (event: Event, action: 'copy' | 'paste'): ArtworkClipboardFocus | undefined => {
       if (event.defaultPrevented || menus?.hasActive() || window.getSelection()?.isCollapsed === false
           || Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"]')).some(dialog => dialog.getClientRects().length)) return undefined;
       const target = event.target instanceof Element && event.target !== document.body ? event.target : document.activeElement;
+      if (action === 'paste' && activeCanvasTool === 'image' && target instanceof Element
+          && target.closest('[data-canvas-inspector="image"], [data-canvas-tool="image"]')
+          && !target.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="menu"]')) return { kind: 'canvas' };
       return artworkClipboardFocus(target);
     };
     let recentKeyboard: { action: 'copy' | 'paste'; time: number } | undefined;
     const keyDown = (event: KeyboardEvent) => {
       const action = artworkClipboardAction(event);
-      const focus = action && focusFor(event);
+      const focus = action && focusFor(event, action);
       if (!action || !focus) return;
       event.preventDefault();
       if (event.repeat) return;
@@ -1069,9 +1024,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       performArtworkClipboard(action, focus);
     };
     const clipboardEvent = (event: ClipboardEvent) => {
-      const focus = focusFor(event);
-      if (!focus) return;
       const action = event.type === 'copy' ? 'copy' : 'paste';
+      const focus = focusFor(event, action);
+      if (!focus) return;
       event.preventDefault();
       if (recentKeyboard?.action === action && Date.now() - recentKeyboard.time < 100) { recentKeyboard = undefined; return; }
       performArtworkClipboard(action, focus);
@@ -1084,7 +1039,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       window.removeEventListener('copy', clipboardEvent);
       window.removeEventListener('paste', clipboardEvent);
     };
-  }, [localImportEnabled, menus, performArtworkClipboard]);
+  }, [activeCanvasTool, localImportEnabled, menus, performArtworkClipboard]);
 
   // Keyboard shortcuts for the conversation, saving, history, and page navigation.
   useEffect(() => {
@@ -1116,35 +1071,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     return () => window.removeEventListener('keydown', handler, { capture: true });
   }, [images.length, isDirty, isSaving, openConversation, saveProject, saveProjectAs, setSelectedIdx, undo, redo, shortcuts, shortcutsOpen]);
 
-  const insertPage = (kind: PageInsertionKind, target?: PageImageMenuTarget, direction: PageInsertionDirection = 'after', append = false) => {
-    const snapshot = getProjectSnapshot();
-    if (!snapshot || snapshot.workspace_id !== assets.workspaceId) return;
-    const state = snapshot.state;
-    if (target && target.workspaceId !== snapshot.workspace_id) return;
-    const id = target ? target.pageId : append ? null : getSelectedPageId(state);
-    const index = id === null ? null : getStoryboard(state).page_ids.indexOf(id);
-    if (target) {
-      if (index === null || index < 0) return;
-      if (getPageInsertionIndex(state, index, direction) !== index + (direction === 'after' ? 1 : 0)) return;
-    }
-    const created = kind === 'blank' ? insertBlankPage(state, index, direction)
-      : kind === 'keep-script' ? insertPageKeepingScript(state, index, direction)
-      : insertStoryPage(state, index, resolvedContentLanguage, direction);
-    if (!updateProjectState(created.updates, { workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified })) return;
-    selectPageId(created.id);
-    return created.id;
-  };
-
-  const openCodexCreate = () => {
-    if (!isCodexAvailable) return;
-    const pageId = insertPage('story');
-    if (pageId) openIllustrationConversation(pageId);
-  };
-
-  const insertRelativePage = (target: PageImageMenuTarget, direction: PageInsertionDirection, kind: PageInsertionKind) => {
-    insertPage(kind, target, direction);
-  };
-
   const handleClearArtwork = (target: ArtworkTarget) => {
     const current = resolveArtworkTarget(getProjectSnapshot(), target);
     if (!current || !target.source) return;
@@ -1174,20 +1100,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }
   };
 
-  const setPageBlank = (target: PageImageMenuTarget) => {
-    const current = getMenuPageTarget(target);
-    if (!current || !canSetStoryPageBlank(current.snapshot.state, current.index)) return;
-    const { snapshot, index, pageId } = current;
-    if (!window.confirm(t(index === 0 ? 'sidebar.setCoverBlankConfirm' : 'sidebar.setBlankConfirm'))) return;
-    try {
-      updateProjectState(setStoryPageBlank(snapshot.state, index),
-        { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
-      if (getSelectedPageId(snapshot.state) === pageId) clearCanvasSelection();
-    } catch (error) {
-      alert(localizeAppError(error));
-    }
-  };
-
   const openCanvasArtworkMenu = (event: ReactMouseEvent, region?: CompositionRegion) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1204,34 +1116,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       artwork, ...(artwork && region?.kind === 'image' && { artworkName: regionLabel(region, t) }),
     });
   };
-
-  const openCodexRedraw = useCallback((imageUrl: string, index: number, expectedPageId?: string) => {
-    const snapshot = getProjectSnapshot();
-    if (!isCodexAvailable || !snapshot || snapshot.workspace_id !== activeWorkspaceId) return;
-    const ids = getStoryboard(snapshot.state).page_ids;
-    const currentIndex = expectedPageId ? ids.indexOf(expectedPageId) : index;
-    const sourceImage = snapshot.state.visible_images[currentIndex];
-    const pageId = ids[currentIndex];
-    if (!sourceImage || !pageId || workspaceImageUrl(sourceImage) !== imageUrl) return;
-    if (requiresPageComposition(snapshot.state, pageId)) {
-      const regions = getPageComposition(snapshot.state, pageId)?.image_regions ?? [];
-      const selected = getSelectedPageId(snapshot.state) === pageId ? getSelectedRegionId(snapshot.state) : null;
-      const region = regions.find(item => item.id === selected) ?? (regions.length === 1 ? regions[0] : undefined);
-      if (region) {
-        selectRegionId(pageId, region.id);
-        openIllustrationConversation(pageId, region.id);
-      } else {
-        // Keep a multi-region redraw explicit. The image inspector lets the author pick the target.
-        selectPageId(pageId);
-        clearRegionSelection();
-        setIsRightOpen(true);
-        setRightWorkspace({ tool: 'image', active: 'tool' });
-      }
-      return;
-    }
-    selectPageId(pageId);
-    openIllustrationConversation(pageId);
-  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, getSelectedRegionId, isCodexAvailable, openIllustrationConversation, selectPageId, selectRegionId, clearRegionSelection, workspaceImageUrl]);
 
   const handleRedrawArtwork = (target: ArtworkTarget) => {
     if (!isCodexAvailable || !resolveArtworkTarget(getProjectSnapshot(), target)) return;
@@ -1303,32 +1187,18 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             pageIds={pageIds}
             selectedIdx={selectedIdx}
             selectPageId={selectPageId}
-            isAiAvailable={isCodexAvailable}
-            handleDelete={handleDelete}
-            handleMoveToTop={handleMoveToTop}
-            handleMoveToBottom={handleMoveToBottom}
             handleExportImage={handleExportImage}
             handleCopyToClipboard={handleCopyToClipboard}
             getPageMenuInfo={getPageMenuInfo}
             handleCopyArtwork={target => { void handleCopyArtwork(target); }}
             handlePasteArtwork={handlePasteArtwork}
+            handleImportArtwork={handleImportArtwork}
             handleClearPageArtwork={handleClearPageArtwork}
             handleOpenTrash={handleOpenTrash}
-            handleDragEnd={handleDragEnd}
-            handleInsertBlank={() => insertPage('blank')}
-            handleInsertStoryPage={() => insertPage('story')}
-            handleAppendKeepScript={() => insertPage('keep-script', undefined, 'after', true)}
-            handleInsertCodex={openCodexCreate}
-            insertionRange={insertionRange}
-            handleInsertRelative={insertRelativePage}
-            handleSetBlank={setPageBlank}
-            handleCreateImagePages={() => { void localImport.chooseFiles('new-pages'); }}
-            handlePasteImage={() => { void localImport.pasteImage('new-pages'); }}
             isImporting={localImport.busy || isSaving || !isLoaded}
             isCopying={isCopyingArtwork}
             pageSettings={projectState?.page_settings}
-            handleTogglePrintOnly={togglePagePrintOnly}
-            hasTitle={hasStoryTitle(globalScript)}
+            hasTitle={Boolean(projectState && hasStoryTitle(getProjectLanguage(projectState, defaultContentLanguage).script))}
             backCoverIndex={projectState && isBackCoverPage(projectState, images.length - 1) ? images.length - 1 : undefined}
             storyPages={storyPages}
             storyPlaceholders={storyPlaceholders}
@@ -1338,13 +1208,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             <div className="flex h-11 shrink-0 items-center justify-center gap-1 border-b border-border bg-card px-2"
               role="group" aria-label={t('rightSidebar.canvasTools')} data-canvas-tools>
               {([
-                { tool: 'text', label: 'rightSidebar.canvasTextTool', Icon: Type },
-                { tool: 'image', label: 'rightSidebar.canvasImageTool', Icon: ImageIcon },
-                { tool: 'layout', label: 'layout.title', Icon: LayoutTemplate },
-              ] as const).map(({ tool, label, Icon }) => (
+                { tool: 'text', label: 'rightSidebar.canvasTextTool', hint: 'rightSidebar.canvasTextToolHint', Icon: Type },
+                { tool: 'image', label: 'rightSidebar.canvasImageTool', hint: 'rightSidebar.canvasImageToolHint', Icon: ImageIcon },
+                { tool: 'layout', label: 'layout.title', hint: 'layout.dragHint', Icon: LayoutTemplate },
+              ] as const).map(({ tool, label, hint, Icon }) => (
                 <button key={tool} type="button" data-canvas-tool={tool}
                   aria-pressed={activeCanvasTool === tool}
                   aria-controls="canvas-tool-panel"
+                  title={t(hint)}
                   disabled={!selectedPage}
                   onClick={() => openCanvasTool(tool)}
                   className={`flex min-w-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 ${activeCanvasTool === tool ? 'border-border bg-muted !text-foreground' : ''}`}>
@@ -1379,9 +1250,21 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                         transformOrigin: 'top left',
                       }}
                     >
-                      {selectedPage && selectedComposition && selectedPageId && (composed || activeCanvasTool === 'layout') ? (
+                      {selectedPlaceholder && !composed && activeCanvasTool !== 'text' && activeCanvasTool !== 'layout' && selectedComposition ? (
+                        <div className="absolute inset-0" onContextMenu={event => openCanvasArtworkMenu(event)}>
+                          <StudioBlankPage {...selectedPlaceholder}
+                            onEditImage={() => {
+                              const region = compositionRegions(selectedComposition).find(item => item.kind === 'image');
+                              if (region) openRegionTool(region);
+                            }} onEditText={() => {
+                              const region = compositionRegions(selectedComposition).find(item => item.kind === 'text' && item.slot === 1);
+                              if (region) openRegionTool(region);
+                            }} />
+                        </div>
+                      ) : selectedPage && selectedComposition && selectedPageId && (
                         <CompositionCanvas key={`${selectedPageId}/${resolvedContentLanguage}`} page={selectedPage} composition={selectedComposition}
-                          scale={canvasScale} tool={activeCanvasTool} selectedRegionId={selectedRegionId}
+                          scale={canvasScale} tool={activeCanvasTool} selectedRegionId={activeCanvasTool ? inspectorRegionId : selectedRegionId}
+                          editingPlaceholder={Boolean(selectedPlaceholder && !composed && activeCanvasTool === 'text')}
                           textRegionRects={textRegionRects}
                           onSelect={selectCanvasRegion} onClearSelection={regionSelectionCanClear ? clearCanvasSelection : undefined}
                           onOpenTool={openRegionTool} onRectCommit={commitRegionRect}
@@ -1395,53 +1278,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                             else clearCanvasSelection();
                             openCanvasArtworkMenu(event, region);
                           }} />
-                      ) : selectedPlaceholder && !previewTextLayout ? (
-                        <div className="absolute inset-0" onContextMenu={event => openCanvasArtworkMenu(event)}>
-                          <StudioBlankPage {...selectedPlaceholder} />
-                        </div>
-                      ) : <>
-                      <div className="absolute inset-0 overflow-hidden rounded-sm flex items-center justify-center">
-                        {selectedPage && (() => {
-                          const imageLayer = selectedPage.image;
-                          const isTransparent = imageLayer.backgroundColor === 'transparent';
-                          const isBlank = imageLayer.source.startsWith('blank://');
-                          const transparentBgStyle = {
-                            backgroundImage: 'linear-gradient(45deg, #e5e5e5 25%, transparent 25%), linear-gradient(-45deg, #e5e5e5 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e5e5e5 75%), linear-gradient(-45deg, transparent 75%, #e5e5e5 75%)',
-                            backgroundSize: '20px 20px',
-                            backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
-                            backgroundColor: '#ffffff'
-                          };
-                          return (
-                            <div
-                              className="absolute inset-0 flex items-center justify-center transition-colors"
-                              data-text-layout-placeholder-preview={previewTextLayout || undefined}
-                              style={previewTextLayout ? { backgroundColor: '#7b7b7b' }
-                                : isTransparent && !isBlank ? transparentBgStyle
-                                  : { backgroundColor: isTransparent ? '#ffffff' : imageLayer.backgroundColor }}
-                              onContextMenu={event => openCanvasArtworkMenu(event)}
-                            >
-                              {!previewTextLayout && !isBlank && <div className="relative w-full h-full" style={{ transform: `translate(${imageLayer.offsetX}%, ${imageLayer.offsetY}%) scale(${imageLayer.scale})` }}>
-                                <ProImage
-                                  src={imageLayer.source}
-                                  className="w-full h-full object-contain"
-                                  adjustments={imageLayer.adjustments}
-                                />
-                              </div>}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                      {selectedPage?.textLayers.map(layer => (
-                        <StoryTextOverlay
-                          key={layer.id}
-                          layer={layer}
-                          pageWidth={selectedPage.width}
-                          pageHeight={selectedPage.height}
-                          textRef={layer.id === 'main' ? textRef : authorTextRef}
-                          interactive
-                        />
-                      ))}
-                      </>}
+                      )}
                     </div>
                   </div>
                 ) : images.length === 0 && isLoaded ? (
@@ -1449,13 +1286,13 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                     <BookOpen size={30} className="text-muted-foreground" aria-hidden="true" />
                     <h1 className="text-base font-medium">{t('studio.emptyTitle')}</h1>
                     <div className="flex flex-wrap justify-center gap-2 text-sm">
-                      <button type="button" onClick={() => openConversation('manuscript')}
+                      <button type="button" onClick={openScript} data-empty-open-script
                         className="rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground hover:bg-primary/90">
-                        {t('studio.pasteManuscript')}
+                        {t('rightSidebar.openScript')}
                       </button>
-                      <button type="button" disabled={localImport.busy || isSaving} onClick={() => { void localImport.chooseFiles('new-pages'); }}
-                        className="rounded-md border border-border bg-background px-3 py-2 hover:bg-card disabled:opacity-50">
-                        {t('studio.importImages')}
+                      <button type="button" onClick={() => openConversation('manuscript')}
+                        className="rounded-md border border-border bg-background px-3 py-2 hover:bg-card">
+                        {t('studio.pasteManuscript')}
                       </button>
                     </div>
                   </div>
@@ -1474,6 +1311,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               target={canvasMenuTarget}
               origin="canvas"
               isAiAvailable={isCodexAvailable}
+              printOnly={Boolean(projectState && isPagePrintOnly(projectState, canvasMenuTarget.index))}
+              onTogglePrintOnly={togglePagePrintOnly}
               onCopyArtwork={target => { void handleCopyArtwork(target); }}
               onPasteArtwork={handlePasteArtwork}
               onImportArtwork={handleImportArtwork}
@@ -1497,28 +1336,26 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             }))}
             onCloseTool={closeCanvasTool}
             toolPanel={<CanvasTools key={activeWorkspaceId}
-              resolveImageSource={workspaceImageUrl}
               tool={canvasTool}
               projectState={activeProjectState}
               updateProjectState={updateActiveProjectState}
               setGlobalScript={setGlobalScript}
               contentLanguage={resolvedContentLanguage}
               selectedIdx={selectedIdx}
-              selectedImage={selectedImageUrl}
-              selectedRegionId={selectedRegionId}
+              selectedRegionId={inspectorRegionId}
               getSelectedPageId={getSelectedPageId}
-              getSelectedRegionId={getSelectedRegionId}
+              getSelectedRegionId={getInspectorRegionId}
               imageMeta={imgMeta}
               isAiAvailable={isAiAvailable}
               isCodexAvailable={isCodexAvailable}
-              onAskAiText={() => openConversation('composer')}
-              onRedrawImage={() => {
-                if (selectedIdx !== null && selectedPageImageUrl) openCodexRedraw(selectedPageImageUrl, selectedIdx, selectedPageId ?? undefined);
+              onAskAiText={() => {
+                if (composed && selectedPageId && inspectorRegionId) {
+                  selectRegionId(selectedPageId, inspectorRegionId);
+                  openIllustrationConversation(selectedPageId, inspectorRegionId);
+                } else openConversation('composer');
               }}
               systemFonts={systemFonts}
               extractedColors={extractedColors}
-              xyBounds={xyBounds}
-              authorBounds={authorBounds}
               composition={selectedComposition}
               storyPage={selectedPage}
               textRegionRects={textRegionRects}
@@ -1528,9 +1365,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               onTextVisibilityChange={setCurrentPageTextVisible}
               onOpenRegionTool={openRegionTool}
               onEditRegions={editRegions}
+              onRectCommit={commitRegionRect}
               onSetLayout={chooseLayout}
               onAddRegion={addRegion}
-              onAskAiRegion={askAiRegion}
+              onRedrawArtwork={handleRedrawArtwork}
               onAskAiLayout={() => openConversation('composer')}
               onImportArtwork={handleImportArtwork}
               onCopyArtwork={target => { void handleCopyArtwork(target); }}
@@ -1555,15 +1393,19 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 panelActive={activeTab === 'edit' && isRightOpen && !canvasToolActive}
                 focusRequest={conversationRequests.composer}
                 openManuscriptRequest={conversationRequests.manuscript}
+                openScriptRequest={conversationRequests.script}
+                onStageScriptDraft={stageScriptDraft}
                 openRedrawRequest={conversationRequests.redraw}
+                openIllustrationNotification={conversationRequests.illustrationNotification}
                 onRevealConversation={showConversation}
-                scriptPanel={<ScriptPanel value={globalScript} onChange={setGlobalScript}
-                  onCursorChange={setSelectedIdx} contentLanguage={resolvedContentLanguage} />}
+                scriptPanel={<ScriptPanel project={projectState} value={globalScript} apply={applyScriptDraft}
+                  request={conversationRequests.scriptDraft} onCursorChange={setSelectedIdx} onSwitchLanguage={setActiveContentLanguage}
+                  contentLanguage={resolvedContentLanguage} />}
                 onActivityChange={setStudioActivity}
                 models={models}
                 polishModel={aiSettings.agyEnabled ? aiSettings.polishModel : null}
                 onSettings={() => setIsAiIntegrationOpen(true)}
-                onImportImages={() => { void localImport.chooseFiles('new-pages'); }}
+                onImportImages={() => { void chooseLocalFiles(); }}
                 onCopyArtwork={target => { void handleCopyArtwork(target); }}
                 onClearArtwork={handleClearArtwork}
                 selectPage={setSelectedIdx}
@@ -1586,8 +1428,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
 
       {localImport.dragging && (
         <div className="fixed inset-0 z-50 m-3 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-background/90 pointer-events-none">
-          <p className="text-lg font-medium">{t(localImport.dragging === 'artwork' ? 'imageImport.dropReplace'
-            : localImport.dragging === 'new-pages' ? 'imageImport.dropHere' : 'imageImport.dropChooseTarget')}</p>
+          <p className="text-lg font-medium">{t(localImport.dragging === 'artwork' ? 'imageImport.dropReplace' : 'imageImport.dropChooseTarget')}</p>
         </div>
       )}
       <div className="absolute top-14 right-4 z-40 flex max-w-md flex-col items-end gap-2 pointer-events-none">
@@ -1600,8 +1441,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
           {localImport.busy ? t('imageImport.importing') : localImport.feedback && <>
             <button type="button" onClick={localImport.dismissFeedback} className="float-right ml-4 text-muted-foreground hover:text-foreground" aria-label={t('common.close')}>×</button>
             {localImport.feedback.error ? localizeAppError(localImport.feedback.error) : <>
-              {localImport.feedback.added > 0 && <p>{t(localImport.feedback.mode === 'artwork' ? 'imageImport.replaced' : 'imageImport.added', { count: localImport.feedback.added })}</p>}
-              {localImport.feedback.duplicates > 0 && <p>{t(localImport.feedback.mode === 'artwork' ? 'imageImport.unchanged' : 'imageImport.duplicates', { count: localImport.feedback.duplicates })}</p>}
+              {localImport.feedback.added > 0 && <p>{t('imageImport.replaced', { count: localImport.feedback.added })}</p>}
+              {localImport.feedback.duplicates > 0 && <p>{t('imageImport.unchanged', { count: localImport.feedback.duplicates })}</p>}
               {localImport.feedback.trashed > 0 && <p>{t('imageImport.trashed', { count: localImport.feedback.trashed })}</p>}
               {localImport.feedback.failures.length > 0 && <ul className="mt-1 max-h-40 overflow-y-auto text-destructive">
                 {localImport.feedback.failures.map((failure, index) => <li key={index}>{failure.name}: {localizeAppError(failure.error)}</li>)}

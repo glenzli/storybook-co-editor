@@ -1,31 +1,8 @@
 import type { Ref } from 'react';
-import type { TFunction } from 'i18next';
 import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { AiProvider } from '../ai/aiSettings';
-import { quotaPercentLabel, type StudioQuotaEntry, type StudioQuotaWindow } from './studioQuota';
-
-function quotaGroupName(t: TFunction, group: string): string {
-  if (group === 'Gemini Models') return t('studio.quota.geminiGroup');
-  if (group === 'Claude and GPT models') return t('studio.quota.claudeGptGroup');
-  return group;
-}
-
-function quotaDuration(t: TFunction, minutes: number): string {
-  if (minutes % 1440 === 0) return t('studio.quota.days', { count: minutes / 1440 });
-  if (minutes % 60 === 0) return t('studio.quota.hours', { count: minutes / 60 });
-  return t('studio.quota.minutes', { count: minutes });
-}
-
-function quotaWindowName(t: TFunction, window: StudioQuotaWindow): string {
-  switch (window.label.toLowerCase()) {
-    case 'primary': return window.windowMinutes ? `${t('studio.quota.primary')} · ${quotaDuration(t, window.windowMinutes)}` : t('studio.quota.primary');
-    case 'secondary': return window.windowMinutes ? `${t('studio.quota.secondary')} · ${quotaDuration(t, window.windowMinutes)}` : t('studio.quota.secondary');
-    case 'weekly limit remaining': return t('studio.quota.weekly');
-    case 'five hour limit remaining': return t('studio.quota.fiveHour');
-    default: return window.windowMinutes ? `${window.label} · ${quotaDuration(t, window.windowMinutes)}` : window.label;
-  }
-}
+import { quotaGroupName, quotaPercentLabel, quotaProviderName, quotaWindowName, type StudioQuotaEntry, type StudioQuotaWindow } from './studioQuota';
 
 function QuotaTime({ seconds, locale }: { seconds: number; locale?: string }) {
   const date = new Date(seconds * 1_000);
@@ -68,7 +45,7 @@ export function StudioQuotaPanel({ id, panelRef, provider, entry, refresh }: {
 }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage || i18n.language;
-  const heading = t('studio.quota.heading', { provider: t(`ai.runtimeNames.${provider}`) });
+  const heading = t('studio.quota.heading', { provider: quotaProviderName(t, provider) });
   const windows = entry?.snapshot?.windows ?? [];
   const groups = new Map<string, StudioQuotaWindow[]>();
   for (const window of windows) {

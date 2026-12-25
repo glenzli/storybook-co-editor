@@ -6,6 +6,7 @@ import { localizeAppError } from '../../i18n';
 import type { useStudioModels } from '../studio/studioModels';
 import type { AiSettings } from './aiSettings';
 import { AiRuntimeSettings } from './AiRuntimeSettings';
+import { IllustrationNotificationSettings } from './IllustrationNotificationSettings';
 
 interface McpConnectionInfo {
   endpoint: string;
@@ -191,6 +192,7 @@ export function AiIntegrationDialog({
 
             <AiRuntimeSettings settings={settings} models={models} onAgyEnabledChange={onAgyEnabledChange}
               onPolishModelChange={onPolishModelChange} />
+            <IllustrationNotificationSettings />
           </section>
 
           <section className="border-t border-border pt-5">

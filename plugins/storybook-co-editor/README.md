@@ -1,8 +1,8 @@
 # Storybook Co-Editor for Codex
 
-Plugin version 0.4.0 supports the shared editing tools and multi-window project selection in Storybook Co-Editor 1.10.0.
+Plugin version 0.5.0 supports the shared editing tools in Storybook Co-Editor 1.11.0, including scoped illustration revisions, iterative style fitting, and the local style library.
 
-1. In Storybook Co-Editor 1.10.0 or later, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
+1. In Storybook Co-Editor 1.11.0 or later, open a project and choose **Settings → AI support → Install to Codex** to register the app's local `storybook` MCP connection.
 2. From the Storybook Co-Editor repository, register this local plugin catalog.
 
    ```sh

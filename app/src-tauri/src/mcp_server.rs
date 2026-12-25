@@ -415,6 +415,9 @@ fn mcp_specification(mut specification: Value, full: bool) -> Value {
     if name == "get_editor_history" {
         description.push_str(" External MCP has no internal editor conversation history; this read-only tool returns availability metadata.");
     }
+    if name == "restyle_illustration" {
+        description.push_str(" For attachment style, list the exact allowed workspace image basenames in both attachments and styleAttachmentFilenames for this call.");
+    }
     if name == "get_editor_context" {
         schema["properties"]["workspace_id"] = json!({"type":"string","description":"Optional workspace_id from list_open_projects. Omit to use the project bound to this MCP session."});
         description.push_str(" Pass workspace_id for a direct read of a specific open book, or select_project to bind the session.");
@@ -470,6 +473,7 @@ fn shared_mcp_tool(specification: Value) -> Tool {
             | "extract_characters"
             | "set_style"
             | "save_style_references"
+            | "apply_style_profile"
     );
     let annotations = ToolAnnotations::from_raw(
         None,
@@ -930,6 +934,31 @@ impl StorybookMcp {
                 self.execute_plan(&scope, &context, &state, plan, attachments)
                     .await?,
             ))),
+            EditorToolCall::Style(operation) => {
+                let outcome = crate::style_fit::execute_style_tool(
+                    &self.app,
+                    crate::style_fit::StyleToolContext {
+                        workspace_id: &scope.workspace_id,
+                        revision: &scope.revision,
+                        language: &scope.language,
+                        attachments: &attachments,
+                        current_codex_model: None,
+                    },
+                    operation,
+                )
+                .await?;
+                match outcome {
+                    crate::style_fit::StyleToolResult::Receipt(receipt) => {
+                        Ok(CallToolResult::structured(receipt))
+                    }
+                    crate::style_fit::StyleToolResult::DeferredPlan(plan) => {
+                        Ok(CallToolResult::structured(Value::Object(
+                            self.execute_plan(&scope, &context, &state, plan, attachments)
+                                .await?,
+                        )))
+                    }
+                }
+            }
             EditorToolCall::Context(_)
             | EditorToolCall::DescribeTools { .. }
             | EditorToolCall::History { .. } => Err("STUDIO_TOOL_UNKNOWN".to_string()),
@@ -988,7 +1017,7 @@ impl StorybookMcp {
 
     #[tool(
         name = "edit_storybook",
-        description = "Compatibility alias for the canonical editor tools. Submit a flat actions array: paginate, edit, style, layout, regions, illustrate or select. The same sparse page-edit validation (textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage, hideText, clearContent), region auto_height validation, revision checks and review-first execution apply. To generate several independent images in one page, use distinct regionId values with layout and regions in the same atomic batch. New callers can also use set_page_layout, edit_page_regions, generate_region and the other canonical tools directly.",
+        description = "Compatibility alias for canonical editor tools. Flat actions: paginate, edit, style, layout, regions, illustrate or select. Sparse edit fields include textLayer, bodyDefault, fontFamily, backdropFeather, imageOffsetX/Y, resetImage, hideText, clearContent; regions support auto_height. Ordinary same-page drawings require distinct regionId values. Existing artwork revisions default to two total attempts with visual checks. Blank artwork draws once by default, or three times when automatic review is explicitly requested without a count. For an explicit single-target attempt budget use autoRefine.maxAttempts (1–5 images including the first). The editor stages reviewed candidates for adoption. Prefer the canonical tools.",
         annotations(
             title = "Edit storybook",
             read_only_hint = false,
@@ -1089,7 +1118,7 @@ impl StorybookMcp {
 
     #[tool(
         name = "replace_story_script",
-        description = "Replace one content-language story script. Read it first and pass its exact last_modified value to prevent overwriting concurrent edits.",
+        description = "Revise wording in one content-language script while retaining its page structure and caption tags. For page count or order changes, apply the complete formatted script in the editor. Read the script first and pass its exact last_modified value.",
         annotations(
             title = "Replace story script",
             read_only_hint = false,
@@ -1733,6 +1762,7 @@ mod tests {
             "describe_editor_tools",
             "get_editor_history",
             "get_manuscript",
+            "restyle_illustration",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object");
@@ -1817,6 +1847,8 @@ mod tests {
             "edit_pages".into(),
             "get_editor_context".into(),
             "get_editor_history".into(),
+            "generate_page".into(),
+            "generate_region".into(),
         ])
         .unwrap();
         let tools = definitions["tools"].as_array().unwrap();
@@ -1847,11 +1879,60 @@ mod tests {
         assert!(tools[2]["inputSchema"]["properties"]
             .get("workspace_id")
             .is_none());
+        for generation in &tools[3..] {
+            let schema = &generation["inputSchema"];
+            let auto = &schema["properties"]["autoRefine"];
+            assert_eq!(auto["additionalProperties"], false);
+            assert_eq!(auto["required"], json!(["maxAttempts"]));
+            assert_eq!(
+                auto["properties"]["maxAttempts"],
+                json!({"type":"integer","minimum":1,"maximum":5})
+            );
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("autoRefine")));
+        }
         assert!(describe_mcp_tools(&["unknown".into()]).is_err());
         assert_eq!(
             external_history_unavailable(),
             json!({"available":false,"reason":"EXTERNAL_MCP_HAS_NO_EDITOR_HISTORY","entries":[],"oldestSeq":null,"latestSeq":null,"nextAfterSeq":null})
         );
+    }
+
+    #[test]
+    fn restyle_tool_exposes_review_only_arguments_under_existing_mcp_scope() {
+        let definitions = describe_mcp_tools(&["restyle_illustration".into()]).unwrap();
+        let tool = &definitions["tools"][0];
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["required"],
+            json!([
+                "pageId",
+                "styleSource",
+                "workspace_id",
+                "expected_last_modified",
+                "language"
+            ])
+        );
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["styleSource"]["enum"],
+            json!(["project", "attachments"])
+        );
+        assert_eq!(properties["styleAttachmentFilenames"]["minItems"], 1);
+        assert_eq!(
+            properties["maxAttempts"],
+            json!({"type":"integer","minimum":1,"maximum":5,"default":2})
+        );
+        assert!(properties.get("attachments").is_some());
+        for forbidden in ["scene", "review", "candidateId", "autoRefine"] {
+            assert!(properties.get(forbidden).is_none(), "{forbidden}");
+        }
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("for this call"));
     }
 
     #[test]

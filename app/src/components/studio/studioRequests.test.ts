@@ -24,6 +24,14 @@ describe('manual storyboard pagination', () => {
     expect(buildManualPagination('[Cover]\nNew book\n[Title]\nRevised title\n[1]\nFirst body', 'Current title')?.title).toBe('Revised title');
   });
 
+  it('groups secondary slots with their main body page in a pagination proposal', () => {
+    const source = '[Cover]\nTitle\n[1]\nFirst\n[1.2]\nAside\n[1.3]\nOther\n[2]\nSecond';
+    expect(buildManualPagination(source)?.pages).toEqual([
+      { text: 'First', scene: '' }, { text: 'Second', scene: '' },
+    ]);
+    expect(buildManualPagination(source + '\n[01.2]\nDuplicate')).toBeNull();
+  });
+
   it.for([
     '[Cover]\nA\n[封面]\nB\n[1]\nStory',
     '[Title]\nA\n[扉页]\nB\n[1]\nStory',
@@ -112,6 +120,25 @@ it('rejects a multi-page illustration chat plan before preparing editor changes'
   ])).toBeNull();
 });
 
+it('pairs an auto-refined region with its candidate scene and rejects automatic batches or early scene edits', () => {
+  const draw = { type: 'illustrate', pageId: 'bridge', regionId: 'image-1', scene: 'Lantern at dawn',
+    instructions: 'Draw and check it.', autoRefine: { maxAttempts: 3 } } as const;
+  const caption = { type: 'regions', pageId: 'bridge', edits: [
+    { id: 'text-1', kind: 'text', action: 'update', text: 'The lantern glowed.' },
+  ] } satisfies StudioAction;
+  expect(splitStudioChatActions([caption, draw])).toEqual({
+    requests: [{ ...draw, review: true, proposedScene: draw.scene }], edits: [caption],
+  });
+  const other = { type: 'illustrate', pageId: 'bridge', regionId: 'image-2', instructions: 'Draw a second image.' } as const;
+  expect(splitStudioChatActions([draw, other])).toBeNull();
+  expect(splitStudioChatActions([other, draw])).toBeNull();
+  expect(splitStudioChatActions([draw, { type: 'edit', pageId: 'bridge', scene: 'Early scene.' }])).toBeNull();
+  expect(splitStudioChatActions([draw, { type: 'regions', pageId: 'bridge', edits: [
+    { id: 'image-1', kind: 'image', action: 'update', scene: 'Early scene.' },
+  ] }])).toBeNull();
+  expect(splitStudioChatActions([{ ...draw, autoRefine: undefined }, other])?.requests).toHaveLength(2);
+});
+
 it.for([
   { action: 'scene', scene: 'a'.repeat(4001), reply: null },
   { action: 'scene', scene: 'before\0after', reply: null },
@@ -189,6 +216,59 @@ describe('Studio chat result routing', () => {
     for (const review of [null, 0, 'false', 'candidate']) {
       expect(readStudioChatResult({ ...reply, actions: [{ ...action, review }] }, context)).toBeNull();
     }
+  });
+
+  it('accepts only an explicit bounded integer auto-refine option and always requires review', () => {
+    const action = { type: 'illustrate', pageId: page.id, instructions: 'Draw the lantern.' };
+    expect(readStudioChatResult({ ...reply, actions: [action] }, context)?.actions?.[0]).not.toHaveProperty('autoRefine');
+    for (const maxAttempts of [1, 3, 5]) {
+      const requested = { ...action, autoRefine: { maxAttempts } };
+      expect(readStudioChatResult({ ...reply, actions: [requested] }, context)?.actions).toEqual([requested]);
+    }
+    for (const autoRefine of [null, {}, 3, { maxAttempts: 0 }, { maxAttempts: 6 }, { maxAttempts: 1.5 },
+      { maxAttempts: '3' }, { maxAttempts: 3, retryUntilPerfect: true }]) {
+      expect(readStudioChatResult({ ...reply, actions: [{ ...action, autoRefine }] }, context)).toBeNull();
+    }
+    expect(readStudioChatResult({ ...reply, actions: [{ ...action, autoRefine: { maxAttempts: 3 }, review: false }] }, context)).toBeNull();
+  });
+
+  it('stages restyles as standalone proposals using only their selected style source', () => {
+    const sample = `style-ref-${'a'.repeat(64)}.png`;
+    const unrelated = `style-ref-${'b'.repeat(64)}.png`;
+    const illustrated = { ...context, pages: [{ ...context.pages[0], hasImage: true }] };
+    const project = { type: 'illustrate', pageId: page.id, instructions: '', review: true,
+      restyle: { styleSource: 'project', maxAttempts: 2 } } satisfies StudioAction;
+    const attachments = { ...project, restyle: { styleSource: 'attachments', styleAttachmentFilenames: [sample], maxAttempts: 2 } } satisfies StudioAction;
+    const resolve = (actions: unknown[], current = illustrated, files = [sample, unrelated]) => (
+      readStudioChatResult({ ...reply, actions }, current, undefined, files)
+    );
+    expect(resolve([project])?.actions).toEqual([project]);
+    expect(resolve([project], { ...illustrated, style: '' })).toBeNull();
+    expect(resolve([attachments], { ...illustrated, style: '' })?.actions).toEqual([attachments]);
+    expect(resolve([attachments], illustrated, [unrelated])).toBeNull();
+    expect(splitStudioChatActions([project], [sample, unrelated])).toEqual({ requests: [project], edits: [] });
+    expect(splitStudioChatActions([attachments], [sample, unrelated])).toEqual({ requests: [{ ...attachments, attachments: [sample] }], edits: [] });
+    expect(resolve([project], context)).toBeNull();
+    for (const bad of [{ review: false }, { review: undefined }, { scene: 'Replace before reviewing' }, { autoRefine: { maxAttempts: 2 } },
+      { candidateId: '00000000-0000-4000-8000-000000000001' }, { restyle: { styleSource: 'project', maxAttempts: 6 } },
+      { restyle: { ...attachments.restyle, styleAttachmentFilenames: [sample, sample] } }]) {
+      expect(resolve([{ ...project, ...bad }])).toBeNull();
+    }
+    expect(resolve([project, { type: 'style', style: 'Change before reviewing' }])).toBeNull();
+  });
+
+  it('requires an exact populated image region on a composed page before restyling', () => {
+    const base = context.pages[0];
+    const region = { id: 'image-2', kind: 'image' as const, name: 'Second image', fit: 'cover' as const, hasImage: true, source: 'approved.png',
+      rect: { x: 0, y: 0, width: 0.5, height: 1 }, scene: 'One lantern.' };
+    const composed: StudioContext = { ...context, pages: [{ ...base, composed: true, hasImage: true, regions: [region] }] };
+    const draw = { type: 'illustrate', pageId: page.id, instructions: '', review: true,
+      restyle: { styleSource: 'project', maxAttempts: 2 } };
+    expect(readStudioChatResult({ ...reply, actions: [draw] }, composed)).toBeNull();
+    expect(readStudioChatResult({ ...reply, actions: [{ ...draw, regionId: 'image-1' }] }, composed)).toBeNull();
+    const targeted = { ...draw, regionId: region.id };
+    expect(readStudioChatResult({ ...reply, actions: [targeted] }, composed)?.actions).toEqual([targeted]);
+    expect(readStudioChatResult({ ...reply, actions: [targeted] }, { ...context, pages: [{ ...base, hasImage: true }] })).toBeNull();
   });
 
   it('keeps navigation, scoped plans and clarification choices distinct', () => {
@@ -341,6 +421,18 @@ describe('Studio chat result routing', () => {
     const limited = { ...styleDesign, references: { attachmentFilenames: many.slice(1), pageIds: [page.id] } };
     expect(readStudioChatResult({ ...reply, target: style, styleDesign: limited }, illustrated, style, many)).toMatchObject({ styleDesign: limited });
     expect(readStudioChatResult({ ...reply, target: style, styleReferences: styleDesign.references }, illustrated, style, many)).toBeNull();
+  });
+
+  it('accepts only an unambiguous scoped profile adoption plan without other edits', () => {
+    const styleProfileApply = { profileId: '5834e784-bfcc-4d99-bb58-6e58d9e41e5c' };
+    const plan = { ...reply, target: style, styleProfileApply };
+    expect(readStudioChatResult(plan, context, style)).toMatchObject({ styleProfileApply });
+    expect(readStudioChatResult({ ...reply, styleProfileApply }, context)).toMatchObject({ styleProfileApply });
+    expect(readStudioChatResult({ ...plan, target: page }, context, page)).toBeNull();
+    expect(readStudioChatResult(plan, context, page)).toBeNull();
+    expect(readStudioChatResult({ ...plan, actions: [{ type: 'style', style: 'Overlapping edit' }] }, context)).toBeNull();
+    expect(readStudioChatResult({ ...plan, styleProfileApply: { ...styleProfileApply, extra: true } }, context)).toBeNull();
+    expect(readStudioChatResult({ ...plan, styleProfileApply: { profileId: '../other' } }, context)).toBeNull();
   });
 
   it('allows the script target to polish existing captions or propose pagination without authorizing unrelated changes', () => {

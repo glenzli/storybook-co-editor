@@ -17,7 +17,7 @@ import { getFontFamilyStack, normalizeFontWeight } from './fonts';
 import { getStoryPageRole, getStoryTags, parseStoryScript, type StoryPageRole } from '../story/script';
 import { normalizeStoryTextLineHeight, normalizeTextAlignment, STORY_TEXT_BOTTOM } from '../story/textLayout';
 import { getStoryboard } from '../project/storyboard';
-import { getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
+import { canMakeLegacyTextGeometryAutomatic, getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
 import { isPageTextHidden } from '../project/pageSettings';
 export { STORY_TEXT_BOTTOM, STORY_TEXT_LINE_HEIGHT } from '../story/textLayout';
 export const STORY_TEXT_DEFAULT_WIDTH_PERCENT = 90;
@@ -32,6 +32,8 @@ export interface StoryTextLayer {
   role?: 'author';
   rect?: RegionRect;
   autoHeight?: boolean;
+  /** An older edition override has a fixed box and shares the height setting. */
+  legacyFixedFrame?: true;
   effects?: TextEffects;
   text: string;
   fontFamily: string;
@@ -71,6 +73,8 @@ export interface StoryPage {
   textLayers: StoryTextLayer[];
   /** Retained for editor measurement, never drawn or included in publication. */
   hiddenTextLayers?: StoryTextLayer[];
+  /** Empty legacy slots have no publishing layer but still need a selectable frame. */
+  emptyLegacyTextLayers?: StoryTextLayer[];
 }
 
 export interface StoryPageViewport {
@@ -241,25 +245,28 @@ export function buildStoryPages(
           rect: region.rect,
           fit: region.fit,
         }));
+        const emptyLegacyTextLayers: StoryTextLayer[] = [];
         const textLayers = composition.text_regions.flatMap(region => {
           const text = getPageRegionText(projectState, pageId, region);
-          // An empty automatic box still needs its measured editing geometry.
-          // Fixed empty regions use their saved rect without a text layer.
-          if (!text && (region.legacy_layout || region.auto_height !== true)) return [];
           const { settings, overrides } = getPageRegionTextStyle(projectState, pageId, region);
-          return [{
+          const layer: StoryTextLayer = {
             ...buildTextLayer(region.id, text, settings, region.role === 'author' ? 16 : defaultFontSize, overrides),
             slot: region.slot,
             role: region.role,
-            ...(region.legacy_layout ? {} : { rect: region.rect, offsetX: 0, offsetY: 0,
+            ...(region.legacy_layout ? (!canMakeLegacyTextGeometryAutomatic(projectState, pageId, region.id) && { legacyFixedFrame: true })
+              : { rect: region.rect, offsetX: 0, offsetY: 0,
               ...(region.auto_height !== undefined && { autoHeight: region.auto_height }) }),
-          }];
+          };
+          if (!text && region.legacy_layout) emptyLegacyTextLayers.push(layer);
+          // Fixed empty boxes use their stored rect without a publishing layer.
+          return text || !region.legacy_layout && region.auto_height === true ? [layer] : [];
         });
         return {
           index, role, width, height,
           image: imageLayers.find(layer => !layer.source.startsWith('blank://')) ?? legacyImage,
           imageLayers,
           backgroundColor: composition.background_color || '#ffffff',
+          ...(emptyLegacyTextLayers.length && { emptyLegacyTextLayers }),
           ...(textHidden ? { textLayers: [], hiddenTextLayers: textLayers } : { textLayers }),
         };
       }
@@ -269,19 +276,11 @@ export function buildStoryPages(
       : role === 'title'
         ? projectState.title_text_settings
         : projectState.inner_text_settings;
-    const textLayers: StoryTextLayer[] = [];
-    const mainText = parsed.pageText.get(index);
-
-    if (mainText) {
-      const pageOverride = role === 'body'
-        ? projectState.page_text_overrides?.[String(index)]
-        : undefined;
-      textLayers.push(buildTextLayer('main', mainText, settings, defaultFontSize, pageOverride));
-    }
-
-    if (role === 'cover' && author) {
-      textLayers.push(buildTextLayer('author', author, projectState.author_text_settings, 16));
-    }
+    const pageOverride = role === 'body' ? projectState.page_text_overrides?.[String(index)] : undefined;
+    const layers = [buildTextLayer('main', parsed.pageText.get(index) ?? '', settings, defaultFontSize, pageOverride)];
+    if (role === 'cover') layers.push(buildTextLayer('author', author, projectState.author_text_settings, 16));
+    const textLayers = layers.filter(layer => layer.text);
+    const emptyLegacyTextLayers = layers.filter(layer => !layer.text);
 
     return {
       index,
@@ -289,6 +288,7 @@ export function buildStoryPages(
       width,
       height,
       image: legacyImage,
+      ...(emptyLegacyTextLayers.length && { emptyLegacyTextLayers }),
       ...(textHidden ? { textLayers: [], hiddenTextLayers: textLayers } : { textLayers }),
     };
   });
@@ -407,6 +407,38 @@ export function storyRegionViewport(rect: RegionRect, viewport: StoryPageViewpor
   };
 }
 
+function textRegionInsets(layer: StoryTextLayer, fontSize: number, lineHeight: number) {
+  const paint = getStoryTextReadabilityPaint(layer.readabilityMode, layer.color, fontSize,
+    layer.readabilityStrength, layer.effects);
+  const edge = Math.max(fontSize * .08, (paint.stroke?.width || 0) / 2,
+    (paint.shadow?.spread || 0) + (paint.shadow?.blur || 0) * 2);
+  const feather = (paint.backdrop?.feather || 0) * 3;
+  return {
+    insetX: Math.max(edge, (paint.backdrop?.paddingX || 0) + feather),
+    // A wash extends below the baseline in the shared readability geometry.
+    insetY: Math.max(edge, paint.backdrop ? paint.backdrop.paddingY + feather + lineHeight / 4 : 0),
+  };
+}
+
+function measureLegacyText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
+  fontFamilyStack: string, viewport: StoryPageViewport, scale: number) {
+  const fontSize = layer.fontSize * scale;
+  const lineHeight = fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
+  ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
+  const maxWidth = Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
+  const frozenLines = wrapText(ctx, layer.text, maxWidth);
+  return {
+    fontSize, lineHeight, maxWidth, frozenLines,
+    widths: frozenLines.map(line => ctx.measureText(line).width),
+    centerX: viewport.x + viewport.width / 2 + layer.offsetX * scale,
+    bottomY: viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale,
+  };
+}
+
+function textAnchorAt(centerX: number, width: number, alignment: TextAlignment) {
+  return alignment === 'left' ? centerX - width / 2 : alignment === 'right' ? centerX + width / 2 : centerX;
+}
+
 /** Measure an explicit text box at the book's logical resolution so every output wraps it identically. */
 function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
   fontFamilyStack: string, viewport: StoryPageViewport, scale: number) {
@@ -421,15 +453,8 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
   if (autoHeight) ctx.textBaseline = 'bottom';
   const measure = (fontSize: number) => {
     ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
-    const paint = getStoryTextReadabilityPaint(layer.readabilityMode, layer.color, fontSize,
-      layer.readabilityStrength, layer.effects);
-    const edge = Math.max(fontSize * .08, (paint.stroke?.width || 0) / 2,
-      (paint.shadow?.spread || 0) + (paint.shadow?.blur || 0) * 2);
-    const feather = (paint.backdrop?.feather || 0) * 3;
-    const insetX = Math.max(edge, (paint.backdrop?.paddingX || 0) + feather);
     const lineHeight = fontSize * lineHeightFactor;
-    // A wash extends a little below the text baseline in the shared readability geometry.
-    const insetY = Math.max(edge, paint.backdrop ? paint.backdrop.paddingY + feather + lineHeight / 4 : 0);
+    const { insetX, insetY } = textRegionInsets(layer, fontSize, lineHeight);
     const maxWidth = Math.max(1, Math.min(logicalWidth * layer.maxWidthPercent / 100, logicalWidth - insetX * 2));
     const frozenLines = wrapText(ctx, layer.text, maxWidth, false);
     const metrics = frozenLines.map(line => ctx.measureText(line));
@@ -498,17 +523,46 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
   };
 }
 
-/** Actual normalized explicit text-region bounds, including hidden or empty boxes. */
+/** Derive a legal editor frame whose explicit layout retains the old anchor and baseline. */
+function projectLegacyTextFrame(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
+  fontFamilyStack: string, viewport: StoryPageViewport): RegionRect {
+  const legacy = measureLegacyText(ctx, layer, page, fontFamilyStack, viewport, 1);
+  const lineWidth = legacy.widths.reduce((max, width) => Math.max(max, width), 0);
+  const fittedWidth = (layer.text ? lineWidth : legacy.fontSize * 4) + .001;
+  const { insetX } = textRegionInsets(layer, legacy.fontSize, legacy.lineHeight);
+  // Keep inherited width settings. The narrowest box containing the old
+  // wrapped lines leaves room to move without reducing its current font size.
+  const width = Math.min(1, Math.max(MIN_AUTO_REGION_HEIGHT,
+    fittedWidth / Math.max(.01, layer.maxWidthPercent / 100) / page.width,
+    (fittedWidth + 2 * insetX) / page.width));
+  const frame = { x: 0, y: 0, width, height: 1 };
+  const auto = measureRegionText(ctx, { ...layer, rect: frame, autoHeight: true }, page, fontFamilyStack, viewport, 1);
+  const measured = layer.legacyFixedFrame ? measureRegionText(ctx,
+    { ...layer, rect: auto.rect, autoHeight: false }, page, fontFamilyStack, viewport, 1) : auto;
+  const measuredWidth = measured.widths.reduce((max, candidate) => Math.max(max, candidate), 0);
+  const alignment = normalizeTextAlignment(layer.alignment);
+  const x = (textAnchorAt(legacy.centerX, lineWidth, alignment)
+    - textAnchorAt(measured.centerX, measuredWidth, alignment)) / page.width;
+  const y = (legacy.bottomY - measured.bottomY) / page.height;
+  return { ...measured.rect,
+    x: Math.max(0, Math.min(1 - measured.rect.width, x)),
+    y: Math.max(0, Math.min(1 - measured.rect.height, y)),
+  };
+}
+
+/** Normalized editor bounds, including implicit legacy, hidden and empty boxes. */
 export function getStoryTextRegionRects(ctx: CanvasRenderingContext2D, page: StoryPage): Record<string, RegionRect> {
   const viewport = { x: 0, y: 0, width: page.width, height: page.height };
   const rects: Record<string, RegionRect> = {};
   ctx.save();
   try {
-    for (const layer of page.hiddenTextLayers ?? page.textLayers) {
-      if (!layer.rect) continue;
-      rects[layer.id] = layer.autoHeight === true
-        ? measureRegionText(ctx, layer, page, getFontFamilyStack(layer.fontFamily), viewport, 1).rect
-        : { ...layer.rect };
+    for (const layer of [...(page.hiddenTextLayers ?? page.textLayers), ...(page.emptyLegacyTextLayers ?? [])]) {
+      const font = getFontFamilyStack(layer.fontFamily);
+      const rect = layer.rect
+        ? layer.autoHeight === true ? measureRegionText(ctx, layer, page, font, viewport, 1).rect : { ...layer.rect }
+        : projectLegacyTextFrame(ctx, layer, page, font, viewport);
+      rects[layer.id] = rect;
+      if (!layer.rect && layer.id === 'main' && !page.imageLayers) rects['text-1'] = rect;
     }
   } finally {
     ctx.restore();
@@ -531,18 +585,12 @@ export function layoutStoryPageText(
     const measuredRegion = layer.rect
       ? measureRegionText(ctx, layer, page, fontFamilyStack, viewport, scale)
       : undefined;
-    const fontSize = measuredRegion?.fontSize ?? layer.fontSize * scale;
+    const { fontSize, centerX, bottomY, maxWidth, frozenLines, widths, lineHeight } = measuredRegion
+      ?? measureLegacyText(ctx, layer, page, fontFamilyStack, viewport, scale);
     ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
-    const centerX = measuredRegion?.centerX ?? viewport.x + viewport.width / 2 + layer.offsetX * scale;
-    const bottomY = measuredRegion?.bottomY ?? viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale;
-    const maxWidth = measuredRegion?.maxWidth ?? Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
-    const frozenLines = measuredRegion?.frozenLines ?? wrapText(ctx, layer.text, maxWidth);
-    const widths = measuredRegion?.widths ?? frozenLines.map(line => ctx.measureText(line).width);
     const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
     const alignment = normalizeTextAlignment(layer.alignment);
-    const anchorX = alignment === 'left' ? centerX - maxLineWidth / 2
-      : alignment === 'right' ? centerX + maxLineWidth / 2 : centerX;
-    const lineHeight = measuredRegion?.lineHeight ?? fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
+    const anchorX = textAnchorAt(centerX, maxLineWidth, alignment);
     const lines = frozenLines.map((text, lineIndex) => ({
       text,
       x: anchorX,

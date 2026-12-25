@@ -1,10 +1,15 @@
 import { isProjectRecord } from './history';
-import type { ProjectState, Storyboard, StoryCharacter } from './model';
+import type { IllustrationContinuity, ProjectState, Storyboard, StoryCharacter } from './model';
 
 const PLACEHOLDER_PREFIX = 'blank://story-';
 export const MAX_STORY_CHARACTERS = 16;
 export const MAX_CHARACTER_NAME_LENGTH = 80;
 export const MAX_CHARACTER_DESCRIPTION_LENGTH = 1000;
+export const MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS = 12;
+export const MAX_ILLUSTRATION_REQUIREMENT_LENGTH = 500;
+
+type StoredStoryboardState = Pick<ProjectState, 'storyboard' | 'visible_images' | 'page_compositions'>;
+type NormalizedStoryboard = Storyboard & { characters: StoryCharacter[] };
 
 export function isStoryboardPageId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(value)
@@ -52,8 +57,51 @@ function readCharacters(value: unknown): StoryCharacter[] {
   return characters;
 }
 
+export function isIllustrationContinuityRequirements(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS
+    && Array.from(value).every(text => typeof text === 'string' && text.trim().length > 0
+      && text.length <= MAX_ILLUSTRATION_REQUIREMENT_LENGTH && !text.includes('\0'))
+    && new Set(value.map(text => text.trim())).size === value.length;
+}
+
+function readContinuity(state: StoredStoryboardState, pageIds: string[]): Storyboard['illustration_continuity'] {
+  const stored = state.storyboard?.illustration_continuity;
+  if (!isProjectRecord(stored)) return undefined;
+  const pages: NonNullable<Storyboard['illustration_continuity']> = {};
+  pageIds.forEach((pageId, index) => {
+    const targets = stored[pageId];
+    if (!isProjectRecord(targets)) return;
+    const composition = state.page_compositions?.[pageId];
+    const sources = composition
+      ? (Array.isArray(composition.image_regions) ? composition.image_regions.filter(isProjectRecord).map(region => [region.id, region.source] as const) : [])
+      : [['@page', state.visible_images[index]] as const];
+    const active: Record<string, IllustrationContinuity> = {};
+    for (const [target, image] of sources) {
+      const entry = targets[target];
+      if ((target === '@page' || isStoryboardPageId(target)) && typeof image === 'string' && image && !image.startsWith('blank://')
+          && isProjectRecord(entry) && entry.image === image && isIllustrationContinuityRequirements(entry.requirements)) {
+        active[target] = { image, requirements: entry.requirements.map(text => text.trim()) };
+      }
+    }
+    if (Object.keys(active).length > 0) pages[pageId] = active;
+  });
+  return Object.keys(pages).length > 0 ? pages : undefined;
+}
+
+export function storyboardStyleReferences(board: Pick<Storyboard, 'preset_style_sample' | 'references'>): string[] {
+  return [...new Set(board.preset_style_sample ? [board.preset_style_sample, ...board.references] : board.references)];
+}
+
+export function withIllustrationContinuity(state: ProjectState, pageId: string, regionId: string | undefined,
+  image: string, requirements: string[]): ProjectState {
+  const board = getStoryboard(state);
+  const existing = board.illustration_continuity ?? {};
+  const continuity = { ...existing, [pageId]: { ...existing[pageId], [regionId ?? '@page']: { image, requirements } } };
+  return { ...state, storyboard: getStoryboard({ ...state, storyboard: { ...board, illustration_continuity: continuity } }) };
+}
+
 /** Normalize stored materials and preserve valid IDs already stored alongside page sources. */
-export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_images'>): Required<Storyboard> {
+export function getStoryboard(state: StoredStoryboardState): NormalizedStoryboard {
   const current = state.storyboard;
   const assigned = new Set<string>();
   const storedIds = Array.isArray(current?.page_ids) ? current.page_ids : [];
@@ -74,6 +122,7 @@ export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_
     assigned.add(id);
     return id;
   });
+  const continuity = readContinuity(state, pageIds);
   return {
     page_ids: pageIds,
     scenes: Object.fromEntries(pageIds.flatMap(id => (
@@ -83,5 +132,7 @@ export function getStoryboard(state: Pick<ProjectState, 'storyboard' | 'visible_
     style: typeof current?.style === 'string' ? current.style : '',
     references: Array.isArray(current?.references) ? current.references.filter(ref => typeof ref === 'string') : [],
     characters: readCharacters(current?.characters),
+    ...(isStoryboardReferenceFilename(current?.preset_style_sample) && { preset_style_sample: current.preset_style_sample }),
+    ...(continuity && { illustration_continuity: continuity }),
   };
 }

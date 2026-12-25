@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { EditorMenuStore } from '../editor/editorMenus';
 import type { PageComposition, ProjectState } from '../project/model';
 import type { StoryPage } from '../utils/storyPageRenderer';
+import { CompositionCanvas } from './CompositionCanvas';
 import { LayoutInspector, RegionGeometryControls } from './canvas-tools/CompositionInspector';
 import { canClearRegionSelectionOnEscape, compositionRegions, dragRegionRect, editRegionRectField, regionForCanvasTool,
   sameRegionRect, selectedFullPageArtwork, type CompositionRegion } from './canvas-tools/compositionGeometry';
@@ -10,6 +11,7 @@ import { effectiveRegionRect, storyPageWithTextRect, textRegionHeightEdit } from
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key }, localizeAppError: String }));
+vi.mock('./StoryTextOverlay', () => ({ StoryTextOverlay: () => null }));
 
 describe('composition canvas geometry', () => {
   const region = { x: .2, y: .3, width: .4, height: .5 };
@@ -78,20 +80,23 @@ describe('layout selection and automatic height', () => {
 
   it('leaves layout unselected until explicitly selected and retains other tools’ default targeting', () => {
     const regions = compositionRegions(composition);
-    expect(regionForCanvasTool('layout', true, regions, null)).toBeNull();
-    expect(regionForCanvasTool('layout', false, regions, null)).toBeNull();
-    expect(regionForCanvasTool('layout', true, regions, 'text-1')).toBe('text-1');
-    expect(regionForCanvasTool('layout', true, regions, 'deleted')).toBeNull();
-    expect(regionForCanvasTool('image', true, regions, null)).toBe('image-1');
-    expect(regionForCanvasTool('text', true, regions, 'image-1')).toBe('text-1');
+    expect(regionForCanvasTool('layout', regions, null)).toBeNull();
+    expect(regionForCanvasTool('layout', regions, 'text-1')).toBe('text-1');
+    expect(regionForCanvasTool('layout', regions, 'deleted')).toBeNull();
+    expect(regionForCanvasTool('image', regions, null)).toBe('image-1');
+    expect(regionForCanvasTool('text', regions, 'image-1')).toBe('text-1');
 
-    const markup = renderToStaticMarkup(<LayoutInspector composition={composition} project={project} pageId="page"
-      textRegionRects={{ 'text-1': measuredRect }} selectedRegionId={null} onSelect={() => {}} onClearSelection={() => {}}
-      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onOpenTool={() => {}} />);
+    const inspect = (selectedRegionId: string | null) => renderToStaticMarkup(<LayoutInspector composition={composition} project={project} pageId="page"
+      pageRole="body" selectedRegionId={selectedRegionId} onSelect={() => {}} onClearSelection={() => {}}
+      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onRectCommit={() => {}} onOpenTool={() => {}} />);
+    const markup = inspect(null);
     expect(markup).toContain('data-layout-region-id="image-1"');
     expect(markup).toContain('data-layout-region-id="text-1"');
     expect(markup).not.toContain('data-remove-region');
     expect(markup).not.toContain('data-region-geometry');
+    expect(inspect('text-1')).toContain('layout.editTextAndPosition');
+    expect(inspect('text-1')).not.toContain('data-region-geometry');
+    expect(inspect('image-1')).toContain('data-region-geometry');
   });
 
   it('gives an open menu, prevented Escape, edits and modals priority over region cancellation', () => {
@@ -123,15 +128,33 @@ describe('layout selection and automatic height', () => {
     });
 
     const inspect = (region: typeof autoRegion) => renderToStaticMarkup(<RegionGeometryControls region={region} project={project}
-      pageId="page" textRegionRects={{ 'text-1': measuredRect }} onEdit={() => true} />);
+      pageId="page" textRegionRects={{ 'text-1': measuredRect }} onEdit={() => true} onRectCommit={() => {}} />);
     const auto = inspect(autoRegion);
     const fixed = inspect(fixedRegion);
     const heightField = (markup: string) => /<input[^>]*data-region-geometry="height"[^>]*>/.exec(markup)?.[0] ?? '';
     expect(auto).toContain('data-region-auto-height');
-    expect(heightField(auto)).toMatch(/readonly/i);
-    expect(heightField(auto)).toContain('value="23.5"');
+    expect(auto).toContain('data-region-geometry="width"');
+    expect(heightField(auto)).toBe('');
     expect(heightField(fixed)).not.toMatch(/readonly/i);
     expect(heightField(fixed)).toContain('value="9"');
+  });
+
+  it('exposes an implicit caption at its measured coordinates and leaves no selection overlay while reading', () => {
+    const legacy: PageComposition = { ...composition, text_regions: [{ ...fixedRegion, legacy_layout: true }] };
+    const page: StoryPage = {
+      index: 1, role: 'body', width: 1000, height: 800,
+      image: { source: 'blank://body', scale: 1, offsetX: 0, offsetY: 0, backgroundColor: 'transparent',
+        adjustments: { brightness: 0, exposure: 0, highlights: 0, shadows: 0, contrast: 0, saturate: 0, temperature: 0, tint: 0 } },
+      textLayers: [{ id: 'main', text: 'Caption', fontFamily: 'Arial', fontWeight: 400, fontSize: 30, color: '#000000',
+        readabilityMode: 'none', readabilityStrength: 100, maxWidthPercent: 60, offsetX: 0, offsetY: 0 }],
+    };
+    const markup = renderToStaticMarkup(<CompositionCanvas page={page} composition={legacy} scale={0.5} tool={null} selectedRegionId="text-1"
+      textRegionRects={{ 'text-1': { ...measuredRect, y: .1 } }} onSelect={() => {}} onOpenTool={() => {}} onRectCommit={() => {}} />);
+    const caption = /<button[^>]*data-composition-region="text-1"[^>]*>/.exec(markup)?.[0];
+    expect(caption).toContain('top:10%');
+    expect(caption).toContain('aria-label="layout.openRegionInspector"');
+    expect(caption).toContain('data-guides="false"');
+    expect(markup).not.toContain('composition-region-label');
   });
 
   it('previews width changes for hidden text without making the text visible or mutating the original', () => {

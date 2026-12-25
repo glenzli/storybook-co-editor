@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { TFunction } from 'i18next';
 import type { PageComposition, PageImageRegion, PageTextRegion, RegionRect } from '../../project/model';
+import type { StoryPageRole } from '../../story/script';
 
 export type CompositionRegion = ({ kind: 'image' } & PageImageRegion) | ({ kind: 'text' } & PageTextRegion);
 export type RegionHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'w' | 'e';
@@ -12,10 +13,8 @@ export function compositionRegions(composition: PageComposition): CompositionReg
   ];
 }
 
-export function regionForCanvasTool(tool: 'layout' | 'image' | 'text', composed: boolean,
-  regions: CompositionRegion[], selectedId: string | null): string | null {
+export function regionForCanvasTool(tool: 'layout' | 'image' | 'text', regions: CompositionRegion[], selectedId: string | null): string | null {
   if (tool === 'layout') return regions.some(region => region.id === selectedId) ? selectedId : null;
-  if (!composed) return null;
   const eligible = regions.filter(region => region.kind === tool);
   return eligible.some(region => region.id === selectedId) ? selectedId : eligible[0]?.id ?? null;
 }
@@ -31,10 +30,17 @@ export function canClearRegionSelectionOnEscape(event: Pick<KeyboardEvent, 'key'
   return event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !context.editingText && !context.modal && !menuOpen;
 }
 
-export function regionLabel(region: CompositionRegion, t: TFunction): string {
+export function regionLabel(region: CompositionRegion, t: TFunction, pageRole?: StoryPageRole): string {
   if (region.name === 'Author' && region.kind === 'text' && region.role === 'author') return t('rightSidebar.author');
   const match = /^(Image|Text) (\d+)$/.exec(region.name);
-  if (match) return t(region.kind === 'image' ? 'layout.imageNumber' : 'layout.textNumber', { number: match[2] });
+  if (match) {
+    if (region.kind === 'text' && region.slot === 1) {
+      if (pageRole === 'cover') return t('rightSidebar.coverTitle');
+      if (pageRole === 'title') return t('studio.titlePage');
+      if (pageRole === 'body') return t('layout.caption');
+    }
+    return t(region.kind === 'image' ? 'layout.imageNumber' : 'layout.textNumber', { number: match[2] });
+  }
   return region.name;
 }
 

@@ -21,10 +21,11 @@ import { studioModelName, type CodexStudioSelection, type StudioModelSelection }
 import { canPaginateStudio, MAX_CLARIFICATION_ANSWER_LENGTH, readStudioChatResult,
   sameStudioRevision, splitStudioChatActions, type IllustrationRequest, type PageFeedbackMode, type Pagination,
   type StudioChatResult, type StudioClarification, type StudioClarificationChoice } from './studioRequests';
-import type { useIllustrationQueue } from './useIllustrationQueue';
+import { renderedIllustrationAttemptCount, type useIllustrationQueue } from './useIllustrationQueue';
 import { readStudioUsage, type StudioTokenUsage } from './studioUsage';
 import { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import { applyStudioStyleReferences, drawStudioStyleDesign, useStudioStyleDesign } from './useStudioStyleDesign';
+import { applyStyleProfile } from './styleToolsApi';
 import { CONVERSATION_STORAGE_ERROR, StudioConversationArchive, type RestoredStudioConversation } from './studioConversationArchive';
 
 export type { StudioClarification, StudioClarificationOption, StudioClarificationChoice } from './studioRequests';
@@ -35,6 +36,7 @@ interface PageFeedbackOptions {
   pageId?: string;
   regionId?: string;
   draftScene?: { base: string; text: string };
+  maxAttempts?: number;
   candidateId?: string;
   candidateImage?: string;
   isCandidateCurrent?: () => boolean;
@@ -49,6 +51,7 @@ export interface StudioIntent {
   proposal?: Pagination;
   target?: StudioTarget;
   pageFeedback?: PageFeedbackOptions;
+  restyleDraft?: (pageId: string, regionId?: string) => { base: string; text: string } | null;
   attachments?: string[];
 }
 
@@ -96,16 +99,18 @@ export interface StudioIllustrationOutcome {
   applied: number;
   declined: number;
   failed: number;
+  retained?: number;
   error?: string;
 }
 
-export type StudioChatPhase = 'responding' | 'extracting' | 'drawing-character' | 'drawing-style' | 'applying-formatting' | null;
+export type StudioChatPhase = 'responding' | 'extracting' | 'drawing-character' | 'drawing-style' | 'applying-formatting' | 'applying-style-profile' | null;
 
 export function studioChatProgressKey(phase: StudioChatPhase) {
   if (phase === 'extracting') return 'studio.savingExtractedCharacters';
   if (phase === 'drawing-character') return 'studio.drawingCharacterDesign';
   if (phase === 'drawing-style') return 'studio.drawingStyleDesign';
   if (phase === 'applying-formatting') return 'studio.applyingFormatting';
+  if (phase === 'applying-style-profile') return 'studio.styleTools.applyingProfile';
   return 'studio.thinking';
 }
 
@@ -316,7 +321,7 @@ export function useStudioChat(
     if (jobs && jobs.length > 1) {
       const queued = jobs.filter(job => ['queued', 'drawing', 'applying'].includes(job.status)).length;
       const reviews = jobs.filter(job => job.status === 'review');
-      const failure = jobs.find(job => job.status === 'failed');
+      const failure = jobs.find(job => job.status === 'failed' && !renderedIllustrationAttemptCount(job));
       const status: EditorExecutionReceipt['status'] = queued ? 'queued' : reviews.length ? 'review'
         : failure ? 'failed' : jobs.some(job => job.status === 'applied') ? 'applied' : 'declined';
       return { ...previous, status, queued, changed: previous.changed || jobs.some(job => job.status === 'applied'),
@@ -326,7 +331,8 @@ export function useStudioChat(
     }
     const job = jobs?.[0] ?? queueTools?.getJobOutcome(previous.requestId);
     if (!job) return previous;
-    const status = job.status === 'kept' ? 'declined' : job.status === 'drawing' || job.status === 'applying' ? 'queued' : job.status;
+    const status = job.status === 'kept' || job.status === 'failed' && renderedIllustrationAttemptCount(job) > 0 ? 'declined'
+      : job.status === 'drawing' || job.status === 'applying' ? 'queued' : job.status;
     return { ...previous, status, queued: status === 'queued' ? 1 : 0, changed: previous.changed || status === 'applied',
       projectRevision: job.decisionRevision ?? previous.projectRevision,
       review: status === 'review' ? { kind: 'page', id: job.id } : undefined, ...(job.error && { error: job.error.slice(0, 1000) }) };
@@ -342,10 +348,13 @@ export function useStudioChat(
       const queued = jobs.filter(job => ['queued', 'drawing', 'applying'].includes(job.status)).length;
       const review = jobs.filter(job => job.status === 'review').length;
       const applied = jobs.filter(job => job.status === 'applied').length;
-      const declined = jobs.filter(job => job.status === 'kept').length;
-      const failed = jobs.filter(job => job.status === 'failed').length;
+      const declined = jobs.filter(job => job.status === 'kept' && !renderedIllustrationAttemptCount(job)).length;
+      const failures = jobs.filter(job => job.status === 'failed' && !renderedIllustrationAttemptCount(job));
+      const failed = failures.length;
+      const retained = jobs.reduce((count, job) => job.status === 'failed' || job.status === 'kept'
+        ? count + renderedIllustrationAttemptCount(job) : count, 0);
       const outcome: StudioIllustrationOutcome = { status: queued ? 'queued' : review ? 'review' : failed ? 'failed' : applied ? 'applied' : 'declined',
-        queued, review, applied, declined, failed, error: jobs.find(job => job.status === 'failed')?.error };
+        queued, review, applied, declined, failed, ...(retained && { retained }), error: failures[0]?.error };
       return sameProjectValue(turn.illustrationOutcome, outcome) ? turn : { ...turn, illustrationOutcome: outcome };
     });
     if (updated.some((turn, index) => turn !== liveTurns.current[index])) replaceTurns(updated);
@@ -442,7 +451,7 @@ export function useStudioChat(
 
   const apply = useCallback((actions: StudioAction[], context: StudioContext, chosen: CodexStudioSelection,
     source?: string, stillActive: () => boolean = () => true, attachments?: string[], request?: ActiveStudioRequest,
-    feedback?: PageFeedbackOptions) => {
+    intent?: Pick<StudioIntent, 'pageFeedback' | 'restyleDraft'>) => {
     const live = getProps();
     const { current, project } = requireCurrentChatContext(live, context, t('studio.staleChat'), request ? !request.external : false);
     if (!stillActive()) throw new Error('CODEX_REQUEST_CANCELLED');
@@ -452,13 +461,28 @@ export function useStudioChat(
       ? 'studio.generationRegionLimit' : 'studio.singlePageIllustration'));
     const { edits } = planned;
     if (planned.requests.length && (!live.enabled || !live.models.canUse(chosen))) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
+    const feedback = intent?.pageFeedback;
     const requests = planned.requests.map(drawing => {
-      const draft = feedback?.draftScene && drawing.regionId !== undefined && drawing.regionId === feedback.regionId
-        && drawing.pageId === feedback.pageId && getStudioImageRegion(context, drawing.pageId, drawing.regionId)?.scene === feedback.draftScene.base
-        && !edits.some(action => action.type === 'regions' && action.pageId === drawing.pageId
-          && action.edits.some(edit => edit.id === drawing.regionId && edit.scene !== undefined))
-        ? feedback.draftScene.text : undefined;
+      if (drawing.restyle) {
+        const page = context.pages.find(item => item.id === drawing.pageId);
+        const scene = drawing.regionId === undefined ? page?.scene : getStudioImageRegion(context, drawing.pageId, drawing.regionId)?.scene;
+        const savedDraft = intent?.restyleDraft?.(drawing.pageId, drawing.regionId);
+        const draft = savedDraft?.base === scene && isStudioSceneText(savedDraft?.text) && savedDraft.text.trim() ? savedDraft.text : undefined;
+        return { ...drawing, ...(request && queueTools && { originRequestId: request.id }),
+          ...(draft !== undefined && { proposedScene: draft, preparedSceneIsDraft: true }) };
+      }
+      const matchesFeedback = drawing.pageId === feedback?.pageId && drawing.regionId === feedback?.regionId;
+      const page = context.pages.find(item => item.id === drawing.pageId);
+      const region = getStudioImageRegion(context, drawing.pageId, drawing.regionId);
+      const existing = Boolean(drawing.candidateId || (region ? region.hasImage : page?.hasImage));
+      const captured = matchesFeedback ? feedback.draftScene : existing ? intent?.restyleDraft?.(drawing.pageId, drawing.regionId) : undefined;
+      const draft = captured?.base === (region?.scene ?? page?.scene) && isStudioSceneText(captured?.text) && captured.text.trim()
+        && !edits.some(action => 'pageId' in action && action.pageId === drawing.pageId && (action.type === 'edit' && action.scene !== undefined
+          || action.type === 'regions' && action.edits.some(edit => edit.id === drawing.regionId && edit.scene !== undefined)))
+        ? captured.text : undefined;
       return { ...drawing, ...(request && queueTools && { originRequestId: request.id }),
+        ...(existing && matchesFeedback && !drawing.autoRefine && feedback.maxAttempts !== undefined
+          && { autoRefine: { maxAttempts: feedback.maxAttempts } }),
         ...(drawing.proposedScene === undefined && draft !== undefined && { proposedScene: draft, preparedSceneIsDraft: true }) };
     });
     if (edits.some(action => action.type === 'paginate')) {
@@ -507,11 +531,15 @@ export function useStudioChat(
     const stillActive = () => active.current === request && !request.signal?.aborted
       && (request.expiresAt === undefined || Date.now() < request.expiresAt);
     if (!stillActive()) return;
-    const { actions, revealTarget, targetChoices } = result;
-    const extraction = parseStudioCharacterExtraction(result.characterExtraction, context);
+    const { actions, targetChoices } = result;
     const illustration = actions.find(action => action.type === 'illustrate');
+    const restyleTarget: StudioTarget | undefined = illustration?.restyle ? illustration.regionId === undefined
+      ? { kind: 'page', id: illustration.pageId } : { kind: 'region', pageId: illustration.pageId, id: illustration.regionId } : undefined;
+    const styleProfileTarget = result.styleProfileApply ? { kind: 'style' as const } : undefined;
+    const revealTarget = restyleTarget ?? result.revealTarget ?? styleProfileTarget;
+    const extraction = parseStudioCharacterExtraction(result.characterExtraction, context);
     const plannedPageId = result.pageFeedback?.pageId ?? extraction?.pageId ?? illustration?.pageId;
-    const target = result.target ?? intent.target ?? (plannedPageId ? { kind: 'page' as const, id: plannedPageId } : undefined);
+    const target = restyleTarget ?? result.target ?? styleProfileTarget ?? intent.target ?? (plannedPageId ? { kind: 'page' as const, id: plannedPageId } : undefined);
     const targetPage = context.pages.find(item => item.id === studioTargetPageId(target));
     const finish = (updates: Partial<StudioTurn>, destination?: StudioSendOutcome['destination']): StudioResultExecution => {
       const finalUpdates = { target, revealTarget, targetChoices, clarification: result.clarification, reply: result.reply || undefined,
@@ -531,6 +559,13 @@ export function useStudioChat(
     if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
     if (result.clarification || targetChoices?.length) {
       return finish({ status: 'clarify', reply: result.clarification?.question ?? result.pageFeedback?.plan.reply ?? result.reply });
+    }
+
+    if (result.styleProfileApply) {
+      setPhase('applying-style-profile');
+      const applied = await applyStyleProfile(getProps, result.styleProfileApply.profileId, context, stillActive);
+      if (!applied || !stillActive()) return;
+      return finish({ status: applied.last_modified === context.lastModified ? 'replied' : 'applied' }, 'style');
     }
 
     if (result.characterDesign != null) {
@@ -641,7 +676,7 @@ export function useStudioChat(
 
     let preparedActions = actions;
     if (actions.some(action => action.type === 'edit' && action.readability === 'wash' && action.backdropTint === undefined)) {
-      if (!splitStudioChatActions(actions)) throw new Error(t('studio.singlePageIllustration'));
+      if (!splitStudioChatActions(actions, intent.attachments)) throw new Error(t('studio.singlePageIllustration'));
       if (!sameProjectContent(project.state, latest.project.state)) throw new Error(t('studio.staleChat'));
       const controller = new AbortController();
       request.formatting = controller;
@@ -662,7 +697,7 @@ export function useStudioChat(
       }
     }
     if (!stillActive()) return;
-    const outcome = preparedActions.length ? apply(preparedActions, context, chosen, undefined, stillActive, intent.attachments, request, intent.pageFeedback)
+    const outcome = preparedActions.length ? apply(preparedActions, context, chosen, undefined, stillActive, intent.attachments, request, intent)
       : { edited: false, enqueued: 0 };
     if (!stillActive()) return;
     if (illustration && !outcome.enqueued) throw new Error(t('studio.noJobsAdded'));
@@ -762,18 +797,22 @@ export function useStudioChat(
         && item.page.id === pageId && item.region?.id === regionId && item.candidate === captured.candidateImage
         && isStudioGeneratedImageFilename(item.candidate) && (!captured.candidateId || item.id === captured.candidateId));
       const base = captured.pageId === pageId && captured.regionId === regionId && captured.candidateImage ? findBase() : undefined;
-      const draftScene = captured.draftScene && currentRegion && currentRegion.scene === captured.draftScene.base ? captured.draftScene : undefined;
+      const draftScene = captured.draftScene && ((currentRegion || undefined)?.scene ?? currentPage?.scene) === captured.draftScene.base
+        ? captured.draftScene : undefined;
       pageFeedback = {
         mode: captured.mode,
         pageId,
         regionId,
         draftScene,
+        maxAttempts: captured.maxAttempts,
         illustrationScene: draftScene?.text ?? base?.proposedScene ?? base?.region?.scene ?? base?.page.scene
           ?? (currentRegion || undefined)?.scene ?? currentPage?.scene,
         ...(base && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => findBase()?.id === base.id }),
         stageIllustration: (scene, id, refs, instructionOverride, originRequestId) => queueTools.refine(
           id, instructionOverride ?? input.message, base?.page.id === id ? base : undefined, scene, refs ?? attachments,
-          { originRequestId, selection: imageSelection, ...(regionId !== undefined && { regionId }) },
+          { originRequestId, selection: imageSelection, ...(regionId !== undefined && { regionId }),
+            ...(draftScene && { capturedDraft: draftScene }),
+            ...(captured.maxAttempts !== undefined && { autoRefine: { maxAttempts: captured.maxAttempts } }) },
         ),
       };
     }
@@ -786,7 +825,9 @@ export function useStudioChat(
       return;
     }
     if (pageFeedback?.draftScene && (!pageFeedback.pageId || !isStudioSceneText(pageFeedback.draftScene.text)
-        || !pageFeedback.draftScene.text.trim() || getStudioImageRegion(context, pageFeedback.pageId, pageFeedback.regionId)?.scene !== pageFeedback.draftScene.base)) {
+        || !pageFeedback.draftScene.text.trim() || (pageFeedback.regionId !== undefined
+          ? getStudioImageRegion(context, pageFeedback.pageId, pageFeedback.regionId)?.scene
+          : context.pages.find(item => item.id === pageFeedback.pageId)?.scene) !== pageFeedback.draftScene.base)) {
       if (retryOf) updateTurn(retryOf.id, { error: t('studio.sceneChanged') });
       return;
     }
@@ -908,7 +949,7 @@ export function useStudioChat(
   }, [archive, enabled, executeResult, executionReceipt, getPendingCandidates, getProps, queueTools, recordExecution, replaceTurns, selection, t, updateTurn]);
 
   const executeExternal = useCallback(async (input: StudioToolRequest, signal: AbortSignal,
-    pageFeedback?: PageFeedbackOptions): Promise<StudioToolReceipt> => {
+    pageFeedback?: PageFeedbackOptions, restyleDraft?: StudioIntent['restyleDraft']): Promise<StudioToolReceipt> => {
     signal.throwIfAborted();
     if (archive && !archive.canChat) throw new Error(archive.getSnapshot().loadError ?? 'STUDIO_TOOL_BUSY');
     if (active.current) throw new Error('STUDIO_TOOL_BUSY');
@@ -932,7 +973,7 @@ export function useStudioChat(
     const result = readStudioChatResult(input.plan, current, input.target, attachments);
     if (!result) throw new Error(t('studio.invalidReply'));
     const intent: StudioIntent = { message: input.message ?? '', userLabel: input.message || t('studio.externalToolRequest'),
-      source: input.source, target: input.target, attachments: [...attachments], pageFeedback };
+      source: input.source, target: input.target, attachments: [...attachments], pageFeedback, restyleDraft };
     const page = current.pages.find(page => page.id === current.selectedPageId);
     const request: ActiveStudioRequest = { id: input.requestId, sent: false, external: true, signal, expiresAt: input.expiresAt };
     active.current = request;

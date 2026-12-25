@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AiProvider } from '../ai/aiSettings';
-import { lowestStudioQuotaPercent, readStudioQuota, STUDIO_QUOTA_TTL_MS, type StudioQuotaTurn, useStudioQuota } from './studioQuota';
+import { lowestStudioQuotaWindow, readStudioQuota, STUDIO_QUOTA_TTL_MS, type StudioQuotaTurn, useStudioQuota } from './studioQuota';
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
 const hooks = vi.hoisted(() => {
@@ -81,9 +81,23 @@ describe('Studio provider quota', () => {
     expect(parsed.windows).toHaveLength(4);
     expect(parsed.windows[2]).toMatchObject({ group: 'Other', remainingCount: 9, limitCount: 10, remainingPercent: undefined, resetAt: undefined });
     expect(parsed.windows[3].remainingPercent).toBeUndefined();
-    expect(lowestStudioQuotaPercent({ snapshot: parsed, runtimeRevision: 0, checkedAt: 0, loading: false, failed: false })).toBe(18);
-    expect(lowestStudioQuotaPercent({ snapshot: parsed, runtimeRevision: 0, checkedAt: 0, loading: false, failed: true })).toBeUndefined();
+    const cached = { snapshot: parsed, runtimeRevision: 0, checkedAt: 0, loading: false, failed: false };
+    expect(lowestStudioQuotaWindow(cached)).toMatchObject({ group: 'Claude and GPT models', label: 'Five Hour Limit Remaining', remainingPercent: 18 });
+    expect(lowestStudioQuotaWindow({ ...cached, failed: true })).toBeUndefined();
     expect(readStudioQuota({ provider: 'codex', observedAt, windows: [] }, 'codex')?.windows).toEqual([]);
+  });
+
+  it('keeps the identity and actual zero percent of the limiting window during a refresh', () => {
+    const parsed = readStudioQuota({ provider: 'codex', observedAt, windows: [
+      { group: 'Codex', label: 'Primary', remainingPercent: 83, windowMinutes: 10080 },
+      { group: 'Codex', label: 'Secondary', remainingPercent: 0, windowMinutes: 300, resetAt: observedAt + 200 },
+    ] }, 'codex')!;
+    const entry = { snapshot: parsed, runtimeRevision: 0, checkedAt: 0, loading: true, failed: false };
+    expect(lowestStudioQuotaWindow(entry)).toMatchObject({ label: 'Secondary', remainingPercent: 0, windowMinutes: 300, resetAt: observedAt + 200 });
+    const tied = [{ group: 'Codex', label: 'Primary', remainingPercent: 0 }, parsed.windows[1]];
+    expect(lowestStudioQuotaWindow({ ...entry, snapshot: { ...parsed, windows: tied } })?.label).toBe('Secondary');
+    expect(lowestStudioQuotaWindow({ ...entry, snapshot: { ...parsed, windows: [{ group: 'Codex', label: 'Remaining requests', remainingCount: 0 }] } }))
+      .toBeUndefined();
   });
 
   it('lazily loads the selected visible service, caches each provider, uses completion and opening TTL, and allows manual refresh', async () => {
@@ -94,7 +108,7 @@ describe('Studio provider quota', () => {
     expect(transport.invoke).not.toHaveBeenCalled();
     render('codex');
     await settle();
-    expect(lowestStudioQuotaPercent(render('codex').entry)).toBe(95);
+    expect(lowestStudioQuotaWindow(render('codex').entry)?.remainingPercent).toBe(95);
     expect(transport.invoke.mock.calls).toEqual([['get_ai_quota', { provider: 'codex' }]]);
     render('codex', { open: true, turn: { id: '1', provider: 'codex' } });
     expect(transport.invoke).toHaveBeenCalledTimes(1);
@@ -104,17 +118,17 @@ describe('Studio provider quota', () => {
     expect(transport.invoke).toHaveBeenCalledTimes(1);
     render('codex', { open: true, turn: { id: '2', provider: 'codex' } });
     await settle();
-    expect(lowestStudioQuotaPercent(render('codex').entry)).toBe(90);
+    expect(lowestStudioQuotaWindow(render('codex').entry)?.remainingPercent).toBe(90);
     render('agy');
     await settle();
-    expect(lowestStudioQuotaPercent(render('agy').entry)).toBe(55);
+    expect(lowestStudioQuotaWindow(render('agy').entry)?.remainingPercent).toBe(55);
     expect(transport.invoke.mock.lastCall).toEqual(['get_ai_quota', { provider: 'agy' }]);
     render('agy').refresh();
     await settle();
     const failed = render('agy').entry;
     expect(failed).toMatchObject({ failed: true, snapshot: expect.objectContaining({ provider: 'agy' }) });
-    expect(lowestStudioQuotaPercent(failed)).toBeUndefined();
-    expect(lowestStudioQuotaPercent(render('codex').entry)).toBe(90);
+    expect(lowestStudioQuotaWindow(failed)).toBeUndefined();
+    expect(lowestStudioQuotaWindow(render('codex').entry)?.remainingPercent).toBe(90);
     expect(transport.invoke).toHaveBeenCalledTimes(4);
   });
 
@@ -135,6 +149,6 @@ describe('Studio provider quota', () => {
     expect(render('codex', { revisions: changed }).entry).toMatchObject({ loading: true, runtimeRevision: 1, snapshot: undefined });
     updated.resolve(snapshot('codex', 99));
     await settle();
-    expect(lowestStudioQuotaPercent(render('codex', { revisions: changed }).entry)).toBe(99);
+    expect(lowestStudioQuotaWindow(render('codex', { revisions: changed }).entry)?.remainingPercent).toBe(99);
   });
 });

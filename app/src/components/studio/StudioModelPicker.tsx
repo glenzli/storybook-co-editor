@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, CircleGauge, RefreshCw, RotateCcw } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, RefreshCw, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useEditorMenu } from '../../editor/editorMenus';
 import { formatStudioModelName, modelEfforts, studioModelName, studioModelOption, type StudioModelSelection, type useStudioModels } from './studioModels';
 import type { AiProvider } from '../ai/aiSettings';
 import { StudioQuotaPanel } from './StudioQuotaPanel';
-import { lowestStudioQuotaPercent, quotaPercentLabel, useStudioQuota, type StudioQuotaTurn } from './studioQuota';
+import { lowestStudioQuotaWindow, quotaPercentLabel, quotaProviderName, quotaWindowSummary, useStudioQuota, type StudioQuotaTurn } from './studioQuota';
 
 interface StudioModelPickerProps {
   models: ReturnType<typeof useStudioModels>;
@@ -33,6 +33,7 @@ export function StudioModelPicker({ models, selection = models.selection, panelA
   const back = useRef<HTMLButtonElement>(null);
   const [popup, setPopup] = useEditorMenu<'model' | 'quota'>('studio');
   const [showModels, setShowModels] = useState(false);
+  const [quotaHintDismissed, setQuotaHintDismissed] = useState(false);
   const { model, effort, provider = 'codex' } = selection;
   const option = studioModelOption(models.catalog, selection);
   const modelName = studioModelName(models.catalog, selection);
@@ -42,11 +43,15 @@ export function StudioModelPicker({ models, selection = models.selection, panelA
   const quotaExpanded = expanded && popup === 'quota';
   const quota = useStudioQuota(provider, panelActive, quotaExpanded,
     { codex: models.codex.runtimeRevision, agy: models.agy.runtimeRevision }, completedTurn);
-  const lowestPercent = lowestStudioQuotaPercent(quota.entry);
-  const quotaName = t('studio.quota.open', { provider: t(`ai.runtimeNames.${provider}`) });
-  const quotaTitle = lowestPercent === undefined ? quotaName : t('studio.quota.lowestWindow', {
-    provider: t(`ai.runtimeNames.${provider}`), percent: quotaPercentLabel(lowestPercent, i18n.resolvedLanguage || i18n.language),
-  });
+  const lowestWindow = lowestStudioQuotaWindow(quota.entry);
+  const lowestPercent = lowestWindow?.remainingPercent;
+  const providerName = quotaProviderName(t, provider);
+  const windowName = lowestWindow && quotaWindowSummary(t, provider, lowestWindow);
+  const quotaName = t('studio.quota.open', { provider: providerName });
+  const quotaTitle = lowestPercent === undefined ? t('studio.quota.unknownBalance', { provider: providerName })
+    : t(windowName ? 'studio.quota.remainingInWindow' : 'studio.quota.lowestWindow', {
+      provider: providerName, window: windowName, percent: quotaPercentLabel(lowestPercent, i18n.resolvedLanguage || i18n.language),
+    });
   const efforts = modelEfforts(option);
   const level = effort ? efforts.indexOf(effort) : -1;
   const providers: AiProvider[] = models.agyEnabled ? ['codex', 'agy'] : ['codex'];
@@ -105,27 +110,39 @@ export function StudioModelPicker({ models, selection = models.selection, panelA
 
   return (
     <div ref={root} className="studio-model-picker" onKeyDown={event => {
-      if (!expanded || event.key !== 'Escape') return;
+      if (event.key !== 'Escape') return;
+      if (!expanded) {
+        if (event.target !== quotaTrigger.current || quotaHintDismissed) return;
+        event.stopPropagation();
+        setQuotaHintDismissed(true);
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setPopup(null);
       (popup === 'quota' ? quotaTrigger.current : trigger.current)?.focus();
+      if (popup === 'quota') setQuotaHintDismissed(true);
     }}>
       <button type="button" ref={quotaTrigger} className="studio-quota-trigger" data-studio-quota-trigger
-        data-provider={provider} data-quota-lowest-percent={lowestPercent} aria-expanded={quotaExpanded}
+        data-provider={provider} data-quota-lowest-percent={lowestPercent} data-quota-limiting-window={lowestWindow?.label}
+        data-quota-state={lowestPercent === undefined ? 'unknown' : lowestPercent === 0 ? 'zero' : 'available'} aria-expanded={quotaExpanded}
         aria-controls={quotaExpanded ? `${id}-quota` : undefined} aria-haspopup="dialog" aria-label={quotaName}
-        aria-description={lowestPercent === undefined ? undefined : quotaTitle}
-        title={quotaTitle} onClick={() => {
+        aria-describedby={`${id}-quota-tooltip`} onFocus={() => setQuotaHintDismissed(false)} onPointerEnter={() => setQuotaHintDismissed(false)}
+        onClick={() => {
           if (!quotaExpanded) onOpen();
           setPopup(quotaExpanded ? null : 'quota');
         }}>
-        {lowestPercent === undefined ? <CircleGauge size={16} aria-hidden="true" />
-          : <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" className="studio-quota-ring">
-            <circle cx="10" cy="10" r="7.5" className="studio-quota-ring-track" />
-            <circle cx="10" cy="10" r="7.5" pathLength="100" strokeDasharray={`${lowestPercent} 100`}
-              transform="rotate(-90 10 10)" className="studio-quota-ring-fill" />
-          </svg>}
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" className="studio-quota-ring">
+          {lowestPercent !== undefined && <>
+            <circle cx="10" cy="10" r="7.5" className="studio-quota-ring-track" data-quota-track />
+            {lowestPercent > 0 && <circle cx="10" cy="10" r="7.5" pathLength="100" strokeDasharray={`${lowestPercent} 100`}
+              transform="rotate(-90 10 10)" className="studio-quota-ring-fill" data-quota-arc />}
+          </>}
+          <path d="M10 6.65 13.35 10 10 13.35 6.65 10Z" className="studio-quota-ring-diamond" data-quota-diamond />
+        </svg>
       </button>
+      <span id={`${id}-quota-tooltip`} className="studio-quota-tooltip" role="tooltip" data-studio-quota-tooltip
+        hidden={!panelActive || expanded || quotaHintDismissed}>{quotaTitle}</span>
       <button type="button" ref={trigger} className="studio-model-trigger" aria-expanded={modelExpanded}
         data-studio-model-id={model} data-studio-model-provider={provider}
         aria-controls={modelExpanded ? id : undefined} aria-label={t('studio.modelAndEffort', { model: availableName, effort: effortDetails })}

@@ -152,7 +152,7 @@ describe('page illustration candidate and scene', () => {
     expect(requiresStudioIllustrationReview(blankJob)).toBe(expected);
     transport.invoke.mockResolvedValueOnce({ filename: 'first-art.png' });
     const result = await drawStudioIllustration(blankJob, snapshot(), 1, 'new-art', 'invalid');
-    expect(result).toEqual({ candidate: 'first-art.png', proposedScene: firstScene });
+    expect(result).toEqual({ candidate: 'first-art.png', generationScene: firstScene });
     expect(snapshot().project).toBe(original);
     expect(apply).not.toHaveBeenCalled();
 
@@ -277,7 +277,7 @@ describe('page illustration candidate and scene', () => {
     const { snapshot, apply, history, job } = setup();
     transport.invoke.mockResolvedValueOnce({ filename: 'alternative-a.png', scene: firstScene });
     const first = await drawStudioIllustration(job, snapshot(), 1, 'first', 'invalid response');
-    expect(first).toEqual({ candidate: 'alternative-a.png', proposedScene: firstScene });
+    expect(first).toEqual({ candidate: 'alternative-a.png', generationScene: firstScene });
     expect(transport.invoke).toHaveBeenNthCalledWith(1, 'storyboard_refine_page', {
       request: {
         workspaceId: workspace, requestId: 'first', pageId: job.page.id, ...selection, language: 'en-US', width: 320, height: 240,
@@ -288,9 +288,9 @@ describe('page illustration candidate and scene', () => {
     transport.invoke.mockResolvedValueOnce({ filename: 'alternative-b.png', scene: finalScene });
     const next = await drawStudioIllustration({
       ...job, id: 'second-job', variant: 2, instructions: 'Make the lantern paper and add its reflection.',
-      refinement: { scene: first.proposedScene!, candidateImage: first.candidate },
+      refinement: { scene: first.generationScene!, candidateImage: first.candidate },
     }, snapshot(), 1, 'second', 'invalid response');
-    expect(next).toEqual({ candidate: 'alternative-b.png', proposedScene: finalScene });
+    expect(next).toEqual({ candidate: 'alternative-b.png', generationScene: finalScene });
     expect(transport.invoke).toHaveBeenNthCalledWith(2, 'storyboard_refine_page', {
       request: expect.objectContaining({
         requestId: 'second', pageId: job.page.id, scene: firstScene, caption, sourceImage: undefined, candidateImage: first.candidate,
@@ -304,15 +304,16 @@ describe('page illustration candidate and scene', () => {
 
   it('pairs first artwork with its scene on acceptance and restores both with one undo', async () => {
     const { snapshot, editor, apply, history, original, job, pageId } = setup(false);
+    const authored = { ...job, refinement: { scene, preparedScene: firstScene, preparedSceneIsDraft: true } };
     transport.invoke.mockResolvedValueOnce({ filename: 'first.png', scene: firstScene });
-    const candidate = await drawStudioIllustration(job, snapshot(), 1, 'first', 'invalid response');
+    const candidate = await drawStudioIllustration(authored, snapshot(), 1, 'first', 'invalid response');
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_refine_page', {
       request: expect.objectContaining({ sourceImage: undefined, candidateImage: undefined }),
     });
     expect(snapshot().project).toBe(original);
     expect(apply).not.toHaveBeenCalled();
     transport.invoke.mockResolvedValueOnce(candidate.candidate);
-    await promoteStudioIllustration(job, candidate, editor, () => true, 'stale image');
+    await promoteStudioIllustration(authored, candidate, editor, () => true, 'stale image');
     expect(apply).toHaveBeenCalledExactlyOnceWith([
       { type: 'edit', pageId, scene: firstScene },
       { type: 'artwork', pageId, filename: 'first.png' },
@@ -322,7 +323,7 @@ describe('page illustration candidate and scene', () => {
     expect(history.canUndo).toBe(false);
   });
 
-  it('passes the exact prepared scene to the drawing turn when refining an unaccepted candidate', async () => {
+  it('uses the prepared scene when drawing from a pending image and preserves saved direction without review evidence', async () => {
     const { snapshot, editor, apply, history, original, job, pageId } = setup();
     const prepared = {
       ...job, instructions: 'Make the lantern paper and add its reflection.',
@@ -330,7 +331,7 @@ describe('page illustration candidate and scene', () => {
     };
     transport.invoke.mockResolvedValueOnce({ filename: 'candidate-b.png', scene: finalScene });
     const candidate = await drawStudioIllustration(prepared, snapshot(), 1, 'planned', 'invalid response');
-    expect(candidate).toEqual({ candidate: 'candidate-b.png', proposedScene: finalScene });
+    expect(candidate).toEqual({ candidate: 'candidate-b.png', generationScene: finalScene });
     expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_refine_page', {
       request: expect.objectContaining({
         ...selection, requestId: 'planned', scene: firstScene, preparedScene: finalScene,
@@ -340,10 +341,8 @@ describe('page illustration candidate and scene', () => {
     expect(apply).not.toHaveBeenCalled();
     transport.invoke.mockResolvedValueOnce(candidate.candidate);
     await promoteStudioIllustration(prepared, candidate, editor, () => true, 'stale image');
-    expect(apply).toHaveBeenCalledExactlyOnceWith([
-      { type: 'edit', pageId, scene: finalScene },
-      { type: 'artwork', pageId, filename: candidate.candidate },
-    ], initialRevision);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidate.candidate }], initialRevision);
+    expect(snapshot().context.pages[1].scene).toBe(scene);
     expect(history.undo()).toEqual(original);
   });
 
@@ -360,7 +359,7 @@ describe('page illustration candidate and scene', () => {
     const reroll = { ...job, instructions: '' };
     transport.invoke.mockResolvedValueOnce({ filename: 'rerolled.png', scene });
     await expect(drawStudioIllustration(reroll, snapshot(), 1, 'reroll', 'invalid response'))
-      .resolves.toEqual({ candidate: 'rerolled.png', proposedScene: scene });
+      .resolves.toEqual({ candidate: 'rerolled.png', generationScene: scene });
     transport.invoke.mockResolvedValueOnce({ filename: 'wrong.png', scene: firstScene });
     await expect(drawStudioIllustration(reroll, snapshot(), 1, 'wrong', 'invalid response')).rejects.toThrow('invalid response');
   });
@@ -374,7 +373,7 @@ describe('page illustration candidate and scene', () => {
     expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('storyboard_illustrate', expect.objectContaining({
       instructions: expect.stringContaining(`Scene:\n${firstScene}\n\n`), sourceImage: 'adopted.png',
     }));
-    expect(candidate).toEqual({ candidate: 'chat.png', proposedScene: firstScene });
+    expect(candidate).toEqual({ candidate: 'chat.png', generationScene: firstScene });
   });
 
   it('sends captured one-time image references on both rendering routes alongside stored character identities', async () => {
@@ -415,11 +414,8 @@ describe('page illustration candidate and scene', () => {
       change([{ type: 'edit', pageId: nextPageId, text: 'She ran home.' }], snapshot().context.lastModified);
       return 'candidate.png';
     });
-    await promoteStudioIllustration(job, { candidate: 'candidate.png', proposedScene: finalScene }, editor, () => true, 'stale image');
-    expect(apply).toHaveBeenCalledExactlyOnceWith([
-      { type: 'edit', pageId, scene: finalScene },
-      { type: 'artwork', pageId, filename: 'candidate.png' },
-    ], 'revision-1');
+    await promoteStudioIllustration(job, { candidate: 'candidate.png' }, editor, () => true, 'stale image');
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: 'candidate.png' }], 'revision-1');
     expect(snapshot().context.pages[2].text).toBe('She ran home.');
   });
 });

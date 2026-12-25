@@ -127,6 +127,58 @@ pub(crate) fn prepare_image(bytes: Vec<u8>) -> Result<PreparedImage, String> {
     })
 }
 
+/// Check the raster type and dimensions without decoding its pixels. Used to
+/// display existing browser-readable snapshots that already passed full import validation.
+fn validate_browser_image_header(
+    bytes: &[u8],
+    expected_extension: &str,
+) -> Result<(u32, u32), String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("IMAGE_IMPORT_TOO_LARGE".into());
+    }
+    let expected_format = match expected_extension {
+        "png" => ImageFormat::Png,
+        "jpg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "gif" => ImageFormat::Gif,
+        _ => return Err("IMAGE_IMPORT_UNSUPPORTED".into()),
+    };
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "IMAGE_IMPORT_INVALID")?;
+    if reader.format() != Some(expected_format) {
+        return Err("IMAGE_IMPORT_INVALID".into());
+    }
+    reader.limits(image_limits());
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| "IMAGE_IMPORT_INVALID")?;
+    validate_dimensions(width, height)?;
+    Ok((width, height))
+}
+
+/// Reuse original bytes that passed full image validation at snapshot creation.
+/// The expected digest binds this fast path to that previously validated content.
+pub(crate) fn prepare_verified_browser_image(
+    bytes: Vec<u8>,
+    extension: &'static str,
+    expected_sha256: &str,
+) -> Result<PreparedImage, String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("IMAGE_IMPORT_TOO_LARGE".into());
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != expected_sha256 {
+        return Err("IMAGE_IMPORT_HASH_MISMATCH".into());
+    }
+    let (width, height) = validate_browser_image_header(&bytes, extension)?;
+    Ok(PreparedImage {
+        bytes,
+        extension,
+        width,
+        height,
+    })
+}
+
 fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
@@ -846,6 +898,42 @@ mod tests {
             "IMAGE_IMPORT_TOO_LARGE"
         );
         assert!(import_files(&workspace.0, vec![String::new(); MAX_FILES + 1]).is_err());
+    }
+
+    #[test]
+    fn previously_validated_browser_images_reuse_bytes_only_with_matching_hash_and_header() {
+        let sample = image::RgbImage::from_pixel(4, 3, image::Rgb([40, 80, 120]));
+        for (format, extension) in [
+            (ImageFormat::Png, "png"),
+            (ImageFormat::Jpeg, "jpg"),
+            (ImageFormat::WebP, "webp"),
+            (ImageFormat::Gif, "gif"),
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            sample.write_to(&mut encoded, format).unwrap();
+            let bytes = prepare_image(encoded.into_inner()).unwrap().bytes;
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let prepared =
+                prepare_verified_browser_image(bytes.clone(), extension, &sha256).unwrap();
+            assert_eq!(prepared.bytes, bytes);
+            assert_eq!(prepared.extension, extension);
+            assert_eq!((prepared.width, prepared.height), (4, 3));
+            assert_eq!(
+                prepare_verified_browser_image(bytes.clone(), extension, &"0".repeat(64))
+                    .err()
+                    .unwrap(),
+                "IMAGE_IMPORT_HASH_MISMATCH"
+            );
+            let other_extension = if extension == "png" { "jpg" } else { "png" };
+            assert!(prepare_verified_browser_image(bytes, other_extension, &sha256).is_err());
+        }
+        let mut gif = Cursor::new(Vec::new());
+        sample.write_to(&mut gif, ImageFormat::Gif).unwrap();
+        let mut oversized = gif.into_inner();
+        // The GIF logical-screen dimensions are encoded directly in its header.
+        oversized[6..8].copy_from_slice(&((MAX_DIMENSION + 1) as u16).to_le_bytes());
+        let sha256 = format!("{:x}", Sha256::digest(&oversized));
+        assert!(prepare_verified_browser_image(oversized, "gif", &sha256).is_err());
     }
 
     #[test]

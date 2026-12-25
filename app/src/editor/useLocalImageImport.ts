@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
-import type { ImageImportAnchor, ImageImportMode, ImageImportResult, ImportedImage } from './localImageImport';
+import type { ImageImportAnchor, ImageImportResult, ImportedImage } from './localImageImport';
 
 interface ImportSummary {
   added: number;
@@ -13,34 +13,34 @@ interface ImportSummary {
 export interface ImportFeedback extends ImportSummary {
   failures: ImageImportResult['failures'];
   error?: string;
-  mode?: ImageImportMode;
 }
 
-export type ImageDropRoute = { mode: 'artwork' | 'new-pages'; anchor: ImageImportAnchor } | { error: string };
+export type ImageDropRoute = { anchor: ImageImportAnchor } | { error: string };
 
 function inStudio(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('[data-storybook-studio]'));
 }
 
-export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, dialogTitle }: {
+export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, onPageRequired, dialogTitle }: {
   workspaceId: string | null;
   enabled: boolean;
-  getAnchor: (mode: ImageImportMode) => ImageImportAnchor | undefined;
+  getAnchor: () => ImageImportAnchor | undefined;
   getDropRoute: (target: Element | null) => ImageDropRoute | undefined;
   readClipboard: (workspaceId: string) => Promise<ImageImportResult>;
-  onImported: (images: ImportedImage[], anchor: ImageImportAnchor, mode: ImageImportMode) => ImportSummary;
+  onImported: (images: ImportedImage[], anchor: ImageImportAnchor) => ImportSummary;
+  onPageRequired: () => void;
   dialogTitle: string;
 }) {
   const [busy, setBusy] = useState(false);
-  const [dragging, setDragging] = useState<'artwork' | 'new-pages' | 'unavailable' | null>(null);
+  const [dragging, setDragging] = useState<'artwork' | 'unavailable' | null>(null);
   const [feedback, setFeedback] = useState<ImportFeedback | null>(null);
-  const context = useRef({ workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, dialogTitle });
+  const context = useRef({ workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, onPageRequired, dialogTitle });
   const running = useRef(false);
   const mounted = useRef(false);
 
   useEffect(() => {
-    context.current = { workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, dialogTitle };
-  }, [workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, dialogTitle]);
+    context.current = { workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, onPageRequired, dialogTitle };
+  }, [workspaceId, enabled, getAnchor, getDropRoute, readClipboard, onImported, onPageRequired, dialogTitle]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -52,13 +52,12 @@ export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRo
 
   const run = useCallback(async (
     operation: (workspace: string, anchor: ImageImportAnchor) => Promise<ImageImportResult | null>,
-    mode: ImageImportMode,
     explicitAnchor?: ImageImportAnchor,
   ) => {
     const initial = context.current;
     if (!initial.enabled || !initial.workspaceId || running.current) return;
     const workspace = initial.workspaceId;
-    const anchor = explicitAnchor ?? initial.getAnchor(mode);
+    const anchor = explicitAnchor ?? initial.getAnchor();
     if (!anchor) { reportError('IMAGE_IMPORT_ARTWORK_TARGET_REQUIRED'); return; }
     running.current = true;
     setDragging(null);
@@ -67,8 +66,8 @@ export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRo
     try {
       const result = await operation(workspace, anchor);
       if (!result || !mounted.current || context.current.workspaceId !== workspace) return;
-      const summary = context.current.onImported(result.images, anchor, mode);
-      setFeedback({ ...summary, failures: result.failures, mode });
+      const summary = context.current.onImported(result.images, anchor);
+      setFeedback({ ...summary, failures: result.failures });
     } catch (error) {
       if (!mounted.current || context.current.workspaceId !== workspace) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -79,28 +78,30 @@ export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRo
     }
   }, [reportError]);
 
-  const importFiles = useCallback((paths: string[], mode: ImageImportMode, anchor: ImageImportAnchor) => run(workspace => {
-    if (mode !== 'new-pages' && paths.length > 1) throw new Error('IMAGE_IMPORT_REGION_SINGLE');
+  const importFiles = useCallback((paths: string[], anchor: ImageImportAnchor) => run(workspace => {
+    if (paths.length > 1) throw new Error('IMAGE_IMPORT_REGION_SINGLE');
     return invoke<ImageImportResult>('import_local_images', { workspaceId: workspace, paths });
-  }, mode, anchor), [run]);
+  }, anchor), [run]);
 
-  const chooseFiles = useCallback((mode: ImageImportMode, anchor?: ImageImportAnchor) => run(async workspace => {
+  const chooseFiles = useCallback((anchor?: ImageImportAnchor) => run(async workspace => {
     const paths = await open({
       title: context.current.dialogTitle,
-      multiple: mode === 'new-pages',
+      multiple: false,
       filters: [{ name: context.current.dialogTitle, extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'] }],
     });
-    if (!paths || (Array.isArray(paths) && paths.length === 0)) return null;
+    const chosen = typeof paths === 'string' ? [paths] : paths ?? [];
+    if (!chosen.length) return null;
+    if (chosen.length > 1) throw new Error('IMAGE_IMPORT_REGION_SINGLE');
     if (!mounted.current || context.current.workspaceId !== workspace) return null;
     return invoke<ImageImportResult>('import_local_images', {
       workspaceId: workspace,
-      paths: typeof paths === 'string' ? [paths] : paths,
+      paths: chosen,
     });
-  }, mode, anchor), [run]);
+  }, anchor), [run]);
 
-  const pasteImage = useCallback((mode: ImageImportMode, anchor?: ImageImportAnchor) => run(workspace => (
+  const pasteImage = useCallback((anchor?: ImageImportAnchor) => run(workspace => (
     context.current.readClipboard(workspace)
-  ), mode, anchor), [run]);
+  ), anchor), [run]);
 
   useEffect(() => {
     let disposed = false;
@@ -133,9 +134,12 @@ export function useLocalImageImport({ workspaceId, enabled, getAnchor, getDropRo
       if (!context.current.enabled || running.current) return;
       const route = context.current.getDropRoute(target);
       if (payload.type === 'drop') {
-        if (route && 'mode' in route) void importFiles(payload.paths, route.mode, route.anchor);
-        else if (route?.error) reportError(route.error);
-      } else setDragging(route ? 'mode' in route ? route.mode : 'unavailable' : null);
+        if (route && 'anchor' in route) void importFiles(payload.paths, route.anchor);
+        else if (route?.error) {
+          if (route.error === 'IMAGE_IMPORT_PAGE_REQUIRED') context.current.onPageRequired();
+          reportError(route.error);
+        }
+      } else setDragging(route ? 'anchor' in route ? 'artwork' : 'unavailable' : null);
     }).then(unlisten => {
       if (disposed) unlisten();
       else stop = unlisten;

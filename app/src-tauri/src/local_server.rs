@@ -45,6 +45,8 @@ pub async fn start_server(app_handle: AppHandle, listener: TcpListener) {
         )
         .layer(cors)
         .with_state(app_handle.clone());
+    #[cfg(target_os = "macos")]
+    let assets = assets.merge(notification_peer_router(app_handle.clone()));
     let app = match mcp_server::peer_router(app_handle) {
         Ok(mcp) => assets.merge(mcp),
         Err(_) => {
@@ -62,6 +64,66 @@ pub async fn start_server(app_handle: AppHandle, listener: TcpListener) {
     };
     if let Err(error) = axum::serve(listener, app).await {
         log::error!("Storybook instance server exited: {error}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notification_peer_router(app: AppHandle) -> Router {
+    Router::new()
+        .route(
+            crate::illustration_notification::NOTIFICATION_OPEN_PATH,
+            axum::routing::post(illustration_notification_open),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .with_state(app)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_notification_peer_headers(
+    headers: &axum::http::HeaderMap,
+    port: u16,
+    peer_token: &str,
+) -> Result<(), StatusCode> {
+    let one = |name| {
+        let headers = headers.get_all(name);
+        let mut values = headers.iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    if headers.contains_key(header::ORIGIN)
+        || one(header::HOST) != Some(format!("127.0.0.1:{port}").as_str())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if one(header::AUTHORIZATION).and_then(|value| value.strip_prefix("Bearer "))
+        != Some(peer_token)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if one(header::CONTENT_TYPE) != Some("application/json") {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn illustration_notification_open(
+    State(app): State<AppHandle>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let Ok(record) = crate::app_instance::local_record(&app) else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    if let Err(status) =
+        validate_notification_peer_headers(&headers, record.port, &record.peer_token)
+    {
+        return status;
+    }
+    if crate::illustration_notification::receive_peer_open(&app, &body).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
     }
 }
 
@@ -252,6 +314,47 @@ async fn serve_generated_image(
 mod tests {
     use super::*;
     use crate::storyboard_jobs::TaskDirectory;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn illustration_notification_peer_requires_local_host_no_origin_and_exact_token() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:6655"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert_eq!(
+            validate_notification_peer_headers(&headers, 6655, "test-token"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-token"),
+        );
+        assert!(validate_notification_peer_headers(&headers, 6655, "test-token").is_ok());
+        assert_eq!(
+            validate_notification_peer_headers(&headers, 6656, "test-token"),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("tauri://localhost"),
+        );
+        assert_eq!(
+            validate_notification_peer_headers(&headers, 6655, "test-token"),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.remove(header::ORIGIN);
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer other"),
+        );
+        assert_eq!(
+            validate_notification_peer_headers(&headers, 6655, "test-token"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
 
     #[test]
     fn listeners_have_distinct_loopback_ports() {

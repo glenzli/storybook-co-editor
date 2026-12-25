@@ -1,20 +1,159 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import { Check, Copy, Eraser, ImagePlus, Images, Pause, Play, RefreshCw, X, ZoomIn } from 'lucide-react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, Copy, Eraser, ImagePlus, Images, Maximize2, Minimize2, Pause, Play, RefreshCw, Square, Workflow, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
-import type { StudioImageRegionContext, StudioPageContext } from '../../storyboard/contract';
+import { MAX_ILLUSTRATION_ATTEMPTS, type IllustrationAutoRefine, type StudioImageRegionContext, type StudioPageContext } from '../../storyboard/contract';
 import type { WorkspaceAssets } from '../../project/instance';
 import { StudioElapsedTime } from './StudioElapsedTime';
-import { DirectionField, type StudioDirectionDraft } from './StudioPanels';
+import { IllustrationDirectionField, type StudioDirectionDraft, type StudioDirectionDraftControl } from './StudioPanels';
 import { describeStudioPage } from './studioRequests';
-import type { IllustrationJob, useIllustrationQueue } from './useIllustrationQueue';
+import { canAdoptReviewedAttempt, renderedIllustrationAttemptCount, sceneForIllustrationAdoption, type IllustrationJob, type useIllustrationQueue } from './useIllustrationQueue';
+import { DEFAULT_AUTO_REFINEMENT_ATTEMPTS, type IllustrationAttempt, type RestyleDimension } from './illustrationRefinement';
+import { retireMatchingIllustrationDraft } from './illustrationRestyle';
+import type { IllustrationNotificationPreview } from './illustrationNotifications';
 
 const statusKeys = {
   queued: 'studio.queued', drawing: 'studio.drawing', applying: 'studio.applying', review: 'studio.needsReview',
   applied: 'studio.complete', kept: 'studio.skipped', failed: 'studio.failed',
 } as const;
 
-function ArtworkPreview({ src, label, showLabel = false, onLoad, onError, disabled }: {
+export function AutoRefinementControl(props: { limit: number; onLimitChange: (limit: number) => void } & (
+  { mode?: 'optional'; enabled: boolean; onToggle: (enabled: boolean) => void } | { mode: 'reviewed' }
+)) {
+  const { t } = useTranslation();
+  const reviewed = props.mode === 'reviewed';
+  const tooltipId = useId();
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number; width: number; above: boolean } | null>(null);
+  const reposition = useCallback(() => {
+    const bounds = anchor.current?.getBoundingClientRect();
+    if (!bounds || bounds.bottom < 0 || bounds.top > window.innerHeight) { setPosition(null); return; }
+    const width = Math.min(244, Math.max(0, window.innerWidth - 24));
+    const above = bounds.bottom + 100 > window.innerHeight;
+    setPosition({ width, above, left: Math.max(12, Math.min(bounds.left, window.innerWidth - width - 12)),
+      top: above ? bounds.top - 6 : bounds.bottom + 6 });
+  }, []);
+  const visible = position !== null;
+  useEffect(() => {
+    if (!visible) return;
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setPosition(null);
+    };
+    window.addEventListener('keydown', dismissOnEscape, true);
+    window.addEventListener('resize', reposition);
+    document.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('keydown', dismissOnEscape, true);
+      window.removeEventListener('resize', reposition);
+      document.removeEventListener('scroll', reposition, true);
+    };
+  }, [reposition, visible]);
+  const tooltip = <span id={tooltipId} className="studio-auto-refine-tooltip" role="tooltip" data-studio-auto-refine-tooltip
+    style={position ? { left: position.left, top: position.top, width: position.width, transform: position.above ? 'translateY(-100%)' : undefined } : undefined}
+    hidden={!visible}>{t(reviewed ? 'studio.continuous.budgetHint' : 'studio.autoRefine.hint')}</span>;
+  return <span ref={anchor} className="studio-auto-refine-control" onPointerEnter={reposition}
+    onPointerLeave={() => { if (!anchor.current?.contains(document.activeElement)) setPosition(null); }}
+    onFocus={reposition} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPosition(null); }}>
+    {!reviewed && <label className="studio-auto-refine-label">
+      <input type="checkbox" checked={props.enabled} onChange={event => props.onToggle(event.currentTarget.checked)}
+        data-studio-auto-refine aria-describedby={tooltipId} />
+      {t('studio.autoRefine.label')}
+    </label>}
+    {(reviewed || props.enabled) && <select value={props.limit} onChange={event => props.onLimitChange(Number(event.currentTarget.value))}
+      data-studio-auto-refine-limit={reviewed ? undefined : true} data-studio-continuous-budget={reviewed || undefined}
+      aria-label={t(reviewed ? 'studio.continuous.budgetLabel' : 'studio.autoRefine.limitLabel')} aria-describedby={tooltipId}>
+      {Array.from({ length: MAX_ILLUSTRATION_ATTEMPTS }, (_, index) => <option key={index + 1} value={index + 1}>
+        {t(reviewed ? 'studio.continuous.budgetShort' : 'studio.autoRefine.limitImages', { count: index + 1 })}
+      </option>)}
+    </select>}
+    {typeof document === 'undefined' ? tooltip : createPortal(tooltip, document.body)}
+  </span>;
+}
+
+interface NotificationPreviewProps {
+  notificationPreview?: IllustrationNotificationPreview;
+  onFinishNotificationPreview?: (request: number, failed: boolean) => void;
+}
+
+interface ArtworkPreviewImage { src: string; label: string; aspectRatio?: number }
+
+const ARTWORK_PREVIEW_SCALES = [50, 75, 100, 125, 150, 200, 300, 400];
+const ARTWORK_PREVIEW_FIT = ARTWORK_PREVIEW_SCALES.indexOf(100);
+
+function artworkAspectRatio(image: HTMLImageElement) {
+  return image.naturalWidth > 0 && image.naturalHeight > 0 ? image.naturalWidth / image.naturalHeight : undefined;
+}
+
+export function ArtworkPreviewDialog({ image, notification, close, fail }: {
+  image: ArtworkPreviewImage;
+  notification?: IllustrationNotificationPreview;
+  close: () => void;
+  fail?: () => void;
+}) {
+  const { t } = useTranslation();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [scaleIndex, setScaleIndex] = useState(ARTWORK_PREVIEW_FIT);
+  const [expanded, setExpanded] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState(image.aspectRatio);
+  useLayoutEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  }, []);
+  const scale = ARTWORK_PREVIEW_SCALES[scaleIndex];
+  const sizeLabel = t(expanded ? 'studio.artworkPreview.restore' : 'studio.artworkPreview.expand');
+  const style = { '--studio-preview-scale': scale / 100, '--studio-preview-aspect': aspectRatio } as CSSProperties;
+  return <dialog ref={dialog} className="studio-zoom-dialog studio-artwork-preview-dialog" aria-label={image.label}
+    data-studio-illustration-zoom data-studio-preview-scale={scale} data-studio-preview-expanded={expanded}
+    data-studio-notification-preview={notification?.jobId} data-studio-notification-preview-request={notification?.request}
+    onCancel={event => { if (event.target === event.currentTarget) event.stopPropagation(); }}
+    onClose={event => {
+      if (event.target !== event.currentTarget) return;
+      event.stopPropagation();
+      close();
+    }}>
+    <header>
+      <strong>{image.label}</strong>
+      <div className="studio-zoom-actions" role="group" aria-label={t('studio.artworkPreview.controls')}>
+        <button type="button" className="studio-icon-button" title={t('studio.artworkPreview.zoomOut')}
+          aria-label={t('studio.artworkPreview.zoomOut')} data-studio-preview-zoom-out
+          disabled={failed || scaleIndex === 0} onClick={() => setScaleIndex(index => index - 1)}>
+          <ZoomOut size={16} aria-hidden="true" />
+        </button>
+        <button type="button" className="studio-rail-button studio-artwork-preview-fit" title={t('editor.fitWindow')}
+          aria-label={t('studio.artworkPreview.scaleAndFit', { scale })} disabled={failed} data-studio-preview-fit
+          onClick={() => { setScaleIndex(ARTWORK_PREVIEW_FIT); viewport.current?.scrollTo(0, 0); }}>{scale}%</button>
+        <button type="button" className="studio-icon-button" title={t('studio.artworkPreview.zoomIn')}
+          aria-label={t('studio.artworkPreview.zoomIn')} data-studio-preview-zoom-in
+          disabled={failed || scaleIndex === ARTWORK_PREVIEW_SCALES.length - 1} onClick={() => setScaleIndex(index => index + 1)}>
+          <ZoomIn size={16} aria-hidden="true" />
+        </button>
+        <button type="button" className="studio-icon-button" title={sizeLabel} aria-label={sizeLabel} aria-pressed={expanded}
+          data-studio-preview-expand onClick={() => setExpanded(value => !value)}>
+          {expanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
+        </button>
+        <button type="button" className="studio-icon-button" title={t('common.close')} aria-label={t('common.close')}
+          onClick={() => dialog.current?.close()}><X size={16} aria-hidden="true" /></button>
+      </div>
+    </header>
+    <div ref={viewport} className="studio-artwork-preview-scroll" role="region" aria-label={t('studio.artworkPreview.imageArea')}
+      tabIndex={0} data-studio-preview-scroll>
+      <div className="studio-artwork-preview-stage">
+        {failed ? <p className="studio-help" role="status">{t('studio.artworkPreview.loadFailed')}</p>
+          : <img src={image.src} alt={image.label} style={style} data-studio-preview-image
+            onLoad={event => setAspectRatio(artworkAspectRatio(event.currentTarget))}
+            onError={() => { setFailed(true); fail?.(); }} />}
+      </div>
+    </div>
+  </dialog>;
+}
+
+export function ArtworkPreview({ src, label, showLabel = false, onLoad, onError, disabled,
+  notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
   src: string;
   label: string;
   showLabel?: boolean;
@@ -23,24 +162,41 @@ function ArtworkPreview({ src, label, showLabel = false, onLoad, onError, disabl
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const [zoomed, setZoomed] = useState(false);
-  const dialog = useRef<HTMLDialogElement>(null);
+  const [opened, setOpened] = useState<ArtworkPreviewImage | null>(null);
+  const [load, setLoad] = useState<{ src: string; aspectRatio?: number } | null>(null);
+  const preview = useRef<HTMLImageElement>(null);
+  const notificationRequest = notificationPreview?.request;
+  const currentImage = load?.src === src ? load : null;
+  const reportLoad = useCallback((image: HTMLImageElement) => {
+    const aspectRatio = artworkAspectRatio(image);
+    setLoad({ src, aspectRatio });
+    if (aspectRatio) onLoad?.();
+    else onError?.();
+  }, [onError, onLoad, src]);
   useLayoutEffect(() => {
-    if (zoomed && dialog.current && !dialog.current.open) dialog.current.showModal();
-  }, [zoomed]);
+    const image = preview.current;
+    if (!currentImage && image?.complete) reportLoad(image);
+    if (notificationRequest !== undefined && currentImage && !currentImage.aspectRatio) onFinishNotificationPreview?.(notificationRequest, true);
+  }, [currentImage, notificationRequest, onFinishNotificationPreview, reportLoad]);
+  const notified = notificationPreview && currentImage?.aspectRatio ? notificationPreview : undefined;
+  const zoomImage = notified ? { src, label, aspectRatio: currentImage?.aspectRatio } : opened;
+  const enlargeLabel = t('studio.enlargeImage', { image: label });
   return (
     <figure>
-      <button type="button" className="studio-artwork-zoom" disabled={disabled} onClick={() => setZoomed(true)}
-        aria-label={t('studio.enlargeImage', { image: label })}>
-        <img src={src} alt="" onLoad={onLoad} onError={onError} />
+      <button type="button" className="studio-artwork-zoom" disabled={disabled} title={enlargeLabel} aria-label={enlargeLabel}
+        data-studio-open-artwork-preview onClick={() => setOpened({ src, label, aspectRatio: currentImage?.aspectRatio })}>
+        <img key={src} ref={preview} src={src} alt="" onLoad={event => reportLoad(event.currentTarget)} onError={() => {
+          setLoad({ src });
+          onError?.();
+        }} />
         <span className="studio-zoom-icon"><ZoomIn size={15} aria-hidden="true" /></span>
       </button>
       {showLabel && <figcaption>{label}</figcaption>}
-      {zoomed && <dialog className="studio-zoom-dialog" ref={dialog} aria-label={label} onClose={() => setZoomed(false)}>
-        <header><strong>{label}</strong><button type="button" className="studio-icon-button" title={t('common.close')}
-          aria-label={t('common.close')} onClick={() => dialog.current?.close()}><X size={16} /></button></header>
-        <img src={src} alt={label} />
-      </dialog>}
+      {zoomImage && <ArtworkPreviewDialog key={notified?.request ?? 'manual'} image={zoomImage} notification={notified}
+        close={() => {
+          setOpened(null);
+          if (notified) onFinishNotificationPreview?.(notified.request, false);
+        }} fail={notified ? () => onFinishNotificationPreview?.(notified.request, true) : undefined} />}
     </figure>
   );
 }
@@ -48,17 +204,308 @@ function ArtworkPreview({ src, label, showLabel = false, onLoad, onError, disabl
 function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boolean }) {
   const { t } = useTranslation();
   const inProgress = job.status === 'drawing' || job.status === 'applying';
+  const auto = (job.autoRefine || job.restyle || job.continuity) && job.autoProgress;
+  const autoLabel = auto && job.status !== 'applying' && (auto.stopping ? 'stopping' : auto.reason ?? auto.phase);
+  const rendered = !inProgress && renderedIllustrationAttemptCount(job);
+  const label = job.stale ? t('studio.staleVersion') : rendered ? t('studio.illustrationAttempts.rendered', { count: rendered })
+    : autoLabel ? t(job.restyle && autoLabel === 'planning' ? 'studio.restyle.planning'
+    : job.continuity ? `studio.continuous.status.${autoLabel}` : `studio.autoRefine.${autoLabel}`, {
+    attempt: auto?.attempt, limit: job.restyle?.maxAttempts ?? job.continuity?.maxAttempts ?? job.autoRefine?.maxAttempts,
+  }) : t(paused ? 'studio.paused' : statusKeys[job.status]);
   return <>
     {inProgress ? <span className="studio-spinner" aria-hidden="true" />
       : job.status === 'applied' ? <Check size={15} aria-hidden="true" /> : <Images size={15} aria-hidden="true" />}
-    <span className="studio-help studio-job-status" role={inProgress ? 'status' : undefined}>
-      {t(job.stale ? 'studio.staleVersion' : paused ? 'studio.paused' : statusKeys[job.status])}
+    <span className="studio-help studio-job-status" role={inProgress || auto ? 'status' : undefined}
+      data-studio-auto-refine-phase={job.autoRefine ? auto?.phase ?? 'queued' : undefined}
+      data-studio-auto-refine-attempt={job.autoRefine ? auto?.attempt ?? 0 : undefined}
+      data-studio-restyle-phase={job.restyle ? auto?.phase ?? 'queued' : undefined}
+      data-studio-restyle-attempt={job.restyle ? auto?.attempt ?? 0 : undefined}
+      data-studio-continuous-phase={job.continuity ? auto?.phase ?? 'queued' : undefined}
+      data-studio-continuous-attempt={job.continuity ? auto?.attempt ?? 0 : undefined}>
+      {label}
     </span>
     {inProgress && job.startedAt !== undefined && <StudioElapsedTime key={job.startedAt} startedAt={job.startedAt} />}
   </>;
 }
 
-function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry }: {
+export function AutoRefinementFeedback({ job, attempt, showChecklist = false }: {
+  job: IllustrationJob; attempt?: IllustrationAttempt; showChecklist?: boolean;
+}) {
+  const { t } = useTranslation();
+  const progress = job.autoProgress;
+  if (!progress?.checklist) return null;
+  const checklist = progress.checklist;
+  const best = progress.best;
+  const checks = attempt ? attempt.status === 'reviewed' ? attempt.review.checks : undefined
+    : progress.phase === 'finished' ? best?.review?.checks ?? progress.latest?.checks : progress.latest?.checks;
+  const missing = checks && checklist.filter((check, index) => check.required && checks[index].status !== 'pass');
+  const regression = attempt ? attempt.status === 'reviewed' ? attempt.regressed[0] : undefined : progress.latest?.regressed[0];
+  const editScope = attempt ? attempt.editRect ? 'local' : 'full'
+    : progress.phase === 'finished' && best ? (best.editRect ? 'local' : 'full') : progress.editScope;
+  const dimensionStatus = (dimension: RestyleDimension) => {
+    const verdicts = checks && checklist.flatMap((check, index) => check.required && check.dimension === dimension ? [checks[index].status] : []);
+    return !verdicts?.length ? 'pending' : verdicts.includes('fix') ? 'fix' : verdicts.includes('uncertain') ? 'uncertain' : 'pass';
+  };
+  const checkList = checks && <>
+    {job.restyle && <p className="studio-help">{t(`studio.restyle.source.${job.restyle.styleSource}`)}</p>}
+    <ul>{checklist.map((check, index) => <li key={check.id}>
+      <span className="studio-auto-refine-check" data-check-status={checks[index].status}>{t(`studio.autoRefine.check.${checks[index].status}`)}</span>
+      <span>{check.requirement}{checks[index].observation && <span className="studio-help"> {checks[index].observation}</span>}</span>
+    </li>)}</ul>
+  </>;
+  return <div className="studio-auto-refine-feedback" data-studio-auto-refine-feedback>
+    {job.continuity && editScope && <small className="studio-help" data-studio-continuous-scope={editScope}>
+      {t(`studio.continuous.scope.${editScope}`)}
+    </small>}
+    {job.restyle && <div className="grid gap-0.5 text-xs" data-studio-restyle-checks>
+      {(['structure', 'style'] as const).map(dimension => {
+        const status = dimensionStatus(dimension);
+        return <div className="flex items-center justify-between gap-2" key={dimension} data-studio-restyle-dimension={dimension}>
+          <span>{t(`studio.restyle.dimension.${dimension}`)}</span>
+          <span className="studio-auto-refine-check" data-check-status={status}>
+            {t(status === 'pending' ? 'studio.restyle.notReviewed' : `studio.autoRefine.check.${status}`)}
+          </span>
+        </div>;
+      })}
+    </div>}
+    {regression && <p className="studio-help" data-studio-continuous-rollback={job.continuity || job.restyle ? true : undefined}>
+      {t(attempt ? 'studio.illustrationAttempts.regression' : best ? 'studio.continuous.keptAttempt' : 'studio.continuous.keptSource',
+        { attempt: best?.attempt, requirement: regression })}
+    </p>}
+    {!attempt && progress.phase === 'finished' && !best && progress.reason === 'error' && <p className="studio-help">{t('studio.continuous.noReviewedCandidate')}</p>}
+    {!attempt && job.continuity && progress.phase === 'finished' && !best && checks && !regression && progress.reason !== 'error'
+      && <p className="studio-help" data-studio-continuous-rollback>{t('studio.continuous.keptSourceWithoutImprovement')}</p>}
+    {checks && missing && <>
+      {!job.restyle && missing.length > 0 && <p className="studio-help" role="status">
+        {t('studio.autoRefine.unmet', { requirement: missing[0].requirement })}
+      </p>}
+      {showChecklist ? checkList : <details open={job.continuity && job.status === 'failed' ? true : undefined}>
+        <summary>{t('studio.autoRefine.feedback')}</summary>{checkList}
+      </details>}
+    </>}
+  </div>;
+}
+
+function attemptVerdict(job: IllustrationJob, attempt: IllustrationAttempt) {
+  if (wasAdoptedAttempt(job, attempt)) return job.manualAdoptedAttempt === undefined ? 'applied' : 'manuallyAdopted';
+  if (attempt.status !== 'reviewed') return attempt.status;
+  if (attempt.decision !== 'eligible') return attempt.decision;
+  return canAdoptReviewedAttempt(job, attempt) ? 'best' : 'earlier';
+}
+
+function attemptImage(assets: WorkspaceAssets, job: IllustrationJob, attempt: IllustrationAttempt) {
+  return job.status === 'applied' && job.candidate === attempt.candidate ? assets.image(attempt.candidate) : assets.generated(attempt.candidate);
+}
+
+function wasAdoptedAttempt(job: IllustrationJob, attempt: IllustrationAttempt) {
+  return job.status === 'applied' && job.candidate === attempt.candidate
+    && (job.manualAdoptedAttempt ?? job.autoProgress?.best?.attempt) === attempt.attempt;
+}
+
+interface AttemptActions {
+  ready: boolean;
+  busy: boolean;
+  selected: boolean;
+  adopt: () => void;
+  continueEdit: () => void;
+  draw: () => void;
+}
+
+function IllustrationAttemptActions({ job, attempt, imageReady, ready, busy, selected, adopt, continueEdit, draw }: AttemptActions & {
+  job: IllustrationJob; attempt: IllustrationAttempt; imageReady: boolean;
+}) {
+  const { t } = useTranslation();
+  if (!canAdoptReviewedAttempt(job, attempt)) return null;
+  return <div className="studio-actions">
+    <button type="button" className="studio-button studio-button--primary" data-studio-adopt-image disabled={!imageReady || busy}
+      onClick={adopt}><Check size={14} aria-hidden="true" />{t('studio.adoptVersion')}</button>
+    <button type="button" className="studio-button" data-studio-continue-edit aria-pressed={selected}
+      disabled={!ready || !imageReady} onClick={continueEdit}>{t('studio.continuous.edit')}</button>
+    {!job.restyle && <button type="button" className="studio-rail-button" disabled={!ready || busy || !imageReady}
+      onClick={draw}>{t('studio.anotherVersion')}</button>}
+  </div>;
+}
+
+type AdoptRenderedAttempt = (job: IllustrationJob, attempt: IllustrationAttempt) => void;
+
+function ManualIllustrationAttemptAction({ job, attempt, imageReady, adopt }: {
+  job: IllustrationJob;
+  attempt: IllustrationAttempt;
+  imageReady: boolean;
+  adopt: AdoptRenderedAttempt;
+}) {
+  const { t } = useTranslation();
+  const hintId = useId();
+  const adopting = job.manualAdoptingAttempt === attempt.attempt;
+  const available = job.manualAdoptionAvailable && !canAdoptReviewedAttempt(job, attempt) && attempt.status !== 'reviewing';
+  const error = job.manualAdoptionError?.attempt === attempt.attempt ? job.manualAdoptionError.message : undefined;
+  const hint = t('studio.illustrationAttempts.manualHint');
+  return <>
+    {(available || adopting) && <div className="studio-actions">
+      <button type="button" className="studio-button" data-studio-adopt-attempt={attempt.attempt}
+        disabled={!imageReady || adopting} aria-describedby={hintId} title={hint} onClick={() => adopt(job, attempt)}>
+        {t(adopting ? 'studio.applying' : 'studio.illustrationAttempts.manualAdopt')}
+      </button>
+      <span id={hintId} className="sr-only">{hint}</span>
+    </div>}
+    {error && <p className="studio-error-text" role="alert" data-studio-adopt-attempt-error>{error}</p>}
+  </>;
+}
+
+export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, close, actions, adoptAttempt }: {
+  assets: WorkspaceAssets;
+  job: IllustrationJob;
+  runs: IllustrationJob[];
+  initialAttempt: number;
+  close: () => void;
+  actions?: AttemptActions;
+  adoptAttempt?: AdoptRenderedAttempt;
+}) {
+  const { t } = useTranslation();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [selection, setSelection] = useState({ jobId: job.id, attempt: initialAttempt });
+  const [loaded, setLoaded] = useState<string | null>(null);
+  const selectedJob = runs.find(run => run.id === selection.jobId) ?? job;
+  const attempts = selectedJob.autoProgress?.attempts ?? [];
+  const attempt = attempts.find(item => item.attempt === selection.attempt) ?? attempts[attempts.length - 1];
+  const startingDraft = !selectedJob.original && selectedJob.refinement?.candidateImage;
+  const before = selectedJob.original ? assets.image(selectedJob.original) : startingDraft ? assets.generated(startingDraft) : undefined;
+  const image = attempt && attemptImage(assets, selectedJob, attempt);
+  const title = t('studio.illustrationAttempts.process');
+  const finished = selectedJob.autoProgress?.reason;
+  useLayoutEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  }, []);
+  if (!attempt || !image) return null;
+  const loadKey = `${selectedJob.id}/${attempt.attempt}/${image}`;
+  const number = t('studio.illustrationAttempts.number', { number: attempt.attempt });
+  const checks = selectedJob.autoProgress?.checklist;
+  const noted = attempt.status === 'reviewed' && checks && (checks.findIndex(check => attempt.regressed.includes(check.requirement)));
+  const unmet = attempt.status === 'reviewed' && checks ? checks.findIndex((check, index) => check.required && attempt.review.checks[index]?.status !== 'pass') : -1;
+  const observation = attempt.status === 'reviewed' ? attempt.review.checks[typeof noted === 'number' && noted >= 0 ? noted : unmet]?.observation : undefined;
+  return <dialog ref={dialog} className="studio-zoom-dialog studio-illustration-process" data-studio-illustration-process-dialog
+    aria-label={title} onClose={event => { if (event.target === event.currentTarget) close(); }}>
+    <header><strong>{title}</strong><button type="button" className="studio-icon-button" aria-label={t('common.close')}
+      onClick={() => dialog.current?.close()}><X size={16} aria-hidden="true" /></button></header>
+    <div className="studio-illustration-process-body">
+      {runs.length > 1 && <label className="studio-illustration-run-select">
+        <span>{t('studio.illustrationAttempts.runs')}</span>
+        <select value={selectedJob.id} data-studio-illustration-run onChange={event => {
+          setSelection({ jobId: event.currentTarget.value, attempt: 0 });
+        }}>
+          {runs.map(run => <option key={run.id} value={run.id}>{t('studio.illustrationAttempts.run', { number: run.variant })}</option>)}
+        </select>
+      </label>}
+      <div className="studio-illustration-attempt-choices" role="group" aria-label={t('studio.illustrationAttempts.choose')}>
+        {attempts.map(item => <button key={item.attempt} type="button" className="studio-button" data-studio-illustration-attempt-choice={item.attempt}
+          aria-pressed={item.attempt === attempt.attempt} onClick={() => setSelection({ jobId: selectedJob.id, attempt: item.attempt })}>
+          {t('studio.illustrationAttempts.number', { number: item.attempt })}
+        </button>)}
+        <span className="studio-help" data-studio-illustration-attempt-verdict={attemptVerdict(selectedJob, attempt)}>
+          {t(`studio.illustrationAttempts.status.${attemptVerdict(selectedJob, attempt)}`)}
+        </span>
+      </div>
+      <div className="studio-comparison-images studio-illustration-process-images" data-studio-illustration-process-comparison>
+        {before && <ArtworkPreview key={`before/${before}`} src={before}
+          label={t(startingDraft ? 'studio.continuous.previousDraft' : 'studio.illustrationAttempts.original')} showLabel />}
+        <ArtworkPreview key={loadKey} src={image} label={number} showLabel onLoad={() => setLoaded(loadKey)}
+          onError={() => setLoaded(value => value === loadKey ? null : value)} />
+      </div>
+      <details data-studio-illustration-attempt-review>
+        <summary>{t('studio.autoRefine.feedback')}</summary>
+        {finished && <p className="studio-help">{t(selectedJob.continuity ? `studio.continuous.status.${finished}` : `studio.autoRefine.${finished}`)}</p>}
+        {attempt.status !== 'reviewed' && <p className="studio-help">{t(`studio.illustrationAttempts.status.${attempt.status}`)}</p>}
+        {observation && <p className="studio-help" data-studio-illustration-attempt-observation>{observation}</p>}
+        {attempt.status === 'interrupted' && selectedJob.error && <p className="studio-help">{selectedJob.error}</p>}
+        <AutoRefinementFeedback job={selectedJob} attempt={attempt} showChecklist />
+      </details>
+      {selectedJob.id === job.id && actions && <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={loaded === loadKey}
+        continueEdit={() => { dialog.current?.close(); actions.continueEdit(); }} />}
+      {adoptAttempt && <ManualIllustrationAttemptAction job={selectedJob} attempt={attempt} imageReady={loaded === loadKey} adopt={adoptAttempt} />}
+    </div>
+  </dialog>;
+}
+
+function IllustrationAttemptsCard({ assets, job, runs, queue, ready, busy, focusFeedback, draw, adopt, selectedBaseId,
+  notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
+  assets: WorkspaceAssets;
+  job: IllustrationJob;
+  runs: IllustrationJob[];
+  queue: ReturnType<typeof useIllustrationQueue>;
+  ready: boolean;
+  busy: boolean;
+  focusFeedback: () => void;
+  draw: () => void;
+  adopt: () => void;
+  selectedBaseId?: string;
+}) {
+  const { t } = useTranslation();
+  const [selected, setSelected] = useState<number | null>(null);
+  const [processOpen, setProcessOpen] = useState(false);
+  const [loaded, setLoaded] = useState<{ image: string; ready: boolean } | null>(null);
+  const attempts = job.autoProgress?.attempts ?? [];
+  const notified = notificationPreview && attempts.find(attempt => attempt.candidate === notificationPreview.image);
+  const preferred = attempts.find(item => canAdoptReviewedAttempt(job, item) || wasAdoptedAttempt(job, item));
+  const attempt = notified ?? attempts.find(item => item.attempt === selected) ?? preferred ?? attempts[attempts.length - 1];
+  if (!attempt) return null;
+  const image = attemptImage(assets, job, attempt);
+  const imageReady = loaded?.image === image && loaded.ready;
+  const status = attemptVerdict(job, attempt);
+  const title = t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant });
+  const number = t('studio.illustrationAttempts.number', { number: attempt.attempt });
+  const viewProcess = t('studio.illustrationAttempts.process');
+  const working = job.status === 'drawing' || job.status === 'applying';
+  const actions = { ready, busy, selected: selectedBaseId === job.id, adopt, continueEdit: focusFeedback, draw };
+  const adoptAttempt: AdoptRenderedAttempt = (selectedJob, selectedAttempt) => {
+    void queue.acceptRenderedAttempt(selectedJob.id, selectedAttempt.attempt, selectedAttempt.candidate);
+  };
+  return <li className="studio-queue-row studio-candidate" tabIndex={-1} aria-label={title} data-studio-job={job.id}
+    data-studio-rendered-attempts={attempts.length} data-studio-candidate={job.variant} data-studio-image-model={job.selection?.model}
+    data-studio-image-provider="codex" data-status={job.stale ? 'stale' : job.status} data-feedback-base={selectedBaseId === job.id || undefined}
+    data-studio-restyle={Boolean(job.restyle) || undefined} data-studio-continuous-edit={Boolean(job.continuity) || undefined}
+    data-studio-manual-adopted-attempt={job.manualAdoptedAttempt}>
+    <div className="studio-queue-job">
+      <strong>{title}</strong><JobStatus job={job} />
+      {job.status === 'drawing' && <button type="button" className="studio-button" disabled={job.autoProgress?.stopping}
+        data-studio-stop-auto-refine={Boolean(job.autoRefine) || undefined} data-studio-stop-restyle={Boolean(job.restyle) || undefined}
+        data-studio-stop-continuous={Boolean(job.continuity) || undefined} onClick={() => queue.stopAutoRefinement(job.id)}>
+        <Square size={12} aria-hidden="true" />{t('studio.autoRefine.stop')}
+      </button>}
+      {!working && <button type="button" className="studio-icon-button" title={t('studio.dismissVersion', { version: title })}
+        aria-label={t('studio.dismissVersion', { version: title })} onClick={() => queue.dismiss(job)}><X size={14} aria-hidden="true" /></button>}
+    </div>
+    <div className="studio-illustration-attempt-preview" data-studio-illustration-attempt-preview={attempt.attempt}>
+      <ArtworkPreview src={image} label={number} notificationPreview={notified ? notificationPreview : undefined}
+        onFinishNotificationPreview={onFinishNotificationPreview}
+        onLoad={() => setLoaded({ image, ready: true })} onError={() => setLoaded({ image, ready: false })} />
+      <div className="studio-illustration-attempt-controls">
+        <div className="studio-illustration-attempt-picker">
+          {attempts.length > 1 ? <select value={attempt.attempt} aria-label={t('studio.illustrationAttempts.choose')}
+            data-studio-illustration-attempt-select onChange={event => setSelected(Number(event.currentTarget.value))}>
+            {attempts.map(item => <option key={item.attempt} value={item.attempt}>
+              {t('studio.illustrationAttempts.number', { number: item.attempt })} · {t(`studio.illustrationAttempts.status.${attemptVerdict(job, item)}`)}
+            </option>)}
+          </select> : <span className="studio-help">{number} · <span data-studio-illustration-attempt-verdict={status}>
+            {t(`studio.illustrationAttempts.status.${status}`)}</span></span>}
+          <button type="button" className="studio-icon-button" data-studio-view-illustration-process
+            title={viewProcess} aria-label={viewProcess} onClick={() => setProcessOpen(true)}>
+            <Workflow size={16} aria-hidden="true" />
+          </button>
+        </div>
+        {loaded?.image === image && !loaded.ready ? <span className="studio-help">{t('studio.candidateLoadFailed')}</span> : null}
+        {(job.status === 'failed' || job.stale) && <button type="button" className="studio-rail-button" disabled={!ready || busy}
+          data-studio-retry-current-page onClick={() => queue.retry(job)}>{t('studio.retry')}</button>}
+      </div>
+    </div>
+    <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={imageReady} />
+    <ManualIllustrationAttemptAction job={job} attempt={attempt} imageReady={imageReady} adopt={adoptAttempt} />
+    {processOpen && <IllustrationProcessDialog assets={assets} job={job} runs={runs} initialAttempt={attempt.attempt}
+      close={() => setProcessOpen(false)} actions={actions} adoptAttempt={adoptAttempt} />}
+  </li>;
+}
+
+function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry,
+  notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
   assets: WorkspaceAssets;
   job: IllustrationJob;
   image: string;
@@ -77,13 +524,17 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
   const [candidateState, setCandidateState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [comparing, setComparing] = useState(false);
   const [previewAttempt, setPreviewAttempt] = useState(0);
-  const label = t('studio.candidateVersion', { number: job.variant });
-  const showComparison = comparing && Boolean(artwork);
+  const label = t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant });
+  const previousDraft = job.continuity ? job.refinement?.candidateImage : undefined;
+  const before = previousDraft ? assets.generated(previousDraft) : artwork ? assets.image(artwork) : undefined;
+  const showComparison = comparing && Boolean(before);
   const candidateReady = candidateState === 'ready' && !job.stale;
   const direction = job.proposedScene ?? job.region?.scene ?? job.page.scene;
   return (
     <li className="studio-queue-row studio-candidate" data-studio-job={job.id} data-studio-candidate={job.variant}
       data-studio-image-model={job.selection?.model} data-studio-image-provider="codex"
+      data-studio-restyle={Boolean(job.restyle) || undefined}
+      data-studio-continuous-edit={Boolean(job.continuity) || undefined}
       data-status={job.stale ? 'stale' : job.status} data-feedback-base={selected || undefined} tabIndex={-1} aria-label={label}>
       <div className="studio-queue-job">
         <strong>{label}</strong>
@@ -100,8 +551,9 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
       </>}
       <div className="studio-comparison">
         <div className="studio-comparison-images">
-          {showComparison && artwork && <ArtworkPreview src={assets.image(artwork)} label={t('studio.before')} showLabel />}
+          {showComparison && before && <ArtworkPreview src={before} label={t(previousDraft ? 'studio.continuous.previousDraft' : 'studio.before')} showLabel />}
           <ArtworkPreview key={`${image}/${previewAttempt}`} src={assets.generated(image)} label={label} showLabel={showComparison}
+            notificationPreview={notificationPreview} onFinishNotificationPreview={onFinishNotificationPreview}
             disabled={candidateState !== 'ready'} onLoad={() => setCandidateState('ready')} onError={() => setCandidateState('failed')} />
         </div>
       </div>
@@ -113,30 +565,31 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
         }}>{t('studio.retry')}</button>
       </div>}
       {job.error && !job.stale && <p className="studio-error-text" role="status">{job.error}</p>}
+      <AutoRefinementFeedback job={job} />
       <div className="studio-candidate-details">
         <details>
           <summary>{t(job.proposedScene === undefined ? 'studio.scene' : 'studio.proposedScene')}</summary>
           <p>{direction || t('studio.noSceneDirection')}</p>
         </details>
-        {artwork && <button type="button" className="studio-rail-button" aria-pressed={showComparison}
+        {before && <button type="button" className="studio-rail-button" aria-pressed={showComparison} data-studio-compare-image
           onClick={() => setComparing(value => !value)}>{t('studio.compare')}</button>}
       </div>
       {!job.stale && <div className="studio-actions">
-        <button type="button" className="studio-button studio-button--primary" disabled={!candidateReady || busy} onClick={accept}>
+        <button type="button" className="studio-button studio-button--primary" disabled={!candidateReady || busy} data-studio-adopt-image onClick={accept}>
           <Check size={14} />{t('studio.adoptVersion')}
         </button>
-        <button type="button" className="studio-button" disabled={!canRefine || !candidateReady} aria-pressed={selected}
-          onClick={refine}>{t('studio.refineVersion')}</button>
-        <button type="button" className="studio-rail-button" disabled={!canDraw || !candidateReady} onClick={another}>
+        <button type="button" className="studio-button" disabled={!canRefine || !candidateReady} aria-pressed={selected} data-studio-continue-edit
+          onClick={refine}>{t('studio.continuous.edit')}</button>
+        {!job.restyle && <button type="button" className="studio-rail-button" disabled={!canDraw || !candidateReady} onClick={another}>
           {t('studio.anotherVersion')}
-        </button>
+        </button>}
       </div>}
     </li>
   );
 }
 
 export function PageIllustrations({ assets, page, region, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw, saveScene,
-  selectRegion, copyArtwork, clearArtwork }: {
+  selectRegion, copyArtwork, clearArtwork, sceneDraftControl, notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
   assets: WorkspaceAssets;
   page: StudioPageContext;
   region?: StudioImageRegionContext;
@@ -147,31 +600,63 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
   busy: boolean;
   selectedBaseId?: string;
   focusFeedback: (base?: IllustrationJob, draft?: StudioDirectionDraft) => void;
-  draw: (base?: IllustrationJob, draft?: StudioDirectionDraft) => void;
+  draw: (base?: IllustrationJob, draft?: StudioDirectionDraft, autoRefine?: IllustrationAutoRefine) => boolean;
   saveScene?: (value: string, base: string) => boolean;
+  sceneDraftControl?: StudioDirectionDraftControl;
   selectRegion?: () => void;
   copyArtwork?: () => void;
   clearArtwork?: () => void;
 }) {
   const { t } = useTranslation();
   const sceneDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
+  const [autoRefine, setAutoRefine] = useState(false);
+  const [limit, setLimit] = useState(DEFAULT_AUTO_REFINEMENT_ATTEMPTS);
   const outstanding = jobs.filter(job => job.status !== 'applied' && job.status !== 'kept')
     .sort((first, second) => second.variant - first.variant);
+  const previous = jobs.filter(job => (job.status === 'applied' || job.status === 'kept') && renderedIllustrationAttemptCount(job) > 0)
+    .sort((first, second) => second.variant - first.variant);
   const canDraw = ready && !busy;
-  const requestDrawing = (base?: IllustrationJob) => draw(base, sceneDraft.current?.() ?? undefined);
+  const requestDrawing = (base?: IllustrationJob) => {
+    if (draw(base, sceneDraft.current?.() ?? undefined, !artwork && !base && autoRefine ? { maxAttempts: limit } : undefined)) setAutoRefine(false);
+  };
+  const adopt = async (job: IllustrationJob) => {
+    if (!await queue.accept(job)) return;
+    const refinement = job.refinement;
+    const captured = job.restyleDraft ?? job.continuity?.draft
+      ?? (refinement?.preparedSceneIsDraft && refinement.preparedScene !== undefined
+        ? { base: job.region?.scene ?? job.page.scene, text: refinement.preparedScene } : undefined);
+    if (captured) {
+      const savedScene = sceneForIllustrationAdoption(job);
+      sceneDraftControl?.setDraft(current => retireMatchingIllustrationDraft(current, captured, savedScene));
+    }
+  };
   const requestFeedback = (base?: IllustrationJob) => focusFeedback(base, sceneDraft.current?.() ?? undefined);
+  const attemptCard = (job: IllustrationJob) => {
+    const root = job.retryRootId ?? job.id;
+    const runs = jobs.filter(item => (item.retryRootId ?? item.id) === root && renderedIllustrationAttemptCount(item) > 0)
+      .sort((first, second) => first.variant - second.variant);
+    return <IllustrationAttemptsCard key={job.id} assets={assets} job={job} runs={runs} queue={queue} ready={ready} busy={busy}
+      selectedBaseId={selectedBaseId} focusFeedback={() => requestFeedback(job)} draw={() => requestDrawing(job)} adopt={() => void adopt(job)}
+      notificationPreview={notificationPreview?.kind === 'candidate' && notificationPreview.jobId === job.id ? notificationPreview : undefined}
+      onFinishNotificationPreview={onFinishNotificationPreview} />;
+  };
   const name = region ? regionLabel(region, t) : undefined;
+  const artworkFirst = Boolean(artwork || previous.length || outstanding.some(job => job.continuity || job.restyle || job.status === 'review'
+    || renderedIllustrationAttemptCount(job) > 0));
+  const direction = region && <IllustrationDirectionField key="image-direction" regionId={region.id} value={region.scene}
+    label={t('studio.scene')} placeholder={t('studio.sceneHint')} conflict={t('studio.sceneChanged')}
+    saveLabel={t('studio.saveScene')} maxLength={4000} fitContents draftRef={sceneDraft} draftControl={sceneDraftControl}
+    save={saveScene ?? (() => false)} onFocus={selectRegion} />;
   return (
     <section className="studio-page-art" aria-label={region ? t('studio.regionIllustrations', { name }) : t('studio.pageIllustrations')}
       data-studio-page-art={page.id} data-studio-region-art={region?.id}>
-      {region && <>
-        <strong>{name}</strong>
-        <DirectionField regionId={region.id} value={region.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
-          conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')} maxLength={4000}
-          fitContents draftRef={sceneDraft} save={saveScene ?? (() => false)} onFocus={selectRegion} />
-      </>}
+      {name && <strong>{name}</strong>}
+      {!artworkFirst && direction}
       <div className="studio-current-art">
-        {artwork && <ArtworkPreview key={artwork} src={assets.image(artwork)} label={t('studio.before')} />}
+        {artwork && <ArtworkPreview key={artwork} src={assets.image(artwork)}
+          label={t(notificationPreview?.kind === 'artwork' ? 'studio.illustrationNotifications.artwork' : 'studio.before')}
+          notificationPreview={notificationPreview?.kind === 'artwork' && notificationPreview.image === artwork ? notificationPreview : undefined}
+          onFinishNotificationPreview={onFinishNotificationPreview} />}
         <div className="studio-current-art-summary">
           <div className="studio-current-art-heading">
             <strong>{t(artwork ? 'studio.before' : 'studio.pending')}</strong>
@@ -184,8 +669,8 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
           </div>
           <div className="studio-actions">
             {artwork ? <>
-              <button type="button" className="studio-button" disabled={!ready} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestFeedback()}>
-                {t('studio.refineVersion')}
+              <button type="button" className="studio-button" data-studio-continue-edit disabled={!ready} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestFeedback()}>
+                {t('studio.continuous.edit')}
               </button>
               <button type="button" className="studio-rail-button" disabled={!canDraw} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestDrawing()}>
                 {t('studio.anotherVersion')}
@@ -193,28 +678,40 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
             </> : <button type="button" className="studio-button" disabled={!canDraw} title={!ready ? t('studio.unavailableQueue') : undefined} onClick={() => requestDrawing()}>
               <ImagePlus size={14} />{t(region ? 'studio.generateThisRegion' : 'studio.generateThisPage')}
             </button>}
+            {!artwork && <AutoRefinementControl enabled={autoRefine} limit={limit} onToggle={setAutoRefine} onLimitChange={setLimit} />}
           </div>
         </div>
       </div>
       {queue.notice && <p className={queue.noticeSuccess ? 'studio-help' : 'studio-error-text'}
         role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
       {outstanding.length > 0 && <ol className="studio-queue-list">
-        {outstanding.map(job => job.status === 'review' && job.candidate ? (
+        {outstanding.map(job => renderedIllustrationAttemptCount(job) > 0 ? attemptCard(job) : job.status === 'review' && job.candidate ? (
           <IllustrationCandidate key={`${job.id}/${job.candidate}`} assets={assets} job={job} image={job.candidate} artwork={artwork}
+            notificationPreview={notificationPreview?.kind === 'candidate' && notificationPreview.jobId === job.id
+              && notificationPreview.image === job.candidate ? notificationPreview : undefined}
+            onFinishNotificationPreview={onFinishNotificationPreview}
             canDraw={canDraw} canRefine={ready} busy={busy} selected={selectedBaseId === job.id}
-            refine={() => requestFeedback(job)} another={() => requestDrawing(job)} accept={() => void queue.accept(job)} keep={() => queue.keep(job)}
+            refine={() => requestFeedback(job)} another={() => requestDrawing(job)} accept={() => void adopt(job)} keep={() => queue.keep(job)}
             retry={() => queue.retry(job)} />
         ) : (
-          <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-studio-image-model={job.selection?.model} data-studio-image-provider="codex" data-status={job.status} tabIndex={-1}>
+          <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-studio-image-model={job.selection?.model} data-studio-image-provider="codex"
+            data-studio-restyle={Boolean(job.restyle) || undefined} data-studio-continuous-edit={Boolean(job.continuity) || undefined}
+            data-status={job.status} tabIndex={-1}>
             <div className="studio-queue-job">
-              <strong>{t('studio.candidateVersion', { number: job.variant })}</strong>
+              <strong>{t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant })}</strong>
               <JobStatus job={job} paused={job.status === 'queued' && queue.paused} />
-              {job.status === 'drawing' && !queue.paused && <button type="button" className="studio-button" onClick={queue.pause}>
+              {(job.autoRefine || job.restyle || job.continuity) && (job.status === 'queued' || job.status === 'drawing') && <button type="button" className="studio-button"
+                data-studio-stop-auto-refine={Boolean(job.autoRefine) || undefined} data-studio-stop-restyle={Boolean(job.restyle) || undefined}
+                data-studio-stop-continuous={Boolean(job.continuity) || undefined}
+                disabled={job.autoProgress?.stopping} onClick={() => queue.stopAutoRefinement(job.id)}>
+                <Square size={12} aria-hidden="true" />{t('studio.autoRefine.stop')}
+              </button>}
+              {!job.autoRefine && !job.restyle && !job.continuity && job.status === 'drawing' && !queue.paused && <button type="button" className="studio-button" onClick={queue.pause}>
                 <Pause size={14} />{t('studio.pauseIllustration')}
               </button>}
               {job.status === 'queued' && queue.paused && <button type="button" className="studio-button" disabled={!ready}
                 onClick={() => queue.resume()}><Play size={14} />{t('studio.resumeIllustration')}</button>}
-              {job.status === 'failed' && <button type="button" className="studio-button" disabled={!canDraw}
+              {job.status === 'failed' && !job.autoRefine && <button type="button" className="studio-button" disabled={!canDraw}
                 onClick={() => queue.retry(job)}><RefreshCw size={14} />{t('studio.retry')}</button>}
               {(job.status === 'queued' || job.status === 'failed') && <button type="button" className="studio-icon-button"
                 title={t('studio.dismissVersion', { version: t('studio.candidateVersion', { number: job.variant }) })}
@@ -222,9 +719,15 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
                 onClick={() => queue.dismiss(job)}><X size={14} /></button>}
             </div>
             {job.error && <p className="studio-error-text" role="status">{job.error}</p>}
+            <AutoRefinementFeedback job={job} />
           </li>
         ))}
       </ol>}
+      {previous.length > 0 && <details className="studio-past-illustration-runs" data-studio-past-illustration-runs>
+        <summary>{t('studio.illustrationAttempts.past', { count: previous.length })}</summary>
+        <ol className="studio-queue-list">{previous.map(attemptCard)}</ol>
+      </details>}
+      {artworkFirst && direction}
     </section>
   );
 }

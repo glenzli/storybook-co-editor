@@ -3,7 +3,7 @@ import type { PageRegionEdit, ProjectState, RegionRect } from './model';
 import { createProjectLanguage, resolveProjectLanguageState } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 import {
-  adoptPageRegionArtwork, applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getActiveArtworkSources, getPageComposition, getPageRegionText,
+  adoptPageRegionArtwork, applyPageRegionEdits, ARTWORK_TRASH_LIMIT, canMakeLegacyTextGeometryAutomatic, getActiveArtworkSources, getPageComposition, getPageRegionText,
   getPageRegionTextStyle, hasPageComposition, requiresPageComposition, setPageLayout,
   normalizeArtworkTrash,
 } from './pageComposition';
@@ -184,6 +184,25 @@ describe('canonical page compositions', () => {
       { id: 'text-1', kind: 'text', action: 'remove', auto_height: true },
       { id: 'text-1', kind: 'text', action: 'update', auto_height: 'yes' },
     ]) expect(() => applyPageRegionEdits(state, 'first', 'en-US', [invalid as PageRegionEdit])).toThrow('INVALID_REGION_EDIT');
+  });
+
+  it('keeps legacy placement in other editions until their geometry is explicitly changed', () => {
+    const state = book();
+    const original = getPageComposition(state, 'first', 'zh-CN')!.text_regions[0];
+    const rect = { x: .1, y: .27, width: .45, height: .12 };
+    const next = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', language_rect: rect, auto_height: true },
+    ]) };
+    expect(next.page_compositions!.first.text_regions[0]).toMatchObject({ legacy_layout: true, auto_height: true, rect: original.rect });
+    expect(getPageComposition(next, 'first', 'en-US')!.text_regions[0]).toMatchObject({ rect, auto_height: true });
+    expect(getPageComposition(next, 'first', 'en-US')!.text_regions[0].legacy_layout).toBeUndefined();
+    expect(getPageComposition(next, 'first', 'zh-CN')!.text_regions[0]).toMatchObject({ legacy_layout: true, rect: original.rect });
+
+    const olderFixed = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', language_rect: rect },
+    ]) };
+    expect(canMakeLegacyTextGeometryAutomatic(olderFixed, 'first', 'text-1')).toBe(false);
+    expect(getPageComposition(olderFixed, 'first', 'en-US')!.text_regions[0].auto_height).toBeUndefined();
   });
 
   it('clears exact image sources without retiring the regions or losing shared assets or layout', () => {

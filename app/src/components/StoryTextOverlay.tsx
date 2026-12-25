@@ -1,4 +1,4 @@
-import { useEffect, useState, useId, type Ref } from 'react';
+import { useEffect, useState, useId } from 'react';
 import { layoutStoryPageText, type StoryPage, type StoryTextLayer } from '../utils/storyPageRenderer';
 
 interface StoryTextOverlayProps {
@@ -6,15 +6,13 @@ interface StoryTextOverlayProps {
   pageWidth: number;
   pageHeight: number;
   scale?: number;
-  textRef?: Ref<HTMLDivElement>;
   hideOnPdfExport?: boolean;
-  interactive?: boolean;
   overflowLabel?: string;
 }
 
 /** Editor and print preview use the same frozen geometry as canvas/PDF/publication. */
-export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, textRef,
-  hideOnPdfExport = false, interactive = false, overflowLabel }: StoryTextOverlayProps) {
+export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1,
+  hideOnPdfExport = false, overflowLabel }: StoryTextOverlayProps) {
   const clipId = useId();
   const [, setFontRevision] = useState(0);
   useEffect(() => {
@@ -30,10 +28,10 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1, text
   const [layout] = layoutStoryPageText(context, page);
   const { x, y, width, height } = layout.region ?? layout.bounds;
   const textAnchor = layout.alignment === 'left' ? 'start' : layout.alignment === 'right' ? 'end' : 'middle';
-  return <div ref={textRef} className={hideOnPdfExport ? 'hide-on-export' : undefined}
+  return <div className={hideOnPdfExport ? 'hide-on-export' : undefined}
     data-text-region-overflow={layout.regionOverflow || undefined}
     style={{ position: 'absolute', left: x * scale, top: y * scale,
-      width: width * scale, height: height * scale, pointerEvents: interactive ? 'auto' : 'none' }}>
+      width: width * scale, height: height * scale, pointerEvents: 'none' }}>
     <svg role="img" aria-label={layer.text} width="100%" height="100%" viewBox={`${x} ${y} ${width} ${height}`}
       style={{ overflow: layout.region ? 'hidden' : 'visible', display: 'block' }}>
       {layout.backdrop?.pigment && layout.backdrop.path ? <>

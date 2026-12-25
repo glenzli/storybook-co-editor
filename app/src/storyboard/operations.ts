@@ -4,7 +4,7 @@ import type { ImageAdjustments, PageTextOverride, ProjectLanguage, ProjectState,
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionTextStyle,
   requiresPageComposition, setPageLayout } from '../project/pageComposition';
 import { canRepaginatePlaceholder, isBackCoverPage, isPagePrintOnly, isPageTextHidden, setPageTextHidden } from '../project/pageSettings';
-import { getStoryboard, newStoryPageId, storyPlaceholder } from '../project/storyboard';
+import { getStoryboard, newStoryPageId, storyPlaceholder, withIllustrationContinuity } from '../project/storyboard';
 import { getStoryPageRole, hasStoryTitle, parseStoryScript, replaceStoryAuthorText, replaceStoryPageText } from '../story/script';
 import { effectsFromLegacyMode, effectsFromMode, normalizeEffects, normalizeTextReadabilityStrength, resolveTextReadabilityMode } from '../text-design/effects';
 import { getStudioFontOptions, type StudioFontOption } from '../utils/fonts';
@@ -272,6 +272,7 @@ export function applyStudioBatch(
         state = { ...state, storyboard: { ...board, characters } };
       }
     } else if (action.type === 'materials') {
+      if (action.detachPresetSample) delete board.preset_style_sample;
       state = { ...state, storyboard: {
         ...board,
         source: action.source ?? board.source,
@@ -330,8 +331,10 @@ export function applyStudioBatch(
       else if (action.type === 'artwork') {
         if (requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
         state = { ...state, ...replacePageArtwork(state, index, action.filename) };
+        if (action.continuityRequirements) state = withIllustrationContinuity(state, action.pageId, undefined, action.filename, action.continuityRequirements);
       } else if (action.type === 'regionArtwork') {
         state = { ...state, ...adoptPageRegionArtwork(state, action.pageId, action.regionId, action.filename, action.scene) };
+        if (action.continuityRequirements) state = withIllustrationContinuity(state, action.pageId, action.regionId, action.filename, action.continuityRequirements);
       } else if (action.type === 'illustrate') {
         const key = `${action.pageId}/${action.regionId ?? ''}`;
         if (queuedIds.has(key)) throw new Error(`STUDIO_DUPLICATE_ILLUSTRATION: ${key}`);

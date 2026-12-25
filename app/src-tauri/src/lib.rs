@@ -9,6 +9,7 @@ mod codex_polish;
 mod conversation_store;
 mod editor_context;
 mod editor_tools;
+mod illustration_notification;
 mod instance_lock;
 mod keyboard_shortcuts;
 mod local_image_import;
@@ -26,10 +27,14 @@ mod publication_image;
 mod recent_projects;
 mod storyboard_assets;
 mod storyboard_chat;
+mod storyboard_illustration_review;
 mod storyboard_jobs;
 mod storyboard_page_feedback;
 mod storyboard_prompt;
+mod storyboard_restyle;
 mod storybook_editor_bridge;
+mod style_fit;
+mod style_library;
 mod system_fonts;
 
 use project_manager::ProjectManager;
@@ -42,6 +47,9 @@ fn greet(name: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    illustration_notification::install_delegate(&context.config().identifier);
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -58,10 +66,14 @@ pub fn run() {
                     .map_err(std::io::Error::other)?,
             );
             app.manage(ProjectManager::default());
+            #[cfg(target_os = "macos")]
+            app.manage(illustration_notification::IllustrationNotificationJobs::default());
             app.manage(local_image_import::ArtworkClipboard::default());
             app.manage(storyboard_chat::StoryboardChats::default());
             app.manage(storyboard_jobs::StoryboardJobs::default());
             app.manage(storybook_editor_bridge::EditorBridge::default());
+            #[cfg(target_os = "macos")]
+            illustration_notification::bind_delegate(app.handle());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -113,15 +125,35 @@ pub fn run() {
             storyboard_assets::storyboard_read_source,
             storyboard_assets::storyboard_import_reference,
             storyboard_assets::storyboard_collect_style_references,
+            style_library::style_profiles_list,
+            style_library::style_profile_get,
+            style_library::style_profile_asset,
+            style_library::style_profile_import,
+            style_library::style_profile_export,
+            style_library::style_profile_save_current,
+            style_library::style_profile_apply,
+            style_library::style_profile_remove,
+            style_fit::style_fit_start,
+            style_fit::style_fit_list,
+            style_fit::style_fit_get,
+            style_fit::style_fit_asset,
+            style_fit::style_fit_cancel,
+            style_fit::style_fit_continue,
+            style_fit::style_fit_save_profile,
             storyboard_chat::storyboard_chat,
             storyboard_chat::close_storyboard_chat,
             storyboard_jobs::storyboard_cancel,
             codex_image_edit::storyboard_illustrate,
+            codex_image_edit::storyboard_draw_restyle,
             codex_image_edit::storyboard_generate_character_reference,
             codex_image_edit::storyboard_generate_style_reference,
             codex_image_edit::storyboard_promote_character_reference,
             storyboard_page_feedback::storyboard_plan_page_feedback,
             codex_image_edit::storyboard_refine_page,
+            storyboard_illustration_review::storyboard_check_illustration,
+            illustration_notification::get_illustration_notification_permission,
+            illustration_notification::request_illustration_notification_permission,
+            illustration_notification::notify_illustration_ready,
             codex_image_edit::storyboard_revise_scene,
             codex_image_edit::storyboard_promote,
             storybook_editor_bridge::storybook_editor_reply,
@@ -131,6 +163,6 @@ pub fn run() {
             publication_archive::write_publication_package,
             greet
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

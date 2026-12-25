@@ -4,6 +4,7 @@ import { createProjectLanguage } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 import { nextProjectRevision, reconcileExternalProject } from './reconcile';
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionText, setPageLayout } from './pageComposition';
+import { withIllustrationContinuity } from './storyboard';
 
 const base = migrateProjectState({
   schema_version: PROJECT_SCHEMA_VERSION, project_name: 'Book', last_modified: '2026-12-15T00:00:00.000Z',
@@ -131,6 +132,27 @@ describe('external changes during a local debounce', () => {
     expect(conflict).toBe(false);
     expect(state.storyboard?.characters).toEqual(characters);
     expect(state.visible_images).toEqual(external.visible_images);
+  });
+
+  it('preserves approvals by exact page and frame through a reorder, project reopen, and an unrelated preset sample update', () => {
+    const [, first, second] = base.storyboard!.page_ids;
+    const composed = { ...base, ...setPageLayout(base, first, 'columns') };
+    const start = withIllustrationContinuity(composed, first, 'image-1', 'a.png', ['Keep the bowl on the left.']);
+    const local = { ...start, ...movePage(start, 1, 2) };
+    const sample = `style-ref-${'a'.repeat(64)}.png`;
+    const external = withIllustrationContinuity({ ...start, storyboard: { ...start.storyboard!, preset_style_sample: sample } },
+      second, undefined, 'b.png', ['Keep both hands in frame.']);
+    const merged = reconcileExternalProject(start, local, external);
+    expect(merged.conflict).toBe(false);
+    const reopened = migrateProjectState(JSON.parse(JSON.stringify(merged.state)));
+    expect(reopened.storyboard).toMatchObject({ page_ids: [base.storyboard!.page_ids[0], second, first], preset_style_sample: sample,
+      illustration_continuity: {
+        [first]: { 'image-1': { image: 'a.png', requirements: ['Keep the bowl on the left.'] } },
+        [second]: { '@page': { image: 'b.png', requirements: ['Keep both hands in frame.'] } },
+      } });
+    const moved = { ...reopened, ...adoptPageRegionArtwork(reopened, first, 'image-1', 'replacement.png') };
+    expect(moved.storyboard?.illustration_continuity?.[first]).toBeUndefined();
+    expect(moved.storyboard?.illustration_continuity?.[second]['@page'].image).toBe('b.png');
   });
 
   it('advances the revision when edits share a clock tick or a previous revision is ahead', () => {

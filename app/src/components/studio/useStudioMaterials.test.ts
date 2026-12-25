@@ -82,6 +82,21 @@ describe('Studio one-turn image attachments', () => {
     expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'materials', references: [reference(1), reference(11)] }], revision);
   });
 
+  it('imports images for an independent fit without editing the project or consuming composer attachment slots', async () => {
+    const { materials, apply } = setup([reference(1)]);
+    transport.open.mockResolvedValueOnce(['/pictures/fit-one.png', '/pictures/fit-two.png']);
+    transport.invoke.mockResolvedValueOnce(reference(20)).mockResolvedValueOnce(reference(21));
+    await expect(materials.chooseFitReferences(2)).resolves.toEqual([
+      { filename: reference(20), name: 'fit-one.png' }, { filename: reference(21), name: 'fit-two.png' },
+    ]);
+    expect(apply).not.toHaveBeenCalled();
+    for (let index = 0; index < MAX_STUDIO_ATTACHMENTS; index++) expect(materials.reuseAttachment(reference(index + 60))).toBe(true);
+    expect(materials.reuseAttachment(reference(100))).toBe(false);
+    transport.open.mockResolvedValueOnce(['/pictures/too-many.png', '/pictures/another.png']);
+    await expect(materials.chooseFitReferences(1)).resolves.toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+  });
+
   it('collects the chosen body illustration as a one-turn asset without changing project materials', async () => {
     const { materials, prepareGeneration, apply } = setup();
     transport.invoke.mockResolvedValueOnce([reference(40)]);

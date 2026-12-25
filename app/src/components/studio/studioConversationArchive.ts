@@ -80,7 +80,8 @@ function archiveTurn(turn: StudioTurn) {
   return { id, startedAt, status, intent: { message: intent.message, userLabel: intent.userLabel,
     target: intent.target, attachments: intent.attachments }, selection, imageSelection, modelLabel, usage, external,
     requestRevision, requestPageId, requestRegionId, pageId, page, language, reply, target, revealTarget,
-    clarification, targetChoices, clarificationAnswered, error, enqueued, illustrationPageId, illustrationOutcome,
+    clarification, targetChoices, clarificationAnswered, error, enqueued, illustrationPageId,
+    illustrationOutcome: readIllustrationOutcome(illustrationOutcome),
     characterExtraction, characterDesign, styleDesign, paginationDecision, archiveInterrupted,
     retryRestricted: Boolean(turn.retryRestricted || intent.source !== undefined || intent.proposal
       || intent.pageFeedback?.candidateId || intent.pageFeedback?.candidateImage || intent.pageFeedback?.draftScene) || undefined };
@@ -90,7 +91,9 @@ function readIllustrationOutcome(value: unknown): StudioIllustrationOutcome | un
   if (!isProjectRecord(value) || !['queued', 'review', 'applied', 'declined', 'failed'].includes(String(value.status))) return;
   const queued = count(value.queued), review = count(value.review), applied = count(value.applied), declined = count(value.declined), failed = count(value.failed);
   if (queued === undefined || review === undefined || applied === undefined || declined === undefined || failed === undefined) return;
-  return { status: value.status as StudioIllustrationOutcome['status'], queued, review, applied, declined, failed, error: string(value.error) };
+  const retained = count(value.retained);
+  return { status: value.status as StudioIllustrationOutcome['status'], queued, review, applied, declined, failed,
+    ...(retained && { retained }), error: string(value.error) };
 }
 
 function readCharacterExtraction(value: unknown): StudioTurn['characterExtraction'] {

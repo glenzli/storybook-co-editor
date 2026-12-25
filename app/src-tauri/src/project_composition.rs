@@ -1803,7 +1803,10 @@ impl ProjectState {
                     }
                     if let Some(auto_height) = edit.auto_height {
                         region.auto_height = Some(auto_height);
-                        region.legacy_layout = false;
+                        // A local rect leaves the shared fallback available to other editions.
+                        if edit.language_rect.is_none() {
+                            region.legacy_layout = false;
+                        }
                     }
                     next.edit_text_region(page_id, language, region, edit)?;
                 }
@@ -2463,6 +2466,39 @@ mod tests {
             story_region_text(state.story_script(None).unwrap(), 2, 1),
             Some("正文")
         );
+    }
+
+    #[test]
+    fn language_rect_and_auto_height_preserve_legacy_anchor_in_sibling_edition() {
+        let mut state = book();
+        let mut english = state.language(None).unwrap().clone();
+        english.script = "[Cover]\nBook\n[Title]\nTitle\n[1]\nBody".into();
+        state.languages.insert("en-US".into(), english);
+
+        let original = state.page_composition("body", Some("zh-CN")).unwrap();
+        let fallback = &original.text_regions[0];
+        assert!(fallback.legacy_layout);
+        let rect = RegionRect {
+            x: 0.1,
+            y: 0.27,
+            width: 0.45,
+            height: 0.12,
+        };
+        state.apply_page_region_edits("body", Some("en-US"), &[edit(json!({
+            "id":"text-1","kind":"text","action":"update","language_rect":rect,"auto_height":true
+        }))]).unwrap();
+
+        let shared = &state.page_compositions["body"].text_regions[0];
+        assert!(shared.legacy_layout);
+        assert_eq!(shared.rect, fallback.rect);
+        assert_eq!(shared.auto_height, Some(true));
+        let english = state.page_composition("body", Some("en-US")).unwrap();
+        assert!(!english.text_regions[0].legacy_layout);
+        assert_eq!(english.text_regions[0].rect, rect);
+        assert_eq!(english.text_regions[0].auto_height, Some(true));
+        let sibling = state.page_composition("body", Some("zh-CN")).unwrap();
+        assert!(sibling.text_regions[0].legacy_layout);
+        assert_eq!(sibling.text_regions[0].rect, fallback.rect);
     }
 
     #[test]

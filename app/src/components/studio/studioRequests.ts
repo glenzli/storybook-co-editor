@@ -1,20 +1,25 @@
 import type { TFunction } from 'i18next';
+import { parseScriptPages } from '../../editor/scriptPages';
 import { getProjectLanguageTags } from '../../project/languages';
 import { isProjectRecord } from '../../project/history';
 import type { ProjectState } from '../../project/model';
 import { canRepaginatePlaceholder, isBackCoverPage } from '../../project/pageSettings';
 import { getPageComposition, requiresPageComposition } from '../../project/pageComposition';
-import { getStoryboard, isStoryboardPageId } from '../../project/storyboard';
-import { getStoryPageIndexAtOffset, getStoryTags, parseStoryScript, validateStoryScript } from '../../story/script';
+import { getStoryboard, isStoryboardPageId, storyboardStyleReferences } from '../../project/storyboard';
 import { getStudioFontOptions } from '../../utils/fonts';
 import {
-  getStudioImageRegion, isStudioAttachments, isStudioFontEditAllowed, isStudioImageFilename, isStudioPageEditScopeAllowed, isStudioSceneText, isStudioTarget, MAX_STUDIO_PAGES, MAX_STUDIO_REFERENCES, MAX_STUDIO_SOURCE_LENGTH,
-  parseStudioActions, type StudioAction, type StudioContext, type StudioPageContext, type StudioTarget,
+  getStudioImageRegion, isStudioAttachments, isStudioFontEditAllowed, isStudioImageFilename, isStudioPageEditScopeAllowed, isStudioSceneText, isStudioTarget, MAX_STUDIO_REFERENCES,
+  parseStudioActions, validStudioAutoRefinePlan, validStudioRestylePlan, type IllustrationRestyle, type StudioAction, type StudioContext, type StudioPageContext, type StudioTarget,
 } from '../../storyboard/contract';
 import { readStudioUsage, type StudioTokenUsage } from './studioUsage';
 
 export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & { proposedScene?: string; preparedSceneIsDraft?: boolean;
   attachments?: string[]; originRequestId?: string };
+
+export function hasTurnStyleReferences(restyle: IllustrationRestyle, attachments: string[] | undefined) {
+  return restyle.styleSource === 'project' || Boolean(isStudioAttachments(attachments)
+    && restyle.styleAttachmentFilenames.every(file => attachments.includes(file)));
+}
 export type Pagination = Extract<StudioAction, { type: 'paginate' }>;
 export interface StudioStyleReferences {
   attachmentFilenames: string[];
@@ -55,6 +60,7 @@ export interface StudioChatResult {
   characterDesign?: unknown;
   styleReferences?: StudioStyleReferences;
   styleDesign?: StudioStyleDesign;
+  styleProfileApply?: { profileId: string };
   usage?: StudioTokenUsage;
 }
 export const MAX_PAGINATION_INSTRUCTIONS_LENGTH = 8000;
@@ -180,6 +186,14 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
     return null;
   }
   if (actions.some(action => 'pageId' in action && !isStudioTarget({ kind: 'page', id: action.pageId }, context))) return null;
+  const restyle = actions.find(action => action.type === 'illustrate' && action.restyle !== undefined);
+  if (restyle?.type === 'illustrate' && restyle.restyle) {
+    const page = context.pages.find(item => item.id === restyle.pageId);
+    if (characterExtraction != null || characterDesign != null || !page
+        || (page.composed ? !getStudioImageRegion(context, page.id, restyle.regionId)?.hasImage : restyle.regionId !== undefined || !page.hasImage)
+        || !hasTurnStyleReferences(restyle.restyle, attachments)
+        || (restyle.restyle.styleSource === 'project' && !context.style.trim() && context.referenceCount === 0)) return null;
+  }
   if (actions.some(action => action.type === 'illustrate' && action.review === false
       && (action.regionId === undefined ? context.pages.some(page => page.id === action.pageId && page.hasImage)
         : getStudioImageRegion(context, action.pageId, action.regionId)?.hasImage))) return null;
@@ -251,6 +265,16 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
 
   const styleReferences = value.styleReferences == null ? undefined : readStyleReferences(value.styleReferences, context, attachments);
   const styleDesign = value.styleDesign == null ? undefined : readStyleDesign(value.styleDesign, context, attachments);
+  let styleProfileApply: StudioChatResult['styleProfileApply'];
+  if (value.styleProfileApply != null) {
+    const plan = value.styleProfileApply;
+    if (!isProjectRecord(plan) || Object.keys(plan).length !== 1 || typeof plan.profileId !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(plan.profileId)
+        || actions.length || styleReferences || styleDesign || characterExtraction != null || characterDesign != null
+        || pageFeedback || (target && target.kind !== 'style') || (explicitTarget && explicitTarget.kind !== 'style')
+        || (revealTarget && revealTarget.kind !== 'style')) return null;
+    styleProfileApply = { profileId: plan.profileId };
+  }
   if (styleReferences === null || styleDesign === null) return null;
   if ((styleDesign || styleReferences) && (target?.kind !== 'style' || characterExtraction != null
       || characterDesign != null || pageFeedback || styleDesign && (styleReferences || actions.length)
@@ -263,15 +287,15 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
     choices = targetChoices.length ? targetChoices : undefined;
     if (choices && new Set(choices.map(choice => choice.kind === 'region' ? `${choice.kind}:${choice.pageId}:${choice.id}`
       : 'id' in choice ? `${choice.kind}:${choice.id}` : choice.kind)).size !== choices.length) return null;
-    if (choices && (actions.length || revealTarget || characterExtraction != null || characterDesign != null || styleReferences || styleDesign
+    if (choices && (actions.length || revealTarget || characterExtraction != null || characterDesign != null || styleReferences || styleDesign || styleProfileApply
         || (pageFeedback && pageFeedback.plan.action !== 'clarify') || !(pageFeedback?.plan.reply ?? reply).trim())) return null;
   }
   const clarification = value.clarification == null ? undefined : readClarification(value.clarification, context);
   if (clarification === null || clarification && (actions.length || revealTarget || targetChoices != null || pageFeedback
-      || characterExtraction != null || characterDesign != null || styleReferences || styleDesign)) return null;
+      || characterExtraction != null || characterDesign != null || styleReferences || styleDesign || styleProfileApply)) return null;
   const usage = readStudioUsage(value.usage);
   return { threadId, reply, actions, target: target ?? undefined, revealTarget: revealTarget ?? undefined,
-    targetChoices: choices, clarification, pageFeedback, characterExtraction, characterDesign, styleReferences, styleDesign,
+    targetChoices: choices, clarification, pageFeedback, characterExtraction, characterDesign, styleReferences, styleDesign, styleProfileApply,
     ...(usage && { usage }) };
 }
 
@@ -308,7 +332,9 @@ export function buildPaginationIntent(t: TFunction, source: string | undefined, 
 }
 
 export function storyIllustrationReferences(project: ProjectState, pageIndex: number, original?: string, regionId?: string) {
-  const { references: styleReferences, characters } = getStoryboard(project);
+  const board = getStoryboard(project);
+  const { characters } = board;
+  const styleReferences = storyboardStyleReferences(board);
   const usable = (filename: string) => filename !== original && isStudioImageFilename(filename);
   const precedingImage = project.visible_images.slice(0, pageIndex).reverse().find(usable);
   const styles = [...new Set(styleReferences.filter(usable))].slice(0, MAX_STUDIO_REFERENCES);
@@ -335,9 +361,15 @@ export function storyIllustrationReferences(project: ProjectState, pageIndex: nu
 }
 
 export function splitStudioChatActions(actions: StudioAction[], attachments?: string[]) {
-  const requests: IllustrationRequest[] = actions.filter(action => action.type === 'illustrate')
-    .map(action => ({ ...action, review: action.review ?? true, ...(action.regionId && { proposedScene: action.scene }),
-      ...(attachments?.length && { attachments: [...attachments] }) }));
+  if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) return null;
+  const drawings = actions.filter(action => action.type === 'illustrate');
+  if (drawings.some(action => action.restyle && !hasTurnStyleReferences(action.restyle, attachments))) return null;
+  const requests: IllustrationRequest[] = drawings.map(action => {
+    const references = action.restyle?.styleSource === 'attachments' ? action.restyle.styleAttachmentFilenames
+      : action.restyle ? undefined : attachments;
+    return { ...action, review: action.review ?? true, ...(action.regionId && action.scene !== undefined && { proposedScene: action.scene }),
+      ...(references?.length && { attachments: [...references] }) };
+  });
   if (requests.length > 1 && (requests.some(request => request.pageId !== requests[0].pageId || !request.regionId)
       || new Set(requests.map(request => request.regionId)).size !== requests.length)) return null;
   const request = requests[0];
@@ -356,28 +388,17 @@ export function splitStudioChatActions(actions: StudioAction[], attachments?: st
 }
 
 export function buildManualPagination(source: string, currentTitle: string | null = null): Pagination | null {
-  if (source.length > MAX_STUDIO_SOURCE_LENGTH || validateStoryScript(source).length > 0) return null;
-  const script = source.trim();
-  const tags = getStoryTags(script);
-  if (tags[0]?.index !== 0 || tags.length > MAX_STUDIO_PAGES + 3) return null;
-
-  const parsed = parseStoryScript(script);
-  const firstPage = parsed.hasTitle ? 2 : 1;
-  const pageNumbers = tags.map(tag => Number(tag.key)).filter(Number.isFinite);
-  if (pageNumbers.length === 0 || pageNumbers.length > MAX_STUDIO_PAGES
-      || pageNumbers.some((number, index) => number !== index + 1)) return null;
-  const positions = tags.map(tag => getStoryPageIndexAtOffset(script, tag.index + tag.key.length + 2));
-  if (new Set(positions).size !== positions.length) return null;
-
+  const parsed = parseScriptPages(source);
+  if (!parsed.ok || !parsed.pages.body.size) return null;
+  const { pages } = parsed;
+  // The legacy pagination proposal carries one caption per page. Explicit
+  // script application uses planScriptPages and retains all original slots.
   const pagination: Pagination = {
     type: 'paginate',
-    cover: parsed.pageText.get(0) ?? '',
-    author: parsed.author,
-    title: parsed.hasTitle ? parsed.pageText.get(1) ?? '' : currentTitle,
-    pages: pageNumbers.map((_, index) => ({
-      text: parsed.pageText.get(firstPage + index) ?? '',
-      scene: '',
-    })),
+    cover: pages.cover.get(1) ?? '',
+    author: pages.author,
+    title: pages.hasTitle ? pages.title.get(1) ?? '' : currentTitle,
+    pages: [...pages.body.values()].map(slots => ({ text: slots.get(1) ?? '', scene: '' })),
   };
   try {
     parseStudioActions([pagination]);

@@ -5,46 +5,53 @@ import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { localizeAppError } from '../../i18n';
 import { captureArtworkTarget, type ArtworkTarget } from '../../editor/artworkTargets';
 import { useCloseMenuArea, useEditorMenu, useEditorMenuFlag } from '../../editor/editorMenus';
-import { getProjectLanguage } from '../../project/languages';
+import { getProjectLanguage, getProjectLanguageTags } from '../../project/languages';
 import { isCompositionShortcutEvent, matchesShortcut, shortcutAria, shortcutTitle } from '../../editor/keyboardShortcuts';
 import type { StoryCharacter } from '../../project/model';
 import { getStoryboard } from '../../project/storyboard';
 import { getStudioImageRegion, getStudioRegion, MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, studioTargetPageId,
-  type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
+  type IllustrationAutoRefine, type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import { buildStudioContext } from '../../storyboard/preview';
-import { PageIllustrations, UnavailableIllustrations } from './IllustrationPanel';
+import { AutoRefinementControl, PageIllustrations, UnavailableIllustrations } from './IllustrationPanel';
+import { DEFAULT_CONTINUOUS_ATTEMPTS } from './illustrationRefinement';
+import type { IllustrationNotificationOpen, IllustrationNotificationPreview } from './illustrationNotifications';
 import { StudioCharactersPanel } from './StudioCharactersPanel';
 import { StudioClarification } from './StudioClarification';
 import { StudioComposerMaterials } from './StudioComposerMaterials';
 import { StudioConversationHistory } from './StudioConversationHistory';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { StudioModelPicker } from './StudioModelPicker';
+import { StudioStyleTools } from './StudioStyleTools';
 import { polishDraftSelection, studioModelName, type StudioModelSelection } from './studioModels';
 import { StudioHistory, StudioManuscriptPanel, StudioPaginationPanel, StudioRecentResult,
-  StudioStoryboardPanel, StudioStylePanel, type StudioDirectionDraft, type StudioResultAction } from './StudioPanels';
+  StudioStoryboardPanel, StudioStylePanel, type StudioDirectionDraft, type StudioDirectionDraftControl, type StudioResultAction } from './StudioPanels';
 import { StudioTargetPicker } from './StudioTargetPicker';
-import { buildManualPagination, buildPaginationIntent, canPaginateStudio, describeStudioPage, MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH, sameStudioRevision,
+import { buildPaginationIntent, canPaginateStudio, describeStudioPage, MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH, sameStudioRevision,
   type StudioClarificationChoice } from './studioRequests';
 import { filterStudioTargets, readStudioTargetMention, studioTargetKey, studioTargetOptions,
   type StudioTargetMention, type StudioTargetOption } from './studioTargetOptions';
-import { useIllustrationQueue, type IllustrationJob } from './useIllustrationQueue';
+import { illustrationJobForResult, renderedIllustrationAttemptCount, useIllustrationQueue, type IllustrationJob } from './useIllustrationQueue';
 import { studioChatProgressKey, useStudioChat, type StudioIntent, type StudioTurn } from './useStudioChat';
 import { useStudioMaterials } from './useStudioMaterials';
+import { useStudioStyleTools } from './useStudioStyleTools';
 import { useKeyboardShortcuts } from '../shortcuts/KeyboardShortcutProvider';
 import './studio.css';
 
 type Drawer = 'history' | 'script' | 'source' | 'style' | 'characters' | 'story' | 'proposal';
 type ManuscriptFocus = 'manuscript';
 type CandidateBase = { id: string; image: string; variant: number };
-type PageFeedbackBasis = { language: string; version: string; candidate?: CandidateBase; draftScene?: StudioDirectionDraft };
+type PageFeedbackBasis = { language: string; version: string; candidate?: CandidateBase; draftScene?: StudioDirectionDraft; maxAttempts?: number };
 type SelectedTarget = Pick<StudioTargetOption, 'target' | 'label'> & { feedback?: PageFeedbackBasis; pagination?: 'new' | 'revise' };
 type Picker = { mention: StudioTargetMention | null; highlighted: number };
-type PendingReveal = { kind: 'page'; job?: IllustrationJob } | { kind: 'character'; id?: string; candidateId?: string }
+type PendingReveal = { kind: 'page'; pageId: string; language: string; regionId?: string; jobId?: string; focus?: boolean } | { kind: 'character'; id?: string; candidateId?: string }
   | { kind: 'style'; candidateId: string };
 type StudioSessionProps = StudioDockProps & {
   scriptPanel: ReactNode;
+  openScriptRequest: number;
+  onStageScriptDraft: (script: string) => void;
   polishModel: string | null;
   openRedrawRequest?: { id: number; pageId: string; regionId?: string };
+  openIllustrationNotification?: IllustrationNotificationOpen;
   onRevealConversation: () => void;
   onCopyArtwork: (target: ArtworkTarget) => void;
   onClearArtwork: (target: ArtworkTarget) => void;
@@ -57,7 +64,8 @@ export function StudioDock(props: StudioSessionProps) {
 }
 
 function feedbackVersion(page: StudioPageContext, artwork?: string, region?: StudioImageRegionContext) {
-  if (region) return JSON.stringify([region.id, region.source, region.scene, region.rect.width / region.rect.height]);
+  if (region) return JSON.stringify([region.id, region.source, region.scene, region.rect,
+    page.regions?.flatMap(item => item.kind === 'text' ? [item.text] : [])]);
   return JSON.stringify([artwork, page.scene, page.text]);
 }
 
@@ -65,7 +73,8 @@ function StudioSession(props: StudioSessionProps) {
   const { t } = useTranslation();
   const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
   const { project, workspaceId, assets, language, selectedIndex, selectedRegionId, systemFonts } = props;
-  const { panelActive, focusRequest, openManuscriptRequest, openRedrawRequest, onActivityChange, selectPage, onRevealConversation } = props;
+  const { panelActive, focusRequest, openManuscriptRequest, openScriptRequest, openRedrawRequest, openIllustrationNotification,
+    onActivityChange, selectPage, onRevealConversation } = props;
   const board = useMemo(() => getStoryboard(project), [project]);
   const context = useMemo(() => buildStudioContext({ workspace_id: workspaceId, state: project }, language,
     selectedIndex === null ? null : board.page_ids[selectedIndex] ?? null, systemFonts, selectedRegionId),
@@ -81,12 +90,16 @@ function StudioSession(props: StudioSessionProps) {
   const sendButton = useRef<HTMLButtonElement>(null);
   const attachButton = useRef<HTMLButtonElement>(null);
   const sceneDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
+  const styleDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
   const pendingReveal = useRef<PendingReveal | null>(null);
+  const pendingNotification = useRef<{ open: IllustrationNotificationOpen; navigation: number } | null>(null);
+  const handledNotification = useRef<number | null>(null);
   const pendingCaret = useRef<number | null>(null);
   const composing = useRef(false);
   const drawerNavigation = useRef(0);
   const historyScroll = useRef({ top: 0, follow: true, visible: false });
-  const handledRequests = useRef({ focus: 0, manuscript: 0 });
+  const handledRequests = useRef({ focus: 0, manuscript: 0, script: 0 });
+  const focusScript = useRef(false);
   const handledRedraw = useRef<number | null>(null);
   const live = useRef(props);
   useLayoutEffect(() => { live.current = props; }, [props]);
@@ -103,6 +116,9 @@ function StudioSession(props: StudioSessionProps) {
   const [dismissedClarification, setDismissedClarification] = useState<string | null>(null);
   const [clarificationFocus, setClarificationFocus] = useState<{ id: string; request: number } | null>(null);
   const [revealRequest, setRevealRequest] = useState(0);
+  const [notificationPreview, setNotificationPreview] = useState<IllustrationNotificationPreview | null>(null);
+  const [notificationUnavailable, setNotificationUnavailable] = useState(false);
+  const [directionDrafts, setDirectionDrafts] = useState<Record<string, StudioDirectionDraft>>({});
   const [error, setError] = useState('');
   const { models } = props;
   const selection = models.agyEnabled && polishOverride ? polishOverride : models.selection;
@@ -119,6 +135,7 @@ function StudioSession(props: StudioSessionProps) {
   const source = materials.draft?.text ?? board.source;
   const attachedSource = materials.draft?.attached && source.trim() ? source : undefined;
   const { references, characters } = board;
+  const styleTools = useStudioStyleTools(getProps, workspaceId, context.style, panelActive && drawer === 'style');
   const canPaginate = canPaginateStudio(props.project, context);
   const { registerStudioTools } = props;
   const { importPaths, importFiles } = materials;
@@ -134,6 +151,19 @@ function StudioSession(props: StudioSessionProps) {
   const regionBusy = (regionId?: string) => pageJobs.some(job => job.region?.id === regionId
     && (job.status === 'queued' || job.status === 'drawing' || job.status === 'applying'));
   const page = currentPage;
+  const getDirectionDraft = useCallback((pageId: string, field: 'text' | 'scene', regionId?: string): StudioDirectionDraftControl => {
+    const key = JSON.stringify([context.language, pageId, regionId, field]);
+    return { draft: directionDrafts[key] ?? null, setDraft: next => setDirectionDrafts(current => {
+      const previous = current[key] ?? null;
+      const draft = typeof next === 'function' ? next(previous) : next;
+      if (previous === draft) return current;
+      const drafts = { ...current };
+      if (draft) drafts[key] = draft;
+      else delete drafts[key];
+      return drafts;
+    }) };
+  }, [context.language, directionDrafts]);
+  const captureRestyleDraft: StudioIntent['restyleDraft'] = (pageId, regionId) => getDirectionDraft(pageId, 'scene', regionId).draft;
   const manualArtworkActions = (pageId: string, regionId?: string) => {
     const target = captureArtworkTarget({ workspace_id: workspaceId, state: project }, pageId, regionId);
     return target?.source ? {
@@ -155,13 +185,20 @@ function StudioSession(props: StudioSessionProps) {
   const baseJob = candidate ? queue.jobs.find(job => job.id === candidate.id && job.language === context.language
     && job.page.id === pinnedPageId && job.region?.id === pinnedRegionId
     && job.status === 'review' && !job.stale && job.candidate === candidate.image) : undefined;
+  const visibleArtJob = [...pageJobs].reverse().find(job => renderedIllustrationAttemptCount(job) > 0 || (job.continuity || job.restyle
+    ? job.status === 'queued' || job.status === 'drawing' || job.status === 'applying' || job.status === 'review' || job.status === 'failed'
+    : job.status === 'review'));
+  const priorityRegionId = pinnedPageId === currentPage?.id ? pinnedRegionId ?? visibleArtJob?.region?.id : visibleArtJob?.region?.id;
+  const imageRegions = currentPage?.regions?.filter(region => region.kind === 'image');
+  if (priorityRegionId) imageRegions?.sort((a, b) => Number(b.id === priorityRegionId) - Number(a.id === priorityRegionId));
   const basisChanged = Boolean(feedback && pinnedPage && (context.language !== feedback.language
     || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined)));
   const revision = target?.pagination === 'revise' ? chat.proposal : null;
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
-  const composerLabel = t('studio.composerLabel');
-  const composerPlaceholder = t(feedback ? 'studio.refinePagePrompt' : revision ? 'studio.reviseProposal' : 'studio.emptyPrompt');
+  const composerLabel = t(feedback?.maxAttempts !== undefined ? 'studio.continuous.composerLabel' : 'studio.composerLabel');
+  const composerPlaceholder = t(feedback?.maxAttempts !== undefined ? 'studio.continuous.composerHint'
+    : feedback ? 'studio.refinePagePrompt' : revision ? 'studio.reviseProposal' : 'studio.emptyPrompt');
   const sendLabel = t('studio.send');
   const targetWarning = target && !liveTargetLabel ? t('studio.targetUnavailable')
     : feedback && feedback.language !== context.language ? t('studio.feedbackLanguageChanged', { language: feedback.language })
@@ -190,7 +227,7 @@ function StudioSession(props: StudioSessionProps) {
   const styleReview = chat.styleDesign.candidates.some(candidate => !candidate.adopting);
   const styleAdopting = chat.styleDesign.candidates.some(candidate => candidate.adopting);
   const activity = queueNeedsReview || chat.proposal || characterReview || styleReview || latestClarification ? 'review'
-    : queueActive || chat.phase || characterAdopting || styleAdopting ? 'working' : 'idle';
+    : queueActive || chat.phase || characterAdopting || styleAdopting || styleTools.active ? 'working' : 'idle';
   const pendingIllustration = queueActive || queueNeedsReview || queue.jobs.some(job => job.status === 'queued');
   const canNewConversation = Boolean(chat.archive && (chat.archive.summary || chat.archive.loadError) && !chat.archive.busy
     && !chat.archive.leaving && !chat.phase && !chat.proposal && !chat.characterDesign.candidates.length
@@ -213,6 +250,8 @@ function StudioSession(props: StudioSessionProps) {
     setAttachmentMenu(false);
     setPicker(null);
     setError('');
+    setNotificationPreview(null);
+    setNotificationUnavailable(false);
     setManuscriptFocus(focus);
   }, [closeStudioMenus, setAttachmentMenu, setPicker]);
 
@@ -237,13 +276,22 @@ function StudioSession(props: StudioSessionProps) {
       return;
     }
     const previous = handledRequests.current;
-    handledRequests.current = { focus: focusRequest, manuscript: openManuscriptRequest };
-    if (previous.manuscript !== openManuscriptRequest) openDrawer('source', 'manuscript');
+    handledRequests.current = { focus: focusRequest, manuscript: openManuscriptRequest, script: openScriptRequest };
+    if (previous.script !== openScriptRequest) {
+      focusScript.current = true;
+      openDrawer('script');
+    } else if (previous.manuscript !== openManuscriptRequest) openDrawer('source', 'manuscript');
     else if (previous.focus !== focusRequest) {
       if (textarea.current) textarea.current.focus();
       else root.current?.querySelector<HTMLButtonElement>('[data-studio-connect]')?.focus();
     }
-  }, [closeStudioMenus, focusRequest, openDrawer, openManuscriptRequest, panelActive, setAttachmentMenu, setPicker]);
+  }, [closeStudioMenus, focusRequest, openDrawer, openManuscriptRequest, openScriptRequest, panelActive, setAttachmentMenu, setPicker]);
+
+  useLayoutEffect(() => {
+    if (!panelActive || drawer !== 'script' || !focusScript.current) return;
+    root.current?.querySelector<HTMLTextAreaElement>('[data-script-draft]')?.focus();
+    focusScript.current = false;
+  }, [drawer, openScriptRequest, panelActive]);
 
   useLayoutEffect(() => {
     if (!panelActive || !manuscriptFocus || drawer !== 'source') return;
@@ -257,15 +305,20 @@ function StudioSession(props: StudioSessionProps) {
     const scroller = drawerBody.current;
     if (!scroller) return;
     if (drawer === 'story' && request?.kind === 'page') {
+      if (request.pageId !== currentPage?.id || request.language !== context.language) return;
       pendingReveal.current = null;
-      const job = request.job;
-      if (job && job.page.id === currentPage?.id && job.language === context.language) {
-        const row = [...scroller.querySelectorAll<HTMLElement>('[data-studio-job]')].find(item => item.dataset.studioJob === job.id);
-        if (row) {
-          row.focus();
-          return;
-        }
+      const row = request.jobId && [...scroller.querySelectorAll<HTMLElement>('[data-studio-job]')]
+        .find(item => item.dataset.studioJob === request.jobId);
+      if (row) {
+        const previousRuns = row.closest<HTMLDetailsElement>('[data-studio-past-illustration-runs]');
+        if (previousRuns) previousRuns.open = true;
+        row.scrollIntoView({ block: 'nearest' });
+        if (request.focus) row.focus({ preventScroll: true });
+        return;
       }
+      const region = request.regionId && [...scroller.querySelectorAll<HTMLElement>('[data-studio-region-art]')]
+        .find(item => item.dataset.studioPageArt === request.pageId && item.dataset.studioRegionArt === request.regionId);
+      if (region) { region.scrollIntoView({ block: 'nearest' }); return; }
     } else if (drawer === 'characters' && request?.kind === 'character') {
       pendingReveal.current = null;
       const candidateRow = request.candidateId && [...scroller.querySelectorAll<HTMLElement>('[data-studio-character-candidate]')]
@@ -359,7 +412,7 @@ function StudioSession(props: StudioSessionProps) {
   }, [drawer, chat.turns, panelActive]);
   const chooseSource = () => { openDrawer('source'); void materials.chooseSource(); };
   const handlePaste = (event: ClipboardEvent<HTMLElement>) => {
-    if (event.target instanceof Element && event.target.closest('[data-studio-clarification-dialog]')) return;
+    if (event.target instanceof Element && event.target.closest('[data-studio-clarification-dialog], .studio-style-tool-dialog')) return;
     const files = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
     if (!files.length) {
       for (const item of Array.from(event.clipboardData.items ?? [])) {
@@ -399,20 +452,6 @@ function StudioSession(props: StudioSessionProps) {
     }
   };
 
-  const prepareManualPages = (script: string) => {
-    if (!canPaginate) {
-      setError(t('studio.paginationBlocked'));
-      return;
-    }
-    const pagination = buildManualPagination(script, context.pages.find(page => page.role === 'title')?.text ?? null);
-    if (!pagination) {
-      setError(t('studio.scriptInvalid'));
-      return;
-    }
-    chat.proposeManualPages(pagination, script);
-    openDrawer('proposal');
-  };
-
   const applyLocal = (action: StudioAction, expectedLastModified?: string) => {
     try {
       const live = getProps();
@@ -439,11 +478,11 @@ function StudioSession(props: StudioSessionProps) {
     }
   };
 
-  const openCharacters = (id?: string, candidateId?: string) => {
+  const openCharacters = useCallback((id?: string, candidateId?: string) => {
     pendingReveal.current = { kind: 'character', id, candidateId };
     setRevealRequest(request => request + 1);
     openDrawer('characters');
-  };
+  }, [openDrawer]);
 
   const openStyleCandidate = (candidateId: string) => {
     pendingReveal.current = { kind: 'style', candidateId };
@@ -451,22 +490,24 @@ function StudioSession(props: StudioSessionProps) {
     openDrawer('style');
   };
 
-  const revealTarget = (value: StudioTarget, targetLanguage: string, showIllustration = false) => {
+  const revealTarget = useCallback((value: StudioTarget, targetLanguage: string, showIllustration: boolean | { jobId: string; focus?: boolean } = false) => {
     if (value.kind === 'style') openDrawer('style');
     else if (value.kind === 'character') openCharacters(value.id);
     else if (value.kind === 'script') openDrawer('script');
     else {
       try {
         const live = getProps();
-        const edition = live.context();
+        const edition = typeof showIllustration === 'object' ? context : live.context();
         const pageId = studioTargetPageId(value);
         const regionId = value.kind === 'region' ? value.id : undefined;
         const page = edition.pages.find(item => item.id === pageId);
         if (!page || edition.language !== targetLanguage || (regionId && !getStudioRegion(edition, page.id, regionId))) return;
-        const reviews = showIllustration ? queue.jobs.filter(job => job.page.id === pageId && job.language === targetLanguage
+        const reviews = showIllustration === true ? queue.jobs.filter(job => job.page.id === pageId && job.language === targetLanguage
           && (regionId === undefined || job.region?.id === regionId)
           && job.status !== 'applied' && job.status !== 'kept') : [];
-        pendingReveal.current = { kind: 'page', job: reviews[reviews.length - 1] };
+        const jobId = typeof showIllustration === 'object' ? showIllustration.jobId : reviews[reviews.length - 1]?.id;
+        pendingReveal.current = { kind: 'page', pageId: page.id, language: targetLanguage, regionId, jobId,
+          focus: typeof showIllustration === 'object' && showIllustration.focus };
         live.selectPage(page.index);
         if (regionId) live.onSelectRegion?.(page.id, regionId);
         setRevealRequest(request => request + 1);
@@ -475,7 +516,75 @@ function StudioSession(props: StudioSessionProps) {
         setError(localizeAppError(error));
       }
     }
-  };
+  }, [context, getProps, openCharacters, openDrawer, queue.jobs]);
+
+  const finishNotificationPreview = useCallback((request: number, failed: boolean) => {
+    setNotificationPreview(current => current?.request === request ? null : current);
+    if (failed && handledNotification.current === request) setNotificationUnavailable(true);
+  }, []);
+
+  useEffect(() => {
+    const open = openIllustrationNotification;
+    if (!panelActive || !open || open.workspaceId !== workspaceId || handledNotification.current === open.request) return;
+    const availableLanguage = getProjectLanguageTags(project).includes(open.language);
+    if (availableLanguage && context.language !== open.language) return;
+    handledNotification.current = open.request;
+    pendingNotification.current = null;
+    for (const dialog of drawerBody.current?.querySelectorAll<HTMLDialogElement>('dialog[data-studio-illustration-zoom][open]') ?? []) {
+      dialog.close();
+    }
+    const targetPage = context.pages.find(item => item.id === open.pageId);
+    const targetRegion = targetPage && getStudioImageRegion(context, targetPage.id, open.regionId);
+    if (targetPage) {
+      revealTarget(targetRegion ? { kind: 'region', pageId: targetPage.id, id: targetRegion.id }
+        : { kind: 'page', id: targetPage.id }, context.language, { jobId: open.jobId });
+    } else openDrawer('story');
+    if (!targetPage || !availableLanguage || (open.regionId ? !targetRegion : targetPage.composed)) {
+      setNotificationUnavailable(true);
+      return;
+    }
+    pendingNotification.current = { open, navigation: drawerNavigation.current };
+  }, [context, openDrawer, openIllustrationNotification, panelActive, project, revealTarget, workspaceId]);
+
+  const resolveNotifiedIllustration = queue.resolveNotifiedIllustration;
+  useEffect(() => {
+    const pending = pendingNotification.current;
+    if (!pending) return;
+    if (pending.navigation !== drawerNavigation.current) { pendingNotification.current = null; return; }
+    const { open } = pending;
+    if (!panelActive || drawer !== 'story' || context.language !== open.language) return;
+    if (!context.pages.some(item => item.id === open.pageId) || (open.regionId && !getStudioImageRegion(context, open.pageId, open.regionId))) {
+      pendingNotification.current = null;
+      setNotificationUnavailable(true);
+      return;
+    }
+    if (context.selectedPageId !== open.pageId || (open.regionId && context.selectedRegionId !== open.regionId)) return;
+    const result = resolveNotifiedIllustration(open);
+    if (result === 'pending') return;
+    pendingNotification.current = null;
+    if (result) setNotificationPreview({ ...open, ...result });
+    else setNotificationUnavailable(true);
+  }, [context, drawer, panelActive, queue.jobs, resolveNotifiedIllustration, revealRequest]);
+
+  useEffect(() => {
+    if (!notificationPreview) return;
+    if (!panelActive || drawer !== 'story' || context.selectedPageId !== notificationPreview.pageId
+        || context.language !== notificationPreview.language || (notificationPreview.regionId && context.selectedRegionId !== notificationPreview.regionId)) {
+      const removed = panelActive && drawer === 'story' && context.language === notificationPreview.language
+        && (!context.pages.some(item => item.id === notificationPreview.pageId)
+          || Boolean(notificationPreview.regionId && !getStudioImageRegion(context, notificationPreview.pageId, notificationPreview.regionId)));
+      finishNotificationPreview(notificationPreview.request, removed);
+      return;
+    }
+    const result = resolveNotifiedIllustration(notificationPreview);
+    if (!result) finishNotificationPreview(notificationPreview.request, true);
+    else if (result !== 'pending' && result.kind !== notificationPreview.kind) {
+      setNotificationPreview(current => current?.request === notificationPreview.request ? { ...current, ...result } : current);
+    }
+  }, [context, drawer, finishNotificationPreview, notificationPreview, panelActive, queue.jobs, resolveNotifiedIllustration]);
+
+  const visibleNotificationPreview = panelActive && drawer === 'story' && page && notificationPreview?.pageId === page.id
+    && notificationPreview.language === context.language ? notificationPreview : undefined;
 
   const performChat = async (send: () => ReturnType<typeof chat.send>) => {
     historyScroll.current.follow = true;
@@ -501,26 +610,31 @@ function StudioSession(props: StudioSessionProps) {
 
   const choosePageBasis = useCallback((item: StudioPageContext, base?: IllustrationJob, region?: StudioImageRegionContext, draft?: StudioDirectionDraft) => {
     if (base && (!base.candidate || base.stale)) return;
-    if (region && draft) {
-      if (draft.base !== region.scene) { setError(t('studio.sceneChanged')); return; }
-      if (!draft.text.trim()) { setError(t('studio.emptySceneDraftForDrawing')); return; }
+    const pending = draft ?? (region ? getDirectionDraft(item.id, 'scene', region.id).draft : getDirectionDraft(item.id, 'scene').draft);
+    if (pending) {
+      if (pending.base !== (region?.scene ?? item.scene)) { setError(t('studio.sceneChanged')); return; }
+      if (!pending.text.trim()) { setError(t('studio.emptySceneDraftForDrawing')); return; }
     }
     if (region) getProps().onSelectRegion?.(item.id, region.id);
     setPolishOverride(null);
-    setTarget({
+    const version = feedbackVersion(item, project.visible_images[item.index], region);
+    const existing = Boolean(base?.candidate || (region ? region.hasImage : item.hasImage));
+    setTarget(previous => ({
       target: region ? { kind: 'region', pageId: item.id, id: region.id } : { kind: 'page', id: item.id },
       label: region ? `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` : describeStudioPage(t, item),
       feedback: {
         language: context.language,
-        version: feedbackVersion(item, project.visible_images[item.index], region),
+        version,
         candidate: base?.candidate ? { id: base.id, image: base.candidate, variant: base.variant } : undefined,
-        draftScene: region ? draft : undefined,
+        draftScene: pending ?? undefined,
+        maxAttempts: existing ? (previous?.feedback?.version === version && previous.feedback.language === context.language
+          ? previous.feedback.maxAttempts ?? DEFAULT_CONTINUOUS_ATTEMPTS : DEFAULT_CONTINUOUS_ATTEMPTS) : undefined,
       },
-    });
+    }));
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [context.language, getProps, project.visible_images, setPicker, t]);
+  }, [context.language, getDirectionDraft, getProps, project.visible_images, setPicker, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -566,48 +680,51 @@ function StudioSession(props: StudioSessionProps) {
       character ? t('studio.designCharacterPrompt', { name: character.name }) : t('studio.designNewCharacterPrompt'));
   };
 
-  const drawPage = (base?: IllustrationJob, regionId?: string, regionDraft?: StudioDirectionDraft) => {
-    if (!drawingReady || regionBusy(regionId) || !page) return;
+  const drawPage = (base?: IllustrationJob, regionId?: string, regionDraft?: StudioDirectionDraft, autoRefine?: IllustrationAutoRefine): boolean => {
+    if (!drawingReady || regionBusy(regionId) || !page) return false;
     try {
       const current = getProps().context();
       const drawingPage = current.pages.find(item => item.id === page.id);
       if (current.language !== context.language || current.selectedPageId !== page.id || !drawingPage) {
         setError(t('studio.staleChat'));
-        return;
+        return false;
       }
       const drawingRegion = getStudioImageRegion(current, page.id, regionId);
       if (regionId !== undefined && !drawingRegion || regionId === undefined && drawingPage.composed) {
         setError(t('studio.regionIllustrationRequired'));
-        return;
+        return false;
       }
       const pendingScene = regionId === undefined ? sceneDraft.current?.() : regionDraft;
       if (pendingScene && pendingScene.base !== (drawingRegion?.scene ?? drawingPage.scene)) {
         setError(t('studio.sceneChanged'));
-        return;
+        return false;
       }
       if (pendingScene && !pendingScene.text.trim()) {
         setError(t('studio.emptySceneDraftForDrawing'));
-        return;
+        return false;
       }
       setError('');
-      queue.refine(page.id, '', base, pendingScene?.text, undefined,
-        { regionId, preparedSceneIsDraft: Boolean(pendingScene) });
+      return queue.refine(page.id, '', base, pendingScene?.text, undefined,
+        { regionId, preparedSceneIsDraft: Boolean(pendingScene), autoRefine });
     } catch (error) {
       setError(localizeAppError(error));
+      return false;
     }
   };
 
   const pageFeedbackHint = (instruction: string, pageId?: string, base?: IllustrationJob,
-    attachments?: string[], regionId?: string, draftScene?: StudioDirectionDraft): NonNullable<StudioIntent['pageFeedback']> => ({
+    attachments?: string[], regionId?: string, draftScene?: StudioDirectionDraft, maxAttempts?: number): NonNullable<StudioIntent['pageFeedback']> => ({
     mode: 'auto',
     pageId,
     regionId,
     illustrationScene: draftScene?.text ?? base?.proposedScene ?? base?.region?.scene ?? base?.page.scene,
     draftScene,
+    maxAttempts,
     ...(base?.candidate && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => queue.isReviewCandidate(base) }),
     stageIllustration: (scene, pageId, references, instructionOverride, originRequestId, imageSelection) => queue.refine(pageId, instructionOverride ?? instruction,
         base?.page.id === pageId ? base : undefined, scene ?? draftScene?.text, references ?? attachments,
-        { originRequestId, regionId, selection: imageSelection, ...(draftScene && { preparedSceneIsDraft: true }) }),
+        { originRequestId, regionId, selection: imageSelection, capturedDraft: draftScene,
+          ...(maxAttempts !== undefined && { autoRefine: { maxAttempts } }) }),
   });
 
   useLayoutEffect(() => {
@@ -628,7 +745,7 @@ function StudioSession(props: StudioSessionProps) {
           if (!base || (basis.candidateImage && basis.candidateImage !== base.candidate)) throw new Error(t('studio.feedbackCandidateUnavailable'));
         }
         const feedback = { ...pageFeedbackHint(request.message ?? '', basis?.pageId, base, request.attachments, basis?.regionId), mode: basis?.mode ?? 'auto' };
-        const receipt = await chat.executeExternal(request, signal, feedback);
+        const receipt = await chat.executeExternal(request, signal, feedback, captureRestyleDraft);
         if (receipt.revealTarget || receipt.status === 'review' || receipt.status === 'queued' || receipt.status === 'clarify') {
           getProps().onRevealConversation();
           if (receipt.status === 'review' && receipt.review?.kind === 'pagination') openDrawer('proposal');
@@ -652,9 +769,9 @@ function StudioSession(props: StudioSessionProps) {
     const intent: StudioIntent = revision || target?.pagination === 'new'
       ? { ...buildPaginationIntent(t, revision?.source ?? attachedSource, instruction, revision?.action), target: target?.target, attachments }
       : { message: instruction, source: attachedSource ?? chat.proposal?.source, proposal: chat.proposal?.action,
-        target: target?.target, attachments,
+        target: target?.target, attachments, restyleDraft: captureRestyleDraft,
         pageFeedback: pageFeedbackHint(instruction, feedback ? pinnedPageId : undefined, baseJob, attachments,
-          feedback ? pinnedRegionId : undefined, feedback?.draftScene) };
+          feedback ? pinnedRegionId : undefined, feedback?.draftScene, feedback?.maxAttempts) };
     void runChat(intent, undefined, () => {
       if (attachments) materials.consumeAttachments(attachments);
       setMessage('');
@@ -738,6 +855,11 @@ function StudioSession(props: StudioSessionProps) {
       ? { kind: 'page' as const, id: turn.illustrationPageId } : undefined);
     const label = resultTarget && targetLabel(resultTarget);
     if (!resultTarget || !label || (studioTargetPageId(resultTarget) && context.language !== turn.language)) return;
+    const pageId = turn.illustrationPageId;
+    const job = pageId && illustrationJobForResult(queue.jobs, turn.id, { workspaceId, pageId, language: turn.language,
+      regionId: resultTarget.kind === 'region' ? resultTarget.id : undefined });
+    if (job) return { label: t('studio.viewTarget', { name: label }), kind: 'target', jobId: job.id,
+      target: job.region ? { kind: 'region', pageId: job.page.id, id: job.region.id } : { kind: 'page', id: job.page.id } };
     return {
       label: t('studio.viewTarget', { name: label }),
       kind: 'target', target: resultTarget,
@@ -748,7 +870,7 @@ function StudioSession(props: StudioSessionProps) {
     if (action.kind === 'proposal') openDrawer('proposal');
     else if (action.kind === 'characters') openCharacters(action.id, action.candidateId);
     else if (action.kind === 'style') openStyleCandidate(action.candidateId);
-    else revealTarget(action.target, turn.language, Boolean(turn.illustrationPageId));
+    else revealTarget(action.target, turn.language, action.jobId ? { jobId: action.jobId, focus: true } : false);
   };
 
   const chooseClarification = (turn: StudioTurn, choice: StudioClarificationChoice) => {
@@ -843,6 +965,7 @@ function StudioSession(props: StudioSessionProps) {
         if (files.length === 0) return;
         event.preventDefault();
         event.stopPropagation();
+        if (event.target instanceof Element && event.target.closest('.studio-style-tool-dialog')) return;
         if (files.some(file => /\.(txt|md|docx)$/i.test(file.name))) openDrawer('source');
         void importFiles(files);
       }}>
@@ -856,6 +979,7 @@ function StudioSession(props: StudioSessionProps) {
           <FileText size={14} /><span>{t('studio.scriptTab')}</span>
         </button>
         <button type="button" className="studio-rail-button" data-studio-style-tab title={t('studio.styleTab')} aria-label={t('studio.styleTab')}
+          data-style-fit-active={styleTools.active || undefined}
           aria-expanded={activeDrawer === 'style'} aria-controls={`${studioId}-pane`} onMouseDown={keepComposerFocus} onClick={() => openDrawer('style')}>
           <Palette size={14} /><span>{t('studio.styleTab')}</span>
         </button>
@@ -888,7 +1012,7 @@ function StudioSession(props: StudioSessionProps) {
             <StudioManuscriptPanel source={source} filename={materials.draft?.filename} loading={materials.loading}
               attached={Boolean(attachedSource)} attachSource={() => materials.attachSource(source)}
               canSend={ready && !chat.phase} canPaginate={canPaginate} setSource={materials.setSource} chooseSource={chooseSource}
-              paginate={() => focusPagination()} makePages={() => prepareManualPages(source)} />
+              paginate={() => focusPagination()} editAsScript={() => props.onStageScriptDraft(source)} />
           )}
           <div className="studio-script-panel" data-studio-script-panel hidden={activeDrawer !== 'script'}>
             <div className="studio-actions studio-script-actions">
@@ -901,13 +1025,15 @@ function StudioSession(props: StudioSessionProps) {
               </button>
               {chat.proposal && <button type="button" className="studio-button" data-studio-open-proposal
                 onClick={() => openDrawer('proposal')}>{t('studio.previewPages')}</button>}
-              {canPaginate && Boolean(actualScript.trim()) && <button type="button" className="studio-button"
-                onClick={() => prepareManualPages(actualScript)}>{t('studio.useScript')}</button>}
             </div>
             {props.scriptPanel}
           </div>
           <div hidden={activeDrawer !== 'style'}>
-            <StudioStylePanel assets={assets} style={context.style} references={references} materials={materials} ready={ready}
+            <StudioStylePanel assets={assets} style={context.style} references={references} presetSample={board.preset_style_sample} materials={materials} ready={ready}
+              detachPresetSample={board.preset_style_sample ? () => { applyLocal({ type: 'materials', detachPresetSample: true }, project.last_modified); } : undefined}
+              draftRef={styleDraft}
+              tools={<StudioStyleTools tools={styleTools} assets={assets} style={context.style} references={references} materials={materials}
+                models={models} drawingReady={drawingReady} visible={panelActive && activeDrawer === 'style'} hasStyleDraft={() => Boolean(styleDraft.current?.())} />}
               requestDesign={() => focusPrompt({ kind: 'style' }, t('studio.generateStylePrompt'))}
               usePageArt={canAttachPageArt && currentPage ? () => focusPrompt({ kind: 'style' },
                 t('studio.usePageStylePrompt', { page: describeStudioPage(t, currentPage) })) : undefined}
@@ -922,24 +1048,31 @@ function StudioSession(props: StudioSessionProps) {
           </div>
           <div data-studio-page-panel hidden={activeDrawer !== 'story'}>
             <StudioStoryboardPanel context={context} page={currentPage}
+              artworkFirst={Boolean(currentPage?.hasImage || visibleArtJob)}
               pageSource={currentPage && project.visible_images[currentPage.index]} selectPage={props.selectPage}
               selectRegion={props.onSelectRegion} saveRegion={saveRegion}
-              sceneDraftRef={sceneDraft}
+              sceneDraftRef={sceneDraft} getDraft={getDirectionDraft}
               save={(pageId, field, value, base) => getProps().context().pages.find(page => page.id === pageId)?.[field] === base
                 && applyLocal({ type: 'edit', pageId, [field]: value })}>
-              {page && (page.composed || pageJobs.some(job => job.region) ? page.regions?.filter(region => region.kind === 'image').map(region =>
-                <PageIllustrations key={region.id} assets={assets} page={page} region={region} artwork={region.source}
+              {page && (page.composed || pageJobs.some(job => job.region) ? imageRegions?.map(region =>
+                <PageIllustrations key={`${page.id}/${region.id}`} assets={assets} page={page} region={region} artwork={region.source}
                   {...manualArtworkActions(page.id, page.composed ? region.id : undefined)}
                   jobs={pageJobs.filter(job => job.region?.id === region.id)}
                   queue={queue} ready={drawingReady} busy={regionBusy(region.id)} selectedBaseId={baseJob?.id}
+                  sceneDraftControl={getDirectionDraft(page.id, 'scene', region.id)}
+                  notificationPreview={visibleNotificationPreview?.regionId === region.id ? visibleNotificationPreview : undefined}
+                  onFinishNotificationPreview={finishNotificationPreview}
                   focusFeedback={(base, draft) => choosePageBasis(page, base, region, draft)}
-                  draw={(base, draft) => drawPage(base, region.id, draft)}
+                  draw={(base, draft, autoRefine) => drawPage(base, region.id, draft, autoRefine)}
                   saveScene={(value, base) => saveRegion(page.id, region.id, 'scene', value, base)}
                   selectRegion={() => props.onSelectRegion?.(page.id, region.id)} />)
-              : <PageIllustrations assets={assets} page={page} artwork={artwork} jobs={pageJobs}
+              : <PageIllustrations key={page.id} assets={assets} page={page} artwork={artwork} jobs={pageJobs}
                 {...manualArtworkActions(page.id)}
                 queue={queue} ready={drawingReady} busy={regionBusy()} selectedBaseId={baseJob?.id}
-                focusFeedback={base => choosePageBasis(page, base)} draw={base => drawPage(base)} />)}
+                sceneDraftControl={getDirectionDraft(page.id, 'scene')}
+                notificationPreview={visibleNotificationPreview?.regionId === undefined ? visibleNotificationPreview : undefined}
+                onFinishNotificationPreview={finishNotificationPreview}
+                focusFeedback={base => choosePageBasis(page, base)} draw={(base, draft, autoRefine) => drawPage(base, undefined, draft, autoRefine)} />)}
             </StudioStoryboardPanel>
             <UnavailableIllustrations jobs={unavailableJobs} queue={queue} language={context.language} />
           </div>
@@ -969,9 +1102,13 @@ function StudioSession(props: StudioSessionProps) {
             { error: localizeAppError(chat.archive.loadError || chat.archive.saveError) }) : localizeAppError(chat.archive.migrationWarning)}</span>
           <button type="button" className="studio-button" onClick={() => openDrawer('history')}>{t('studio.history')}</button>
         </div>}
-        {(error || materials.error) && <div className="studio-notice" role="alert">
-          <span>{error || materials.error}</span>
-          <button type="button" className="studio-icon-button" aria-label={t('studio.dismiss')} onClick={() => { setError(''); materials.dismissError(); }}><X size={14} /></button>
+        {(notificationUnavailable || error || materials.error) && <div className="studio-notice" role="alert"
+          data-studio-notification-unavailable={notificationUnavailable || undefined}>
+          <span>{notificationUnavailable ? t('studio.illustrationNotifications.unavailable') : error || materials.error}</span>
+          <button type="button" className="studio-icon-button" aria-label={t('studio.dismiss')} onClick={() => {
+            if (notificationUnavailable) setNotificationUnavailable(false);
+            else { setError(''); materials.dismissError(); }
+          }}><X size={14} /></button>
         </div>}
         {materials.loading && <p className="studio-live-status" role="status">{t('studio.importing')}</p>}
         {props.enabled ? (
@@ -1012,6 +1149,8 @@ function StudioSession(props: StudioSessionProps) {
                   <span aria-hidden="true">{describeStudioPage(t, currentPage)}{currentRegion && <span data-studio-selected-region-context={currentRegion.id}> · {regionLabel(currentRegion, t)}</span>}
                     <span className="studio-context-language"> · {context.language}</span></span>
                 </span>}
+                {feedback?.maxAttempts !== undefined && <AutoRefinementControl mode="reviewed" limit={feedback.maxAttempts}
+                  onLimitChange={maxAttempts => setTarget(current => current?.feedback ? { ...current, feedback: { ...current.feedback, maxAttempts } } : current)} />}
               </div>
               {targetWarning && <div className="studio-target-warning" id={`${studioId}-target-warning`} role="status">
                 <p className="studio-error-text">{targetWarning}</p>

@@ -4,7 +4,7 @@ import type {
 } from './model';
 import { PAGE_LAYOUT_PRESETS } from './model';
 import { getProjectLanguage, getProjectLanguageTags, updateProjectLanguage } from './languages';
-import { getStoryboard, storyPlaceholder } from './storyboard';
+import { getStoryboard, storyboardStyleReferences, storyPlaceholder } from './storyboard';
 import { blankPageSource } from './pageSettings';
 import {
   clearStoryAuthorText, clearStoryRegionText, getStoryPageRole, getStoryTags, parseStoryScript,
@@ -233,6 +233,14 @@ export function getPageComposition(state: ProjectState, pageId: string, language
   return composition;
 }
 
+/** A legacy frame can grow automatically unless an older local box relies on its fixed height. */
+export function canMakeLegacyTextGeometryAutomatic(state: ProjectState, pageId: string, regionId: string): boolean {
+  const stored = state.page_compositions?.[pageId]?.text_regions.find(region => region.id === regionId);
+  if (!stored || stored.auto_height === true) return true;
+  const key = regionTextKey(pageId, regionId);
+  return !getProjectLanguageTags(state).some(language => Boolean(getProjectLanguage(state, language).region_text_overrides?.[key]?.rect));
+}
+
 export function getPageRegionText(state: ProjectState, pageId: string, region: PageTextRegion, language?: string): string {
   const index = pageIndex(state, pageId);
   if (index < 0) return '';
@@ -282,7 +290,7 @@ export function getActiveArtworkSources(state: ProjectState): Set<string> {
 export function getProjectAssetSources(state: ProjectState): Set<string> {
   const storyboard = getStoryboard(state);
   return new Set([
-    ...getActiveArtworkSources(state), ...storyboard.references,
+    ...getActiveArtworkSources(state), ...storyboardStyleReferences(storyboard),
     ...storyboard.characters.flatMap(character => character.reference ? [character.reference] : []),
   ]);
 }
@@ -332,6 +340,7 @@ export function applyPageComposition(state: ProjectState, pageId: string, compos
     image_adjustments: imageAdjustments,
   };
   next.visible_images[index] = pageCompositionSource(composition, pageId, state.visible_images[index]);
+  if (next.storyboard.illustration_continuity) next.storyboard = getStoryboard(next);
   return {
     storyboard: next.storyboard, page_compositions: next.page_compositions, visible_images: next.visible_images,
     image_adjustments: next.image_adjustments, trashed_images: getArtworkTrashAfterChange(state, next),
@@ -668,7 +677,9 @@ export function applyPageRegionEdits(
       }
       if (edit.auto_height !== undefined) {
         region.auto_height = edit.auto_height;
-        delete region.legacy_layout;
+        // Local geometry activates only the selected edition. Other editions
+        // without their own rect still render their saved legacy positions.
+        if (!edit.language_rect) delete region.legacy_layout;
       }
       if (!text) composition.text_regions.push(region);
       next = editTextRegion(next, pageId, index, language, region, edit);

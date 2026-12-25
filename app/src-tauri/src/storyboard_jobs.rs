@@ -55,7 +55,7 @@ impl StoryboardJobs {
         ))
     }
 
-    fn cancel(&self, request_id: &str) {
+    pub(crate) fn cancel(&self, request_id: &str) {
         if let Ok(mut active) = self.active.lock() {
             // Keep the reservation until the original future has stopped.
             if let Some(sender) = active.get_mut(request_id).and_then(Option::take) {

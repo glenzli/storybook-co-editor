@@ -14,7 +14,8 @@ use crate::editor_context::{
     project_editor_context, EditorContextPart, EditorContextRequest, EditorContextScope,
 };
 use crate::editor_tools::{
-    describe_editor_tools, manuscript_chunk, parse_tool_call, tool_specs, EditorHistoryDetail,
+    describe_editor_tools, manuscript_chunk, parse_tool_call, prepare_auto_refine_plan,
+    restyle_attachment_filenames, take_target_scene_edits, tool_specs, EditorHistoryDetail,
     EditorToolCall, ManuscriptSource,
 };
 use crate::project_manager::ProjectManager;
@@ -37,6 +38,7 @@ use crate::storyboard_prompt::{
     compact_replay, initial_editor_context, manuscript_descriptor, EDITOR_INSTRUCTIONS,
 };
 use crate::storybook_editor_bridge::{live_editor_request, EditorRequestKind};
+use crate::style_fit::{execute_style_tool, StyleToolContext, StyleToolResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -95,6 +97,8 @@ struct Exchange {
     style_references: Option<StyleReferencePlan>,
     #[serde(rename = "styleDesign", skip_serializing_if = "Option::is_none")]
     style_design: Option<StyleDesign>,
+    #[serde(rename = "styleProfileApply", skip_serializing_if = "Option::is_none")]
+    style_profile_apply: Option<StyleProfileApply>,
     #[serde(rename = "attachmentFilenames", skip_serializing_if = "Vec::is_empty")]
     attachment_filenames: Vec<String>,
     #[serde(rename = "projectRevision")]
@@ -864,6 +868,7 @@ impl ChatTurn<'_> {
             character_extraction: result.character_extraction.clone(),
             style_references: result.style_references.clone(),
             style_design: result.style_design.clone(),
+            style_profile_apply: result.style_profile_apply.clone(),
             attachment_filenames: attachments.to_vec(),
             revision: revision.to_owned(),
             request_id: request_id.map(str::to_owned),
@@ -940,6 +945,7 @@ struct ChatReply {
     page_feedback: Option<ModelChatPageFeedback>,
     style_references: Option<StyleReferencePlan>,
     style_design: Option<StyleDesign>,
+    style_profile_apply: Option<StyleProfileApply>,
     clarification: Option<ChatClarification>,
     reveal_target: Option<StoryboardChatTarget>,
     #[serde(skip)]
@@ -971,6 +977,12 @@ struct StyleDesign {
     instructions: String,
     references: StyleReferencePlan,
     proposed_style: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StyleProfileApply {
+    profile_id: String,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
@@ -1052,6 +1064,8 @@ pub struct StoryboardChatResult {
     style_references: Option<StyleReferencePlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style_design: Option<StyleDesign>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style_profile_apply: Option<StyleProfileApply>,
     #[serde(flatten)]
     resolution: ChatResolution,
 }
@@ -1432,12 +1446,27 @@ pub(crate) async fn run_structured_turn(
     input: Vec<Value>,
     schema: Value,
 ) -> Result<String, String> {
+    run_structured_turn_with_usage(session, thread_id, model, effort, input, schema)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// A single fresh structured turn, with usage attributed only to that thread.
+pub(crate) async fn run_structured_turn_with_usage(
+    session: &mut CodexSession,
+    thread_id: &str,
+    model: &str,
+    effort: Option<&str>,
+    input: Vec<Value>,
+    schema: Value,
+) -> Result<(String, Option<ChatTokenUsage>), String> {
     session
         .start_storyboard_turn(thread_id, model, effort, input, Some(schema))
         .await?;
     let mut started = false;
     let mut completed = false;
     let mut final_text = None;
+    let mut usage = None;
     while !started || !completed {
         let message = session.next_message().await?;
         session.reject_server_request(&message).await?;
@@ -1452,6 +1481,12 @@ pub(crate) async fn run_structured_turn(
             continue;
         }
         match message.get("method").and_then(Value::as_str) {
+            Some("thread/tokenUsage/updated") => {
+                usage = message
+                    .pointer("/params/tokenUsage/total")
+                    .and_then(ChatTokenUsage::from_codex)
+                    .or(usage);
+            }
             Some("item/started" | "item/completed") => {
                 let item = message
                     .pointer("/params/item")
@@ -1491,7 +1526,9 @@ pub(crate) async fn run_structured_turn(
             _ => (),
         }
     }
-    final_text.ok_or_else(|| INVALID_RESPONSE.to_string())
+    final_text
+        .map(|text| (text, usage))
+        .ok_or_else(|| INVALID_RESPONSE.to_string())
 }
 
 struct EditorTurnContext<'a> {
@@ -1714,6 +1751,7 @@ fn parse_tool_plan(value: Value) -> Result<ChatReply, String> {
         reply.page_feedback.is_some(),
         reply.style_references.is_some(),
         reply.style_design.is_some(),
+        reply.style_profile_apply.is_some(),
         reply.clarification.is_some(),
         reply.reveal_target.is_some(),
     ]
@@ -2606,8 +2644,84 @@ pub(crate) fn review_candidate<'a>(
         })
 }
 
+fn restyle_action(actions: &[Value]) -> Option<&Value> {
+    actions
+        .iter()
+        .find(|action| action.get("restyle").is_some())
+}
+
+fn validate_restyle_plan(actions: &[Value], turn: &EditorTurnContext<'_>) -> Result<(), String> {
+    let Some(action) = restyle_action(actions) else {
+        return Ok(());
+    };
+    if actions.len() != 1 {
+        return Err(invalid_operation("RESTYLE_REQUIRES_OWN_OPERATION"));
+    }
+    if action["type"] != "illustrate"
+        || action["review"] != true
+        || ["candidateId", "scene", "autoRefine"]
+            .iter()
+            .any(|field| action.get(*field).is_some())
+    {
+        return Err(invalid_operation("INVALID_RESTYLE"));
+    }
+    let filenames = restyle_attachment_filenames(&action["restyle"]).map_err(invalid_operation)?;
+    if filenames.iter().any(|filename| {
+        !filename
+            .as_str()
+            .is_some_and(|name| turn.attachments.iter().any(|attached| attached == name))
+    }) {
+        return Err(invalid_operation("RESTYLE_ATTACHMENT_NOT_IN_REQUEST"));
+    }
+    let page = action["pageId"]
+        .as_str()
+        .filter(|page| editable_page(turn.editor, page).is_some())
+        .ok_or_else(|| invalid_operation("RESTYLE_REQUIRES_EXACT_IMAGE_TARGET"))?;
+    let project = turn
+        .project
+        .ok_or_else(|| invalid_operation("REGION_PROJECT_REQUIRED"))?;
+    let region = action
+        .get("regionId")
+        .map(|id| {
+            id.as_str()
+                .ok_or_else(|| invalid_operation("RESTYLE_REQUIRES_EXACT_IMAGE_TARGET"))
+        })
+        .transpose()?;
+    let has_artwork = match (project.requires_page_composition(page), region) {
+        (true, Some(id)) if image_region(turn.editor, page, id).is_some() => project
+            .page_composition(page, turn.editor["language"].as_str())
+            .is_some_and(|composition| {
+                composition.image_regions.iter().any(|region| {
+                    region.id == id && region.source.as_deref().is_some_and(existing_artwork)
+                })
+            }),
+        (false, None) => project_page_ids(project)
+            .iter()
+            .position(|id| id == page)
+            .and_then(|index| project.visible_images.get(index))
+            .is_some_and(|source| existing_artwork(source)),
+        _ => return Err(invalid_operation("RESTYLE_REQUIRES_EXACT_IMAGE_TARGET")),
+    };
+    if !has_artwork {
+        return Err(invalid_operation("RESTYLE_REQUIRES_EXISTING_ARTWORK"));
+    }
+    if action["restyle"]["styleSource"] == "project"
+        && project
+            .storyboard
+            .as_ref()
+            .is_none_or(|board| board.style.trim().is_empty() && board.references.is_empty())
+    {
+        return Err(invalid_operation("ILLUSTRATION_RESTYLE_STYLE_MISSING"));
+    }
+    Ok(())
+}
+
+fn existing_artwork(source: &str) -> bool {
+    !source.is_empty() && !source.starts_with("blank://")
+}
+
 fn validate_actions(
-    actions: &mut [Value],
+    actions: &mut Vec<Value>,
     turn: &EditorTurnContext<'_>,
 ) -> Result<Option<StoryboardChatTarget>, String> {
     if serde_json::to_string(actions).map_or(true, |encoded| {
@@ -2615,6 +2729,8 @@ fn validate_actions(
     }) {
         return Err(INVALID_RESPONSE.to_string());
     }
+    validate_restyle_plan(actions, turn)?;
+    prepare_auto_refine_plan(actions).map_err(invalid_operation)?;
     let projection = project_composition_plan(actions, turn)?;
     let projected = projection.as_ref().or(turn.project);
     let language = turn.editor["language"].as_str();
@@ -2823,6 +2939,8 @@ fn validate_actions(
                             == 4 + usize::from(candidate.is_some())
                                 + usize::from(region_id.is_some())
                                 + usize::from(action.get("scene").is_some())
+                                + usize::from(action.get("autoRefine").is_some())
+                                + usize::from(action.get("restyle").is_some())
                     })
                     && action.get("scene").is_none_or(|scene| {
                         region_id.is_some() && scene.as_str().is_some_and(valid_refined_scene)
@@ -3050,6 +3168,11 @@ fn resolve_model_reply(
         reply.resolution.target = Some(validate_character_extraction(extraction, turn, inspected)?);
     } else if let Some(design) = &reply.style_design {
         if !validate_style_design(design, turn) {
+            return Err(INVALID_RESPONSE.to_string());
+        }
+        reply.resolution.target = Some(StoryboardChatTarget::Style);
+    } else if let Some(profile) = &reply.style_profile_apply {
+        if !turn.allows_target(&StoryboardChatTarget::Style) || !valid_id(&profile.profile_id, 96) {
             return Err(INVALID_RESPONSE.to_string());
         }
         reply.resolution.target = Some(StoryboardChatTarget::Style);
@@ -3387,10 +3510,33 @@ fn merge_tool_plan(prior: Option<&Value>, next: Value) -> Result<Value, String> 
     Ok(merged)
 }
 
+fn discard_scene_after_failed_auto_refine(
+    prior: &mut Value,
+    page: &str,
+    region: Option<&str>,
+) -> bool {
+    let Some(actions) = prior["actions"].as_array_mut() else {
+        return false;
+    };
+    if actions.iter().any(|action| {
+        action["type"] == "illustrate"
+            && action["pageId"] == page
+            && action["regionId"].as_str() == region
+            && action.get("autoRefine").is_some()
+    }) {
+        // A rejected repeat must not modify a candidate already staged for review.
+        return false;
+    }
+    let page_scene = take_target_scene_edits(actions, page, None);
+    let region_scene = region.and_then(|id| take_target_scene_edits(actions, page, Some(id)));
+    page_scene.is_some() || region_scene.is_some()
+}
+
 struct EditorToolTurn<'a> {
     app: &'a AppHandle,
     workspace: &'a Path,
     turn: &'a EditorTurnContext<'a>,
+    current_codex_model: Option<(&'a str, Option<&'a str>)>,
     attached_source: Option<&'a str>,
     stored_source_available: bool,
     stored_source: Option<String>,
@@ -3647,7 +3793,59 @@ impl EditorToolTurn<'_> {
         Ok(Some(input))
     }
 
+    fn discard_staged_changes_for_restyle(&mut self) -> bool {
+        if self.staged.as_ref().is_none_or(|prior| {
+            prior["actions"]
+                .as_array()
+                .and_then(|actions| restyle_action(actions))
+                .is_some()
+        }) {
+            return false;
+        }
+        // Restyle is a single candidate operation. Do not commit earlier edits
+        // on their own when the model attempted to include them in this restyle.
+        self.staged = None;
+        self.resolved = None;
+        true
+    }
+
     fn stage(&mut self, plan: Value) -> Result<Vec<Value>, String> {
+        if plan["actions"]
+            .as_array()
+            .and_then(|actions| restyle_action(actions))
+            .is_some()
+            && self.discard_staged_changes_for_restyle()
+        {
+            return Err(invalid_operation(
+                "RESTYLE_REQUIRES_OWN_OPERATION|PRIOR_CHANGES_NOT_STAGED",
+            ));
+        }
+        let destination = plan["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|action| action["type"] == "illustrate" && action.get("autoRefine").is_some())
+            .and_then(|action| {
+                Some((
+                    action["pageId"].as_str()?.to_owned(),
+                    action["regionId"].as_str().map(str::to_owned),
+                ))
+            });
+        let result = self.stage_plan(plan);
+        if let (Err(error), Some((page, region))) = (&result, destination) {
+            if let Some(prior) = self.staged.clone().and_then(|mut prior| {
+                discard_scene_after_failed_auto_refine(&mut prior, &page, region.as_deref())
+                    .then_some(prior)
+            }) {
+                self.resolved = resolve_sparse_plan(prior.clone(), self.turn, &self.evidence).ok();
+                self.staged = self.resolved.as_ref().map(|_| prior);
+                return Err(format!("{error}|TARGET_SCENE_NOT_STAGED"));
+            }
+        }
+        result
+    }
+
+    fn stage_plan(&mut self, plan: Value) -> Result<Vec<Value>, String> {
         let requested_question = plan
             .get("clarification")
             .is_some_and(|question| !question.is_null());
@@ -3715,7 +3913,13 @@ impl EditorToolTurn<'_> {
             self.staged = None;
             self.resolved = None;
         }
-        match parse_tool_call(&call.name, &call.arguments)? {
+        let parsed = parse_tool_call(&call.name, &call.arguments);
+        if let Err(error) = &parsed {
+            if call.name == "restyle_illustration" && self.discard_staged_changes_for_restyle() {
+                return Err(format!("{error}|PRIOR_CHANGES_NOT_STAGED"));
+            }
+        }
+        match parsed? {
             EditorToolCall::Context(request) => {
                 let request = context_request_for_target(request, self.turn.target);
                 let mut context = project_editor_context(self.turn.editor, &request)?;
@@ -3769,6 +3973,29 @@ impl EditorToolTurn<'_> {
                 Ok(vec![tool_text(&response)])
             }
             EditorToolCall::Plan(plan) => self.stage(plan),
+            EditorToolCall::Style(operation) => {
+                if self.question_requested && !crate::editor_tools::is_read_tool(&call.name) {
+                    return Err(invalid_operation("AWAITING_USER_CLARIFICATION"));
+                }
+                // Fitting and library saves are independent native operations. Adoption
+                // is staged with the same post-turn CAS as other project mutations.
+                let outcome = execute_style_tool(
+                    self.app,
+                    StyleToolContext {
+                        workspace_id: self.workspace_id()?,
+                        revision: self.revision()?,
+                        language: self.language()?,
+                        attachments: self.turn.attachments,
+                        current_codex_model: self.current_codex_model,
+                    },
+                    operation,
+                )
+                .await?;
+                match outcome {
+                    StyleToolResult::Receipt(receipt) => Ok(vec![tool_text(&receipt)]),
+                    StyleToolResult::DeferredPlan(plan) => self.stage(plan),
+                }
+            }
         }
     }
 
@@ -3821,6 +4048,7 @@ async fn run_chat(
         app,
         workspace,
         turn,
+        current_codex_model: (provider == ChatProvider::Codex).then_some((model, effort)),
         attached_source: source,
         stored_source_available,
         stored_source: None,
@@ -3889,6 +4117,7 @@ fn result_contract(
         character_design: result.character_design,
         style_references: result.style_references,
         style_design: result.style_design,
+        style_profile_apply: result.style_profile_apply,
         resolution: result.resolution,
     }
 }
@@ -4396,6 +4625,180 @@ mod tests {
     }
 
     #[test]
+    fn restyle_stages_existing_legacy_art_and_exact_region_with_transport_parity() {
+        let (mut state, mut context) = composition_book();
+        let board = state.storyboard.as_mut().unwrap();
+        board.style = "Paper cut shapes".into();
+        board.scenes.insert("p1".into(), "Original scene".into());
+        let legacy = native_tool_plan(
+            "restyle_illustration",
+            json!({"pageId":"p1","styleSource":"project"}),
+        );
+        let mut turn = scope(&context);
+        turn.project = Some(&state);
+        let reply = resolve_sparse_plan(legacy.clone(), &turn, &ImageEvidence::default()).unwrap();
+        assert_eq!(reply.resolution.target, Some(page("p1")));
+        assert_eq!(
+            reply.actions,
+            legacy["actions"].as_array().unwrap().as_slice()
+        );
+        assert!(staged_region_facts(&reply.actions, &turn)
+            .unwrap()
+            .is_empty());
+        assert_eq!(state.visible_images[1], "original.png");
+        assert_eq!(
+            state.storyboard.as_ref().unwrap().scenes["p1"],
+            "Original scene"
+        );
+        assert_eq!(
+            resolve_tool_plan_for_mcp(legacy.clone(), &context, &[], &[], &[], false, &state)
+                .unwrap()["actions"],
+            json!(reply.actions)
+        );
+        let wrong_pin = page("p2");
+        turn.target = Some(&wrong_pin);
+        assert!(resolve_sparse_plan(legacy.clone(), &turn, &ImageEvidence::default()).is_err());
+
+        state
+            .set_page_layout("p1", PageLayoutPreset::Columns)
+            .unwrap();
+        annotate_editor_page_facts(&state, &mut context).unwrap();
+        let mut turn = scope(&context);
+        turn.project = Some(&state);
+        let attachments: Vec<String> = ['a', 'b']
+            .map(|part| format!("style-ref-{}.png", part.to_string().repeat(64)))
+            .to_vec();
+        turn.attachments = &attachments;
+        assert!(
+            resolve_sparse_plan(legacy, &turn, &ImageEvidence::default())
+                .err()
+                .unwrap()
+                .contains("RESTYLE_REQUIRES_EXACT_IMAGE_TARGET")
+        );
+        let exact = native_tool_plan(
+            "restyle_illustration",
+            json!({"pageId":"p1","regionId":"image-1",
+            "styleSource":"attachments","styleAttachmentFilenames":[attachments[1]]}),
+        );
+        let reply = resolve_sparse_plan(exact.clone(), &turn, &ImageEvidence::default()).unwrap();
+        assert_eq!(
+            reply.resolution.target,
+            Some(StoryboardChatTarget::Region {
+                page_id: "p1".to_owned(),
+                id: "image-1".to_owned(),
+            })
+        );
+        assert_eq!(
+            reply.actions[0]["restyle"]["styleAttachmentFilenames"],
+            json!([attachments[1]])
+        );
+        assert_eq!(
+            resolve_tool_plan_for_mcp(
+                exact.clone(),
+                &context,
+                &[],
+                &[],
+                &attachments,
+                false,
+                &state
+            )
+            .unwrap()["actions"],
+            json!(reply.actions)
+        );
+        // A valid workspace-shaped filename or a page read does not authorize a style input.
+        assert!(resolve_tool_plan_for_mcp(
+            exact.clone(),
+            &context,
+            &["p1".into()],
+            &[],
+            &attachments[..1],
+            false,
+            &state
+        )
+        .unwrap_err()
+        .contains("RESTYLE_ATTACHMENT_NOT_IN_REQUEST"));
+        let mut empty_region = exact;
+        empty_region["actions"][0]["regionId"] = json!("image-2");
+        assert!(
+            resolve_sparse_plan(empty_region, &turn, &ImageEvidence::default())
+                .err()
+                .unwrap()
+                .contains("RESTYLE_REQUIRES_EXISTING_ARTWORK")
+        );
+    }
+
+    #[test]
+    fn restyle_rejects_blank_pages_and_multi_operation_or_candidate_plans() {
+        let (state, context) = composition_book();
+        let mut turn = scope(&context);
+        turn.project = Some(&state);
+        let restyle = native_tool_plan(
+            "restyle_illustration",
+            json!({"pageId":"p1","styleSource":"project"}),
+        );
+        let mut blank = restyle.clone();
+        blank["actions"][0]["pageId"] = json!("p2");
+        assert!(resolve_sparse_plan(blank, &turn, &ImageEvidence::default())
+            .err()
+            .unwrap()
+            .contains("RESTYLE_REQUIRES_EXISTING_ARTWORK"));
+        for action in [
+            json!({"type":"edit","pageId":"p1","scene":"Early scene mutation"}),
+            json!({"type":"edit","pageId":"p1","clearContent":"artwork"}),
+            json!({"type":"illustrate","pageId":"p1","instructions":"A different drawing","review":true}),
+            json!({"type":"style","style":"Early project style mutation"}),
+        ] {
+            let prior = json!({"actions":[action]});
+            let merged = merge_tool_plan(Some(&prior), restyle.clone()).unwrap();
+            assert!(
+                resolve_sparse_plan(merged, &turn, &ImageEvidence::default())
+                    .err()
+                    .unwrap()
+                    .contains("RESTYLE_REQUIRES_OWN_OPERATION")
+            );
+        }
+        for (field, value) in [
+            ("review", json!(false)),
+            ("candidateId", json!("old-candidate")),
+            ("scene", json!("Early change")),
+            ("autoRefine", json!({"maxAttempts":3})),
+        ] {
+            let mut forged = restyle.clone();
+            forged["actions"][0][field] = value;
+            assert!(
+                resolve_sparse_plan(forged, &turn, &ImageEvidence::default())
+                    .err()
+                    .unwrap()
+                    .contains("INVALID_RESTYLE")
+            );
+        }
+    }
+
+    #[test]
+    fn restyle_project_style_requires_an_actual_direction_or_saved_reference() {
+        let (mut state, context) = composition_book();
+        state.storyboard.as_mut().unwrap().style = " \t".into();
+        let plan = native_tool_plan(
+            "restyle_illustration",
+            json!({"pageId":"p1","styleSource":"project"}),
+        );
+        assert!(
+            resolve_tool_plan_for_mcp(plan.clone(), &context, &[], &[], &[], false, &state)
+                .unwrap_err()
+                .contains("ILLUSTRATION_RESTYLE_STYLE_MISSING")
+        );
+
+        let reference = format!("style-ref-{}.png", "b".repeat(64));
+        state
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .references
+            .push(reference);
+        assert!(resolve_tool_plan_for_mcp(plan, &context, &[], &[], &[], false, &state).is_ok());
+    }
+
+    #[test]
     fn staged_single_layout_uses_exact_survivor_merges_caption_and_rejects_retired_targets() {
         let (mut state, mut context) = composition_book();
         state
@@ -4817,6 +5220,122 @@ mod tests {
     }
 
     #[test]
+    fn auto_refine_stages_a_previous_tool_call_scene_with_one_candidate_for_chat_and_mcp() {
+        let (state, context) = composition_book();
+        let mut turn = scope(&context);
+        turn.project = Some(&state);
+        let layout = native_tool_plan("set_page_layout", json!({"pageId":"p1","preset":"columns"}));
+        let changes = native_tool_plan(
+            "edit_page_regions",
+            json!({"pageId":"p1","edits":[
+                {"id":"image-2","kind":"image","action":"update","scene":"A new lantern scene.","fit":"contain"},
+                {"id":"text-2","kind":"text","action":"update","text":"A revised caption."}
+            ]}),
+        );
+        let prior = merge_tool_plan(Some(&layout), changes).unwrap();
+        let baseline =
+            resolve_sparse_plan(prior.clone(), &turn, &ImageEvidence::default()).unwrap();
+        assert_eq!(
+            baseline.actions[1]["edits"][0]["scene"],
+            "A new lantern scene."
+        );
+
+        let request = json!({"pageId":"p1","regionId":"image-2",
+            "instructions":"Draw, check and refine this scene.","autoRefine":{"maxAttempts":3}});
+        let staged = merge_tool_plan(
+            Some(&prior),
+            native_tool_plan("generate_region", request.clone()),
+        )
+        .unwrap();
+        let reply = resolve_sparse_plan(staged.clone(), &turn, &ImageEvidence::default()).unwrap();
+        let drawing = &reply.actions[2];
+        assert_eq!(drawing["autoRefine"], json!({"maxAttempts":3}));
+        assert_eq!(drawing["review"], true);
+        assert_eq!(drawing["scene"], "A new lantern scene.");
+        assert!(reply.actions[1]["edits"][0].get("scene").is_none());
+        assert_eq!(reply.actions[1]["edits"][0]["fit"], "contain");
+        assert_eq!(reply.actions[1]["edits"][1]["text"], "A revised caption.");
+        let facts = staged_region_facts(&reply.actions, &turn).unwrap();
+        let projected = facts[0]["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|region| region["id"] == "image-2")
+            .unwrap();
+        assert_ne!(projected["scene"], drawing["scene"]);
+        let mcp = resolve_tool_plan_for_mcp(staged.clone(), &context, &[], &[], &[], false, &state)
+            .unwrap();
+        assert_eq!(mcp["actions"], json!(reply.actions));
+
+        let mut explicit = request;
+        explicit["scene"] = json!("Use the exact generated scene instead.");
+        let explicit =
+            merge_tool_plan(Some(&prior), native_tool_plan("generate_region", explicit)).unwrap();
+        let explicit = resolve_sparse_plan(explicit, &turn, &ImageEvidence::default()).unwrap();
+        assert_eq!(
+            explicit.actions[2]["scene"],
+            "Use the exact generated scene instead."
+        );
+        assert!(explicit.actions[1]["edits"][0].get("scene").is_none());
+
+        let other = native_tool_plan(
+            "generate_region",
+            json!({"pageId":"p1","regionId":"image-1","instructions":"Draw a forest."}),
+        );
+        let mixed = merge_tool_plan(Some(&staged), other).unwrap();
+        assert!(resolve_sparse_plan(mixed, &turn, &ImageEvidence::default())
+            .err()
+            .unwrap()
+            .contains("AUTO_REFINE_REQUIRES_SINGLE_TARGET"));
+    }
+
+    #[test]
+    fn rejected_auto_refine_discards_prior_target_scene_only() {
+        let mut prior = json!({"actions":[
+            {"type":"edit","pageId":"p1","scene":"Ambiguous page scene.","text":"Keep this caption."},
+            {"type":"regions","pageId":"p1","edits":[
+                {"id":"image-1","kind":"image","action":"update","scene":"Independent region."},
+                {"id":"image-2","kind":"image","action":"update","scene":"Target region.","fit":"contain"}
+            ]},
+            {"type":"edit","pageId":"p2","scene":"Independent page."}
+        ]});
+        let (state, context) = composition_book();
+        let draw = native_tool_plan(
+            "generate_region",
+            json!({"pageId":"p1","regionId":"image-2",
+            "autoRefine":{"maxAttempts":3}}),
+        );
+        let rejected = merge_tool_plan(Some(&prior), draw).unwrap();
+        assert!(
+            resolve_tool_plan_for_mcp(rejected, &context, &[], &[], &[], false, &state)
+                .unwrap_err()
+                .contains("AUTO_REFINE_SCENE_MUST_BE_ON_GENERATE_REGION")
+        );
+
+        assert!(discard_scene_after_failed_auto_refine(
+            &mut prior,
+            "p1",
+            Some("image-2")
+        ));
+        assert_eq!(
+            prior["actions"][0],
+            json!({"type":"edit","pageId":"p1","text":"Keep this caption."})
+        );
+        assert_eq!(
+            prior["actions"][1]["edits"][0]["scene"],
+            "Independent region."
+        );
+        assert!(prior["actions"][1]["edits"][1].get("scene").is_none());
+        assert_eq!(prior["actions"][1]["edits"][1]["fit"], "contain");
+        assert_eq!(prior["actions"][2]["scene"], "Independent page.");
+        assert!(!discard_scene_after_failed_auto_refine(
+            &mut prior,
+            "p1",
+            Some("image-2")
+        ));
+    }
+
+    #[test]
     fn native_turn_stages_layout_edits_navigation_and_two_drawings_using_projected_region_ids() {
         let (state, context) = composition_book();
         assert!(!state.requires_page_composition("p1"));
@@ -5082,6 +5601,7 @@ mod tests {
             "describe_editor_tools",
             "edit_pages",
             "generate_page",
+            "restyle_illustration",
             "generate_character",
             "extract_characters",
             "generate_style",

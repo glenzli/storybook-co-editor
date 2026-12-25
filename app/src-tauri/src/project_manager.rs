@@ -190,6 +190,7 @@ pub async fn save_project(
     // forked or its deferred migration recorded. A failed archive write never
     // changes the existing binding or releases the current project's lease.
     conversation_store::project_saved(&app, &manager, &workspace_id, &canonical_path);
+    crate::style_fit::project_saved(&app, &workspace_id, &canonical_path);
     if let Some(replacement) = replacement {
         *file = Some(replacement);
     }

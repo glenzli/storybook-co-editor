@@ -1,6 +1,6 @@
 import { createWorkspaceAssets } from '../../project/instance';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { clearPageArtwork, insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
+import { clearPageArtwork, deletePage, insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
 import { applyPageRegionEdits, getPageComposition } from '../../project/pageComposition';
@@ -8,7 +8,7 @@ import type { StudioDockProps } from '../../storyboard/contract';
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
 import { getStudioImageRegion } from '../../storyboard/contract';
-import { useIllustrationQueue } from './useIllustrationQueue';
+import { illustrationJobForResult, useIllustrationQueue } from './useIllustrationQueue';
 
 // Drive the real hook's callbacks and effects in a deterministic order, without a DOM.
 const hooks = vi.hoisted(() => {
@@ -55,11 +55,13 @@ const hooks = vi.hoisted(() => {
   };
 });
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
+const notifications = vi.hoisted(() => ({ notifyIllustrationReady: vi.fn() }));
 vi.mock('react', async importOriginal => ({
   ...await importOriginal<typeof import('react')>(), useState: hooks.useState, useRef: hooks.useRef,
   useCallback: hooks.useCallback, useEffect: hooks.useEffect,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: transport.invoke }));
+vi.mock('./illustrationNotifications', () => notifications);
 vi.mock('../../i18n', () => ({ localizeAppError: String }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
@@ -70,6 +72,13 @@ const candidateA = `codex-${'a'.repeat(64)}.png`;
 const candidateB = `codex-${'b'.repeat(64)}.png`;
 const candidateC = `codex-${'d'.repeat(64)}.png`;
 const attached = `style-ref-${'c'.repeat(64)}.png`;
+const keptDetail = { id: 'check-1', requirement: 'Keep the lantern shape.', required: true, dimension: 'structure' } as const;
+const continuityChecklist = [keptDetail];
+const continuityPlan = (scene = originalScene) => ({ checks: continuityChecklist, continuityPlan: { scene, baselinePassedIds: [] } });
+const passingContinuity = { checks: [{ id: keptDetail.id, dimension: keptDetail.dimension, status: 'pass', observation: 'The lantern matches.' }] };
+const mockContinuousResult = (filename: string, scene = originalScene) => transport.invoke
+  .mockResolvedValueOnce(continuityPlan(scene)).mockResolvedValueOnce({ filename, scene })
+  .mockResolvedValueOnce({ ...passingContinuity, adoptableScene: scene });
 
 function setup(artwork = true, scene = originalScene, text = 'A small light.') {
   let project = applyStudioBatch({
@@ -83,6 +92,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
   if (artwork) project = applyStudioBatch(project, 'en-US', [{ type: 'artwork', pageId, filename: 'approved.png' }]).state;
   let revision = 0;
   let language = 'en-US';
+  let connected = true;
   let selectedModel = selection;
   const snapshot = () => ({ workspace_id: workspaceId, state: project });
   const context = () => buildStudioContext(snapshot(), language, pageId);
@@ -109,7 +119,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     undo: vi.fn(), canUndo: false, registerStudioTools: vi.fn(),
   });
   function QueueSession() {
-    return useIllustrationQueue(getProps, selectedModel, true, { project, context: context() });
+    return useIllustrationQueue(getProps, selectedModel, connected, { project, context: context() });
   }
   const render = () => {
     hooks.begin();
@@ -118,7 +128,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     return result;
   };
   return { render, pageId, otherPageId, getProject: () => project, context, update, apply, prepareGeneration,
-    chooseModel: (next: typeof selection) => { selectedModel = next; },
+    chooseModel: (next: typeof selection) => { selectedModel = next; }, connect: (value: boolean) => { connected = value; },
     switchLanguage: (next: string) => { language = next; } };
 }
 
@@ -134,6 +144,7 @@ async function waitForJob(render: () => ReturnType<typeof useIllustrationQueue>,
 afterEach(() => {
   hooks.reset();
   transport.invoke.mockReset();
+  notifications.notifyIllustrationReady.mockReset();
 });
 
 describe('illustration queue recovery from a changed current page', () => {
@@ -146,17 +157,17 @@ describe('illustration queue recovery from a changed current page', () => {
     ] }], context().lastModified);
     const firstRegion = getStudioImageRegion(context(), pageId, 'image-1')!;
     const secondRegion = getStudioImageRegion(context(), pageId, 'image-2')!;
-    transport.invoke.mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce({ filename: candidateB });
+    mockContinuousResult(candidateA, 'A new lantern.').mockResolvedValueOnce({ filename: candidateB });
     const prepared = render().prepareRequests([
       { type: 'illustrate', pageId, regionId: firstRegion.id, instructions: 'Change the lantern', scene: 'A new lantern.', review: true },
       { type: 'illustrate', pageId, regionId: secondRegion.id, instructions: 'Paint the moon', scene: 'A bright moon.', review: true },
     ], selection);
     expect(prepared?.()).toBe(2);
     const completed = await waitForJob(render, live => live.jobs.filter(job => job.status === 'review').length === 2);
-    expect(transport.invoke.mock.calls.slice(0, 2)).toEqual([
-      ['storyboard_illustrate', expect.objectContaining({ pageId, sourceImage: 'approved.png',
+    expect(transport.invoke.mock.calls.filter(([command]) => command !== 'storyboard_check_illustration')).toEqual([
+      ['storyboard_refine_page', { request: expect.objectContaining({ pageId, sourceImage: 'approved.png',
         regionTarget: { pageId, regionId: 'image-1', source: 'approved.png', rect: firstRegion.rect, scene: 'A blue lantern.' },
-        width: Math.round(640 * firstRegion.rect.width), height: Math.round(480 * firstRegion.rect.height) })],
+        width: Math.round(640 * firstRegion.rect.width), height: Math.round(480 * firstRegion.rect.height) }) }],
       ['storyboard_illustrate', expect.objectContaining({ pageId, sourceImage: undefined,
         regionTarget: { pageId, regionId: 'image-2', source: undefined, rect: secondRegion.rect, scene: 'A silver moon.' },
         references: expect.arrayContaining(['approved.png']),
@@ -164,8 +175,11 @@ describe('illustration queue recovery from a changed current page', () => {
     ]);
     const first = completed.jobs.find(job => job.region?.id === 'image-1')!;
     const second = completed.jobs.find(job => job.region?.id === 'image-2')!;
+    expect(notifications.notifyIllustrationReady.mock.calls.map(([, notice]) => [notice.jobId, notice.region?.id, notice.status]))
+      .toEqual([[first.id, 'image-1', 'review'], [second.id, 'image-2', 'review']]);
     transport.invoke.mockResolvedValueOnce(candidateA);
     await completed.accept(first);
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(2);
     const afterFirst = render();
     expect(afterFirst.getReviewCandidate(pageId, second.id, second.region!.id)?.candidate).toBe(candidateB);
     expect(getPageComposition(getProject(), pageId)?.image_regions).toMatchObject([
@@ -173,12 +187,12 @@ describe('illustration queue recovery from a changed current page', () => {
       { id: 'image-2', scene: 'A silver moon.' },
     ]);
 
-    transport.invoke.mockResolvedValueOnce({ filename: candidateC, scene: 'A pale crescent.' });
+    mockContinuousResult(candidateC, 'A pale crescent.');
     expect(afterFirst.refine(pageId, 'Make it a crescent.', second, 'A pale crescent.', undefined, { regionId: 'image-2' })).toBe(true);
     const refined = await waitForJob(render, live => live.jobs.some(job => job.candidate === candidateC));
-    expect(transport.invoke.mock.lastCall).toEqual(['storyboard_refine_page', { request: expect.objectContaining({
+    expect(transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_refine_page')[1]).toEqual(['storyboard_refine_page', { request: expect.objectContaining({
       pageId, regionTarget: expect.objectContaining({ regionId: 'image-2', source: undefined, scene: 'A silver moon.' }),
-      sourceImage: undefined, candidateImage: candidateB, scene: 'A bright moon.', preparedScene: 'A pale crescent.',
+      sourceImage: undefined, candidateImage: candidateB, scene: 'A pale crescent.', preparedScene: 'A pale crescent.',
     }) }]);
     transport.invoke.mockResolvedValueOnce(candidateC);
     await refined.accept(refined.jobs.find(job => job.candidate === candidateC)!);
@@ -191,7 +205,7 @@ describe('illustration queue recovery from a changed current page', () => {
   });
 
   it('retains a candidate after region movement or other text edits, then rebases after a changed aspect and refuses a removed region', async () => {
-    const { render, pageId, context, getProject, apply } = setup();
+    const { render, pageId, context, getProject, apply } = setup(false);
     apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
     const regionId = 'image-1';
     transport.invoke.mockResolvedValueOnce({ filename: candidateA, scene: originalScene });
@@ -225,7 +239,8 @@ describe('illustration queue recovery from a changed current page', () => {
   });
   it('fails an invalid queued target individually, completes the next page, and retries the original ID using its moved page context', async () => {
     const { render, pageId, otherPageId, getProject, context, update, apply } = setup();
-    transport.invoke.mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce({ filename: candidateB });
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA });
+    mockContinuousResult(candidateB, 'Current direction');
     const queue = render();
     expect(queue.enqueue([
       { type: 'illustrate', pageId, instructions: 'Keep the light blue', proposedScene: 'Old proposed scene', attachments: [attached], review: true },
@@ -246,44 +261,42 @@ describe('illustration queue recovery from a changed current page', () => {
     const completed = await waitForJob(render, live => live.jobs.some(job => job.id === request.id && job.status === 'review'));
     expect(completed.paused).toBe(false);
     expect(completed.jobs.find(job => job.id === request.id)?.page.index).toBe(context().pages.find(page => page.id === pageId)?.index);
-    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_illustrate', expect.objectContaining({
-      sourceImage: 'approved.png', attachments: [attached],
-      instructions: expect.stringContaining('Current direction'),
-    })]);
-    expect(transport.invoke.mock.calls[1][1].instructions).toContain('Current caption');
-    expect(transport.invoke.mock.calls[1][1].instructions).toContain('Keep the light blue');
-    expect(transport.invoke.mock.calls[1][1].instructions).not.toContain('Old proposed scene');
+    expect(transport.invoke.mock.calls[1][1].request).toMatchObject({ scene: 'Current direction', caption: 'Current caption',
+      instructions: 'Keep the light blue', referenceImages: [attached] });
+    expect(transport.invoke.mock.calls[2]).toEqual(['storyboard_refine_page', { request: expect.objectContaining({
+      sourceImage: 'approved.png', attachments: [attached], preparedScene: 'Current direction',
+    }) }]);
     expect(apply).not.toHaveBeenCalled();
   });
 
   it('retries an expired candidate refinement after a service failure, preserving feedback and attachments and resuming the queue', async () => {
     const { render, pageId, context, apply } = setup();
-    transport.invoke.mockResolvedValueOnce({ filename: candidateA, scene: originalScene });
+    mockContinuousResult(candidateA);
     expect(render().refine(pageId, '')).toBe(true);
     const first = await waitForJob(render, live => live.jobs.some(job => job.status === 'review'));
     const base = first.jobs[0];
-    transport.invoke.mockRejectedValueOnce('CODEX_MODEL_INVALID');
-    expect(first.refine(pageId, 'Make the lantern blue', base, 'Previously planned scene', [attached])).toBe(true);
+    transport.invoke.mockResolvedValueOnce(continuityPlan('Previously planned scene')).mockRejectedValueOnce('CODEX_MODEL_INVALID');
+    expect(first.refine(pageId, 'Make the lantern blue', base, 'Previously planned scene', [attached], { autoRefine: { maxAttempts: 5 } })).toBe(true);
     const failed = await waitForJob(render, live => live.jobs.some(job => job.status === 'failed'));
     expect(failed.paused).toBe(true);
     expect(failed.pausedForService).toBe(true);
     const request = failed.jobs.find(job => job.status === 'failed')!;
-    expect(transport.invoke.mock.calls[1][1]).toMatchObject({ request: { candidateImage: candidateA } });
+    expect(transport.invoke.mock.calls[4][1]).toMatchObject({ request: { candidateImage: candidateA } });
 
     apply([{ type: 'artwork', pageId, filename: 'new-approval.png' }, { type: 'edit', pageId, scene: 'Now by the sea' }], context().lastModified);
     apply.mockClear();
     const stale = render();
     expect(stale.getReviewCandidate(pageId, base.id)).toBeUndefined();
-    transport.invoke.mockResolvedValueOnce({ filename: candidateB, scene: 'Blue lantern by the sea' });
+    mockContinuousResult(candidateB, 'Blue lantern by the sea');
     stale.retry(request);
     const completed = await waitForJob(render, live => live.jobs.some(job => job.id === request.id && job.status === 'review'));
     expect(completed.paused).toBe(false);
     expect(completed.pausedForService).toBe(false);
-    expect(transport.invoke.mock.calls[2]).toEqual(['storyboard_refine_page', { request: expect.objectContaining({
+    expect(transport.invoke.mock.calls[6]).toEqual(['storyboard_refine_page', { request: expect.objectContaining({
       sourceImage: 'new-approval.png', candidateImage: undefined, attachments: [attached],
-      feedback: 'Make the lantern blue', scene: 'Now by the sea',
+      feedback: 'Make the lantern blue', scene: 'Now by the sea', preparedScene: 'Blue lantern by the sea',
     }) }]);
-    expect(transport.invoke.mock.calls[2][1].request).not.toHaveProperty('preparedScene');
+    expect(completed.jobs.find(job => job.id === request.id)?.continuity?.maxAttempts).toBe(5);
     expect(completed.getPendingJobs().map(job => job.id)).toEqual([request.id]);
     expect(apply).not.toHaveBeenCalled();
   });
@@ -321,37 +334,38 @@ describe('illustration queue recovery from a changed current page', () => {
     expect(refreshed.getReviewCandidate(pageId, expired.id)).toBeUndefined();
     transport.invoke.mockResolvedValueOnce(candidateB);
     await refreshed.accept(current);
-    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, scene: 'Forest from blank' },
-      { type: 'artwork', pageId, filename: candidateB }], expect.any(String));
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidateB }], expect.any(String));
     expect(getProject().visible_images[index]).toBe(candidateB);
+    expect(context().pages[index].scene).toBe('');
   });
 
   it.each(['page', 'region'] as const)('never adopts an in-flight old %s candidate after its artwork is cleared', async target => {
     const { render, pageId, getProject, context, update, apply } = setup();
     const regionId = target === 'region' ? 'image-1' : undefined;
     if (regionId) apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
-    let resolveDrawing!: (value: { filename: string }) => void;
-    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { resolveDrawing = resolve; }));
+    let resolveDrawing!: (value: { filename: string; scene: string }) => void;
+    transport.invoke.mockResolvedValueOnce(continuityPlan()).mockImplementationOnce(() => new Promise(resolve => { resolveDrawing = resolve; }));
     const request = { type: 'illustrate' as const, pageId, ...(regionId && { regionId }), instructions: 'Refine the old artwork', review: true };
     expect(render().prepareRequests([request], selection)?.()).toBe(1);
-    await waitForJob(render, live => live.jobs.some(job => job.status === 'drawing') && transport.invoke.mock.calls.length === 1);
+    await waitForJob(render, live => live.jobs.some(job => job.status === 'drawing') && transport.invoke.mock.calls.length === 2);
     const index = getProject().storyboard!.page_ids.indexOf(pageId);
     update(regionId ? applyPageRegionEdits(getProject(), pageId, 'en-US', [{ id: regionId, kind: 'image', action: 'update', clear_artwork: true }])
       : clearPageArtwork(getProject(), index));
-    resolveDrawing({ filename: candidateA });
-    const stale = await waitForJob(render, live => live.jobs.some(job => job.stale));
-    const old = stale.jobs.find(job => job.stale)!;
+    resolveDrawing({ filename: candidateA, scene: originalScene });
+    const stale = await waitForJob(render, live => live.jobs.some(job => job.status === 'failed'));
+    const old = stale.jobs.find(job => job.status === 'failed')!;
+    expect(old.candidate).toBeUndefined();
     expect(stale.getReviewCandidate(pageId, old.id, regionId)).toBeUndefined();
     expect(stale.getPendingJobs()).toEqual([]);
     await stale.accept(old);
-    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
     expect(getProject().visible_images[index]).toMatch(/^blank:\/\/story-/);
     if (regionId) expect(getPageComposition(getProject(), pageId)?.image_regions[0].source).toBeUndefined();
     expect(stale.prepareRequests([{ ...request, instructions: 'Draw fresh artwork', review: false }], selection)).toBeTypeOf('function');
   });
 
   it('retains the originally queued Codex model when the picker changes before a retry', async () => {
-    const { render, pageId, chooseModel } = setup();
+    const { render, pageId, chooseModel } = setup(false);
     transport.invoke.mockRejectedValueOnce('CODEX_TIMEOUT');
     expect(render().refine(pageId, 'Repaint the lantern.')).toBe(true);
     const failed = await waitForJob(render, live => live.jobs.some(job => job.status === 'failed'));
@@ -376,5 +390,643 @@ describe('illustration queue recovery from a changed current page', () => {
     expect(transport.invoke).not.toHaveBeenCalled();
     failed.dismiss(job);
     expect(render().jobs).toEqual([]);
+  });
+});
+
+const refinementChecks = [
+  { id: 'check-1', requirement: 'Keep the lantern shape', required: true },
+  { id: 'check-2', requirement: 'Place it on the left', required: true },
+];
+const refinementReview = (second: 'fix' | 'pass') => ({
+  checks: [
+    { id: 'check-1', status: 'pass', observation: 'The same lantern is visible.' },
+    { id: 'check-2', status: second, observation: second === 'pass' ? 'The lantern is left of center.' : 'The lantern is centered.' },
+  ],
+  ...(second === 'fix' && { repairPrompt: 'Move the lantern to the left without changing its shape.', revisedScene: 'The lantern sits on the left.' }),
+});
+
+describe('optional illustration refinement', () => {
+  it('uses an unchanged checklist and exact candidates, then adopts the chosen image and scene together only on request', async () => {
+    const { render, pageId, apply, getProject } = setup(false);
+    const direction = 'A lantern beside the path.';
+    const workingDelta = 'Change only the position from the previous draft. Keep the same lantern.';
+    const verifiedScene = 'A round lantern stands just left of center, beside a winding path in a dark wood.';
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks })
+      .mockResolvedValueOnce({ filename: candidateA, scene: direction })
+      .mockResolvedValueOnce({ ...refinementReview('fix'), revisedScene: workingDelta })
+      .mockResolvedValueOnce({ filename: candidateB, scene: workingDelta })
+      .mockResolvedValueOnce({ ...refinementReview('pass'), adoptableScene: verifiedScene });
+    expect(render().refine(pageId, 'Keep the lantern shape', undefined, direction, [attached], { autoRefine: { maxAttempts: 5 } })).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    const job = ready.jobs[0];
+    const expectedBasis = { workspaceId, pageId, language: 'en-US', caption: 'A small light.', scene: direction,
+      instructions: 'Keep the lantern shape', originalImage: undefined };
+    expect(transport.invoke.mock.calls[0]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'plan' } }]);
+    expect(transport.invoke.mock.calls[0][1].request).not.toHaveProperty('referenceImages');
+    expect(transport.invoke.mock.calls[2]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'review',
+      checklist: refinementChecks, candidateImage: candidateA, referenceImages: [attached] } }]);
+    expect(transport.invoke.mock.calls[3]).toMatchObject(['storyboard_refine_page', { request: { candidateImage: candidateA,
+      preparedScene: workingDelta, feedback: expect.stringContaining('Keep the lantern shape') } }]);
+    expect(transport.invoke.mock.calls[4]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'review',
+      checklist: refinementChecks, candidateImage: candidateB } }]);
+    expect(transport.invoke).toHaveBeenCalledTimes(5);
+    expect(job).toMatchObject({ candidate: candidateB, proposedScene: verifiedScene, autoProgress: { attempt: 2, reason: 'passed' } });
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expect.objectContaining({
+      workspaceId, jobId: job.id, bookName: 'Lantern', status: 'review', page: expect.objectContaining({ id: pageId }),
+    }));
+    expect(getProject().visible_images).not.toContain(candidateB);
+    expect(apply).not.toHaveBeenCalled();
+    transport.invoke.mockResolvedValueOnce(candidateB);
+    await ready.accept(job);
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledWith([{ type: 'edit', pageId, scene: verifiedScene },
+      { type: 'artwork', pageId, filename: candidateB }], expect.any(String));
+  });
+
+  it.each([undefined, 'image-2'])('keeps the explicit first-draw manuscript scene for legacy or empty frame (%s)', async regionId => {
+    const { render, pageId, apply, context } = setup(false);
+    if (regionId) {
+      apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+      apply.mockClear();
+    }
+    const draft = 'The child crouches right of a lantern, facing a red paper umbrella.';
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA, scene: draft }).mockResolvedValueOnce(candidateA);
+    expect(render().refine(pageId, '', undefined, draft, undefined, { regionId, preparedSceneIsDraft: true })).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    expect(ready.jobs[0]).toMatchObject({ candidate: candidateA, proposedScene: draft });
+    await expect(ready.accept(ready.jobs[0])).resolves.toBe(true);
+    expect(apply.mock.lastCall?.[0]).toEqual(regionId ? [{ type: 'regionArtwork', pageId, regionId, filename: candidateA, scene: draft }]
+      : [{ type: 'edit', pageId, scene: draft }, { type: 'artwork', pageId, filename: candidateA }]);
+  });
+
+  it.each(['stop', 'disconnect'] as const)('cancels only the in-flight native step and keeps the earlier candidate on %s without restarting', async (mode) => {
+    const { render, pageId, connect } = setup(false);
+    let reject: (error: Error) => void = () => {};
+    const waiting = new Promise((_resolve, fail) => { reject = fail; });
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks })
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(refinementReview('fix'))
+      .mockImplementationOnce(() => waiting).mockImplementationOnce(async () => { reject(new Error('CODEX_REQUEST_CANCELLED')); });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Change the position', autoRefine: { maxAttempts: 3 } }], selection)).toBe(1);
+    const drawing = await waitForJob(render, queue => queue.jobs.some(job => job.autoProgress?.attempt === 2) && transport.invoke.mock.calls.length === 4);
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+    const requestId = transport.invoke.mock.calls[3][1].request.requestId;
+    if (mode === 'stop') drawing.stopAutoRefinement(drawing.jobs[0].id);
+    else { connect(false); render(); }
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_cancel', { requestId });
+    expect(ready.jobs[0]).toMatchObject({ candidate: candidateA, autoProgress: { phase: 'finished', attempt: 2,
+      reason: mode === 'stop' ? 'stopped' : 'disconnected' } });
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
+    connect(true);
+    ready.resume();
+    render();
+    expect(transport.invoke).toHaveBeenCalledTimes(5);
+  });
+
+  it('does not resume a paid request after a workspace session is discarded', async () => {
+    const { render, pageId } = setup(false);
+    let finish: (result: unknown) => void = () => {};
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(undefined);
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Add a lantern', autoRefine: { maxAttempts: 2 } }], selection)).toBe(1);
+    await waitForJob(render, queue => queue.jobs.some(job => job.autoProgress?.phase === 'planning') && transport.invoke.mock.calls.length === 1);
+    const { requestId } = transport.invoke.mock.calls[0][1].request;
+    hooks.reset();
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_cancel', { requestId });
+    finish({ checks: refinementChecks });
+    await Promise.resolve();
+    expect(setup().render().jobs).toEqual([]);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  });
+});
+
+const restyleChecks = [
+  { id: 'check-1', dimension: 'structure', required: true, requirement: 'Keep the lantern at the midpoint of the bridge.' },
+  { id: 'check-2', dimension: 'style', required: true, requirement: 'Use flatter shapes and chalk grain.' },
+];
+const frozenRestylePlan = {
+  generationScene: 'A lantern at the midpoint of a bridge over the river.',
+  styleDirection: 'Flat shapes and chalk grain.', assetDigest: 'b'.repeat(64),
+};
+const restyleReview = (styleStatus: 'fix' | 'pass') => ({
+  checks: [
+    { id: 'check-1', dimension: 'structure', status: 'pass', observation: 'The lantern is still centered on the bridge.' },
+    { id: 'check-2', dimension: 'style', status: styleStatus, observation: styleStatus === 'fix' ? 'The finish is glossy.' : 'Dry chalk grain is visible.' },
+  ],
+  ...(styleStatus === 'fix' && { repairPrompt: 'Use a dry chalk texture.' }),
+});
+
+describe('continuous illustration edits', () => {
+  it('takes a reviewed restyle draft without adoption and restarts a full-frame retry from the unchanged approved artwork', async () => {
+    const { render, pageId, apply, getProject, context } = setup();
+    apply([{ type: 'style', style: 'Dry chalk.' }], context().lastModified);
+    apply.mockClear();
+    transport.invoke.mockResolvedValueOnce({ checks: restyleChecks, restylePlan: frozenRestylePlan })
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(restyleReview('pass'));
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: '', review: true,
+      restyle: { styleSource: 'project', maxAttempts: 2 } }], selection)).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateA));
+    const base = ready.jobs[0];
+    const change = { id: 'check-2', requirement: 'Make the light blue.', required: true, dimension: 'structure' };
+    const checklist = [keptDetail, change];
+    const normalized = 'A lantern with blue light remains in the same position.';
+    const visual = (status: 'pass' | 'fix') => ({ checks: [passingContinuity.checks[0],
+      { id: change.id, dimension: change.dimension, status, observation: status === 'fix' ? 'The light is still white.' : 'The light is blue.' }],
+    ...(status === 'fix' && { repairPrompt: 'Restore the blue light while retaining the lantern.' }) });
+    transport.invoke.mockResolvedValueOnce({ checks: checklist, continuityPlan: { scene: normalized, baselinePassedIds: [keptDetail.id] } })
+      .mockResolvedValueOnce({ filename: candidateB, scene: normalized }).mockResolvedValueOnce(visual('fix'))
+      .mockResolvedValueOnce({ filename: candidateC, scene: normalized }).mockResolvedValueOnce(visual('pass'));
+    expect(ready.refine(pageId, 'Make the light blue.', base)).toBe(true);
+    const final = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
+    expect(final.jobs.find(job => job.id === base.id)?.candidate).toBe(candidateA);
+    expect(final.jobs.some(job => job.candidate === candidateB)).toBe(false);
+    expect(transport.invoke.mock.calls.slice(3)).toMatchObject([
+      ['storyboard_check_illustration', { request: { continuity: true, mode: 'plan', originalImage: 'approved.png', draftImage: candidateA } }],
+      ['storyboard_refine_page', { request: { candidateImage: candidateA, sourceImage: undefined, preparedScene: normalized } }],
+      ['storyboard_check_illustration', { request: { continuity: true, mode: 'review', checklist, candidateImage: candidateB,
+        scene: normalized, originalImage: 'approved.png', draftImage: candidateA } }],
+      ['storyboard_refine_page', { request: { candidateImage: undefined, sourceImage: 'approved.png', preparedScene: normalized,
+        feedback: expect.stringContaining('Restore the blue light') } }],
+      ['storyboard_check_illustration', { request: { continuity: true, mode: 'review', checklist, candidateImage: candidateC, scene: normalized } }],
+    ]);
+    expect(apply).not.toHaveBeenCalled();
+    expect(getProject().visible_images).toContain('approved.png');
+  });
+
+  it('promotes only a confirmed local result and stores the exact region, image and passed structural requirements together', async () => {
+    const { render, pageId, apply, getProject, context } = setup();
+    apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    apply.mockClear();
+    const regionId = 'image-1';
+    const editRect = { x: .2, y: .2, width: .2, height: .2 };
+    const normalized = 'Use the adopted picture as the only base. Change only the flame.';
+    const verifiedScene = 'A lantern hangs from a dark post at the left edge. Its flame casts a blue glow over the river.';
+    const start = { type: 'illustrate' as const, pageId, regionId, instructions: 'Only change the flame.', autoRefine: { maxAttempts: 1 } };
+    const checks = [keptDetail, { id: 'check-2', dimension: 'style', required: true, requirement: 'Match the surrounding texture.' }];
+    const plan = { checks, continuityPlan: { scene: normalized, baselinePassedIds: [keptDetail.id], editRect } };
+    transport.invoke.mockResolvedValueOnce(plan).mockResolvedValueOnce({ filename: candidateA, scene: normalized });
+    expect(render().prepareRequests([start], selection)?.()).toBe(1);
+    const failed = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'failed'));
+    expect(failed.jobs[0].error).toContain('ILLUSTRATION_LOCAL_EDIT_UNCONFIRMED');
+    expect(failed.jobs[0].candidate).toBeUndefined();
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(apply).not.toHaveBeenCalled();
+
+    transport.invoke.mockResolvedValueOnce(plan).mockResolvedValueOnce({ filename: candidateB, scene: normalized, editRect })
+      .mockResolvedValueOnce({ checks: [passingContinuity.checks[0], { id: 'check-2', dimension: 'style', status: 'pass', observation: 'The edge matches.' }],
+        adoptableScene: verifiedScene });
+    failed.retry(failed.jobs[0]);
+    const verified = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    expect(verified.jobs[0]).toMatchObject({ candidate: candidateB, continuity: { maxAttempts: 1 },
+      autoProgress: { reason: 'passed', editScope: 'local', best: { editRect } } });
+    const revision = context().lastModified;
+    expect(transport.invoke.mock.calls[3]).toMatchObject(['storyboard_refine_page', { request: { pageId, regionTarget: { regionId },
+      expectedLastModified: revision, editRect, sourceImage: 'approved.png' } }]);
+    transport.invoke.mockResolvedValueOnce(candidateB);
+    await expect(verified.accept(verified.jobs[0])).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'regionArtwork', pageId, regionId, filename: candidateB, scene: verifiedScene,
+      continuityRequirements: [keptDetail.requirement] }], revision);
+    expect(getProject().storyboard?.illustration_continuity).toEqual({ [pageId]: { [regionId]: {
+      image: candidateB, requirements: [keptDetail.requirement],
+    } } });
+  });
+
+  it('retains the exact reviewed scene when a later render regresses and draws a fresh image from that saved description', async () => {
+    const { render, pageId, apply, getProject, context, update } = setup();
+    const planDelta = 'Use the earlier blue image as the only base. Change only the flame.';
+    const repairDelta = 'Use the same untouched source. Fix the new paint texture.';
+    const scene = 'A wide side view of the river shows a round lantern on a left-hand post and a blue flame reflecting in the water.';
+    const style = { id: 'check-2', dimension: 'style', required: true, requirement: 'Grain matches the current art direction.' };
+    const checks = [keptDetail, style];
+    const observedStyle = { id: style.id, dimension: style.dimension, status: 'fix', observation: 'The texture is glossy.' };
+    transport.invoke.mockResolvedValueOnce({ checks, continuityPlan: { scene: planDelta, baselinePassedIds: [] } })
+      .mockResolvedValueOnce({ filename: candidateA, scene: planDelta })
+      .mockResolvedValueOnce({ checks: [passingContinuity.checks[0], observedStyle], repairPrompt: repairDelta, adoptableScene: scene })
+      .mockResolvedValueOnce({ filename: candidateB, scene: planDelta })
+      .mockResolvedValueOnce({ checks: [{ ...passingContinuity.checks[0], status: 'uncertain', observation: 'The round frame is obscured.' },
+        { ...observedStyle, status: 'pass', observation: 'Grain now matches.' }], adoptableScene: 'A square lantern on the right bank.' });
+    expect(render().refine(pageId, 'Give the lantern a blue flame.')).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    const job = ready.jobs[0];
+    expect(job).toMatchObject({ candidate: candidateA, proposedScene: scene,
+      autoProgress: { best: { attempt: 1, review: { adoptableScene: scene } }, attempts: [
+        { candidate: candidateA, decision: 'eligible' }, { candidate: candidateB, decision: 'regressed' },
+      ] },
+    });
+    expect(transport.invoke.mock.calls[3]).toMatchObject(['storyboard_refine_page', { request: { feedback: expect.stringContaining(repairDelta) } }]);
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    await expect(ready.accept(job)).resolves.toBe(true);
+    expect(getProject().storyboard?.scenes[pageId]).toBe(scene);
+    expect(apply.mock.lastCall?.[0][0]).toEqual({ type: 'edit', pageId, scene });
+
+    update(clearPageArtwork(getProject(), context().pages.find(page => page.id === pageId)!.index));
+    transport.invoke.mockResolvedValueOnce({ filename: candidateC });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw this page from scratch.', review: true }], selection)).toBe(1);
+    await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_illustrate', expect.objectContaining({ sourceImage: undefined,
+      instructions: expect.stringContaining(`Scene:\n${scene}`),
+    }));
+    const request = transport.invoke.mock.lastCall?.[1];
+    expect(request.instructions).not.toContain(planDelta);
+    expect(request.instructions).not.toContain(repairDelta);
+  });
+
+  it('allows image adoption with no verified scene and preserves authored direction despite a captured manual draft', async () => {
+    const authored = 'A child on a riverbank holds a lantern and looks toward the bridge.';
+    const { render, pageId, apply, getProject } = setup(true, authored);
+    const draft = { base: authored, text: 'A child crouches beside a round lantern and looks toward the bridge.' };
+    const delta = 'Keep the entire old picture. Change only the action.';
+    transport.invoke.mockResolvedValueOnce(continuityPlan(delta))
+      .mockResolvedValueOnce({ filename: candidateA, scene: delta })
+      .mockResolvedValueOnce({ ...passingContinuity, adoptableScene: null });
+    expect(render().refine(pageId, 'Use this new pose.', undefined, draft.text, undefined, { preparedSceneIsDraft: true,
+      capturedDraft: draft, autoRefine: { maxAttempts: 1 } })).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    expect(ready.jobs[0].proposedScene).toBeUndefined();
+    expect(ready.jobs[0].continuity?.draft).toEqual(draft);
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    await expect(ready.accept(ready.jobs[0])).resolves.toBe(true);
+    expect(apply.mock.lastCall?.[0]).toEqual([{ type: 'artwork', pageId, filename: candidateA, continuityRequirements: [keptDetail.requirement] }]);
+    expect(getProject().storyboard?.scenes[pageId]).toBe(authored);
+    expect(render().jobs[0].continuity?.draft).toEqual(draft);
+  });
+
+  it('invalidates a ready candidate when only the preset sample changes', async () => {
+    const { render, pageId, update, getProject, apply } = setup();
+    const sample = `style-ref-${'a'.repeat(64)}.png`;
+    const replacement = `style-ref-${'f'.repeat(64)}.png`;
+    update({ storyboard: { ...getProject().storyboard!, style: 'Identical prompt', preset_style_sample: sample, references: [attached, sample] } });
+    mockContinuousResult(candidateA);
+    expect(render().refine(pageId, 'Use the new palette.')).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    expect(transport.invoke.mock.calls[1][1].request.references).toEqual([sample, attached]);
+    update({ storyboard: { ...getProject().storyboard!, preset_style_sample: replacement } });
+    const changed = render();
+    expect(changed.jobs[0]).toMatchObject({ stale: true, candidate: candidateA });
+    await expect(changed.accept(ready.jobs[0])).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(transport.invoke).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('conversation restyles', () => {
+  it('can manually adopt the earlier rejected round even after a reviewed retry and records that exact conversation result', async () => {
+    const { render, pageId, apply, getProject, context } = setup();
+    apply([{ type: 'style', style: 'Dry chalk.' }], context().lastModified);
+    apply.mockClear();
+    const rejected = restyleReview('fix');
+    rejected.checks[0] = { ...rejected.checks[0], status: 'fix', observation: 'The lantern moved to the edge of the bridge.' };
+    const plan = { checks: restyleChecks, restylePlan: frozenRestylePlan, baselinePassedIds: [restyleChecks[0].id] };
+    transport.invoke.mockResolvedValueOnce(plan)
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(rejected)
+      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce(rejected);
+    const originRequestId = 'restyle-turn';
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Use the book style.', review: true, originRequestId,
+      restyle: { styleSource: 'project', maxAttempts: 2 } }], selection)).toBe(1);
+    const completed = await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');
+    const old = completed.jobs[0];
+    expect(old.autoProgress).toMatchObject({ reason: 'limit', attempts: [
+      { candidate: candidateA, decision: 'regressed', attempt: 1 },
+      { candidate: candidateB, decision: 'regressed', attempt: 2 },
+    ] });
+    expect(completed.getJobOutcome(originRequestId)).toMatchObject({ recordedAttemptCount: 2 });
+    expect(completed.getJobOutcome(originRequestId)?.autoProgress).toBeUndefined();
+    expect(completed.getReviewCandidate(pageId, old.id)).toBeUndefined();
+    await expect(completed.accept(old)).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(getProject().visible_images).toContain('approved.png');
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+
+    transport.invoke.mockResolvedValueOnce(plan)
+      .mockResolvedValueOnce({ filename: candidateC }).mockResolvedValueOnce(restyleReview('pass'));
+    completed.retry(old);
+    const duringRetry = render();
+    expect(duringRetry.jobs.find(job => job.id === old.id)).toMatchObject({ status: 'kept', autoProgress: old.autoProgress });
+    expect(duringRetry.jobs.find(job => job.id === old.id)?.manualAdoptionAvailable).toBeUndefined();
+    await expect(duringRetry.acceptRenderedAttempt(old.id, 1, candidateA)).resolves.toBe(false);
+    const target = { pageId, workspaceId, language: 'en-US' };
+    expect(illustrationJobForResult(duringRetry.jobs, originRequestId, target)?.id).toBe(old.id);
+    const retried = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
+    expect(illustrationJobForResult(retried.jobs, originRequestId, target)).toMatchObject({ retryRootId: old.id, candidate: candidateC });
+    expect(illustrationJobForResult(retried.jobs, 'another-turn', target)).toBeUndefined();
+    expect(illustrationJobForResult(retried.jobs, originRequestId, { ...target, language: 'zh-CN' })).toBeUndefined();
+    const retriedJob = retried.jobs.find(job => job.candidate === candidateC)!;
+    await expect(retried.acceptRenderedAttempt(retriedJob.id, 1, candidateC)).resolves.toBe(false);
+    await expect(retried.acceptRenderedAttempt(old.id, 2, candidateA)).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+
+    const completedNoticeCount = notifications.notifyIllustrationReady.mock.calls.length;
+    const originalScript = getProject().languages;
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    await expect(retried.acceptRenderedAttempt(old.id, 1, candidateA)).resolves.toBe(true);
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_promote', { workspaceId, filename: candidateA });
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidateA }], expect.any(String));
+    expect(getProject().storyboard?.scenes[pageId]).toBe(originalScene);
+    expect(getProject().storyboard?.illustration_continuity).toBeUndefined();
+    expect(getProject().languages).toEqual(originalScript);
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(completedNoticeCount);
+    const applied = render();
+    expect(applied.jobs.find(job => job.id === old.id)).toMatchObject({ status: 'applied', candidate: candidateA,
+      manualAdoptedAttempt: 1, autoProgress: old.autoProgress });
+    expect(applied.getJobOutcome(originRequestId)).toMatchObject({ id: old.id, status: 'applied', manualAdoptedAttempt: 1 });
+    expect(illustrationJobForResult(applied.jobs, originRequestId, target)?.id).toBe(old.id);
+  });
+
+  it('plans with the approved original, draws each attempt fresh, and adopts the paired scene after an unrelated page edit', async () => {
+    const { render, pageId, otherPageId, apply, getProject, context } = setup();
+    apply([{ type: 'style', style: 'Unrelated book watercolor.' }, { type: 'materials', references: ['book-style.png'] }], context().lastModified);
+    apply.mockClear();
+    const originalRevision = context().lastModified;
+    const draftScene = 'A lantern on a small bridge.';
+    const restyle = { styleSource: 'attachments', styleAttachmentFilenames: [attached], maxAttempts: 2 } as const;
+    const verifiedScene = 'A round lantern hangs over the midpoint of a low stone bridge. Calm water fills the bottom of the frame.';
+    transport.invoke.mockResolvedValueOnce({ checks: restyleChecks, restylePlan: frozenRestylePlan })
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(restyleReview('fix'))
+      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce({ ...restyleReview('pass'), adoptableScene: verifiedScene });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Preserve the placement.', review: true,
+      restyle: { ...restyle, styleAttachmentFilenames: [...restyle.styleAttachmentFilenames] }, attachments: [attached],
+      proposedScene: draftScene, preparedSceneIsDraft: true }], selection)).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    const [job] = ready.jobs;
+    const base = { workspaceId, pageId, language: 'en-US', caption: 'A small light.', originalImage: 'approved.png',
+      expectedLastModified: originalRevision, restyle, ...selection };
+    const reviewBase = { ...base, scene: draftScene, instructions: 'Preserve the placement.' };
+    expect(transport.invoke.mock.calls).toMatchObject([
+      ['storyboard_check_illustration', { request: { ...reviewBase, mode: 'plan' } }],
+      ['storyboard_draw_restyle', { request: { ...base, width: 640, height: 480, restylePlan: frozenRestylePlan } }],
+      ['storyboard_check_illustration', { request: { ...reviewBase, mode: 'review', candidateImage: candidateA,
+        checklist: restyleChecks, restylePlan: frozenRestylePlan } }],
+      ['storyboard_draw_restyle', { request: { ...base, width: 640, height: 480, restylePlan: frozenRestylePlan,
+        repairPrompt: expect.stringContaining('Use a dry chalk texture.') } }],
+      ['storyboard_check_illustration', { request: { ...reviewBase, mode: 'review', candidateImage: candidateB,
+        checklist: restyleChecks, restylePlan: frozenRestylePlan } }],
+    ]);
+    for (const [command, { request }] of transport.invoke.mock.calls) {
+      expect(request).not.toHaveProperty('draftImage');
+      expect(request).not.toHaveProperty('referenceImages');
+      expect(request).not.toHaveProperty('style');
+      expect(JSON.stringify(request)).not.toContain('book-style.png');
+      if (command === 'storyboard_draw_restyle') {
+        expect(request).not.toHaveProperty('candidateImage');
+        expect(request).not.toHaveProperty('scene');
+        expect(request).not.toHaveProperty('instructions');
+      }
+    }
+    expect(job).toMatchObject({ candidate: candidateB, proposedScene: verifiedScene,
+      restyleDraft: { base: originalScene, text: draftScene }, autoProgress: { attempt: 2, reason: 'passed' } });
+    expect(getProject().visible_images).toContain('approved.png');
+    expect(apply).not.toHaveBeenCalled();
+
+    apply([{ type: 'edit', pageId: otherPageId, scene: 'An unrelated direction change.' }], context().lastModified);
+    apply.mockClear();
+    const currentRevision = context().lastModified;
+    const current = render();
+    expect(current.getReviewCandidate(pageId, job.id)?.candidate).toBe(candidateB);
+    transport.invoke.mockResolvedValueOnce(candidateB);
+    await expect(current.accept(current.jobs[0])).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'edit', pageId, scene: verifiedScene },
+      { type: 'artwork', pageId, filename: candidateB, continuityRequirements: [restyleChecks[0].requirement] }], currentRevision);
+    expect(context().pages.find(page => page.id === otherPageId)?.scene).toBe('An unrelated direction change.');
+  });
+
+  it('uses the exact populated region and stops before a new paid step when the revision changes', async () => {
+    const { render, pageId, otherPageId, apply, context } = setup();
+    const regionId = 'image-1';
+    apply([{ type: 'style', style: 'Dry chalk.' }, { type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    const frozenRevision = context().lastModified;
+    let finishPlanning: (value: unknown) => void = () => {};
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishPlanning = resolve; }));
+    const request = { type: 'illustrate', pageId, instructions: '', review: true,
+      restyle: { styleSource: 'project', maxAttempts: 2 } } as const;
+    expect(render().enqueue([request], selection)).toBe(0);
+    expect(render().enqueue([{ ...request, regionId: 'image-2' }], selection)).toBe(0);
+    const commit = render().prepareRequests([{ ...request, regionId }], selection);
+    expect(commit?.()).toBe(1);
+    await waitForJob(render, queue => queue.jobs[0]?.autoProgress?.phase === 'planning' && transport.invoke.mock.calls.length === 1);
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: expect.objectContaining({
+      mode: 'plan', expectedLastModified: frozenRevision, originalImage: 'approved.png', regionId, restyle: request.restyle,
+    }) });
+    apply([{ type: 'edit', pageId: otherPageId, scene: 'Updated while analyzing the first frame.' }], context().lastModified);
+    apply.mockClear();
+    finishPlanning({ checks: restyleChecks, restylePlan: frozenRestylePlan });
+    const ended = await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');
+    expect(ended.jobs[0]).toMatchObject({ autoProgress: { phase: 'finished', reason: 'error' }, error: expect.stringContaining('studio.staleImage') });
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+  });
+});
+
+describe('image-only manual adoption of rendered attempts', () => {
+  it('retries a local promotion failure for an interrupted frame and preserves its scene, draft and sibling', async () => {
+    const { render, pageId, apply, getProject, context, connect } = setup();
+    const regionId = 'image-1';
+    const scene = 'An amber lantern hangs over a calm river.';
+    const draft = { base: scene, text: 'A different pose for the next edit.' };
+    apply([{ type: 'layout', pageId, preset: 'columns' }, { type: 'regions', pageId, edits: [
+      { id: regionId, kind: 'image', action: 'update', scene },
+      { id: 'text-2', kind: 'text', action: 'update', text: 'Leave this separate caption alone.' },
+    ] }, { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'neighbor.png', scene: 'Neighboring composition.' }], context().lastModified);
+    apply.mockClear();
+    transport.invoke.mockResolvedValueOnce(continuityPlan())
+      .mockResolvedValueOnce({ filename: candidateB, scene: originalScene }).mockRejectedValueOnce('REVIEW_UNAVAILABLE');
+    expect(render().refine(pageId, 'Change this frame.', undefined, draft.text, undefined, { regionId, preparedSceneIsDraft: true })).toBe(true);
+    const stopped = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'failed'));
+    const job = stopped.jobs[0];
+    expect(job).toMatchObject({ manualAdoptionAvailable: true, continuity: { draft },
+      autoProgress: { attempts: [{ candidate: candidateB, attempt: 1, status: 'interrupted' }] } });
+    expect(stopped.getReviewCandidate(pageId, job.id, regionId)).toBeUndefined();
+    expect(stopped.getPendingJobs()).toEqual([]);
+    connect(false);
+    const offline = render();
+    transport.invoke.mockRejectedValueOnce('CODEX_IMAGE_VARIANT_INVALID');
+    await expect(offline.acceptRenderedAttempt(job.id, 1, candidateB)).resolves.toBe(false);
+    const failed = render();
+    expect(failed.jobs[0]).toMatchObject({ status: 'failed', manualAdoptionAvailable: true,
+      manualAdoptionError: { attempt: 1, message: 'studio.illustrationAttempts.manualError' } });
+    expect(apply).not.toHaveBeenCalled();
+
+    const previousScript = getProject().languages;
+    transport.invoke.mockResolvedValueOnce(candidateB);
+    await expect(failed.acceptRenderedAttempt(job.id, 1, candidateB)).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'regionArtwork', pageId, regionId, filename: candidateB }], expect.any(String));
+    expect(getPageComposition(getProject(), pageId)?.image_regions).toMatchObject([
+      { id: regionId, source: candidateB, scene }, { id: 'image-2', source: 'neighbor.png', scene: 'Neighboring composition.' },
+    ]);
+    expect(getProject().languages).toEqual(previousScript);
+    expect(getProject().storyboard?.illustration_continuity).toBeUndefined();
+    expect(render().jobs[0]).toMatchObject({ manualAdoptedAttempt: 1, continuity: { draft },
+      autoProgress: { attempts: [{ attempt: 1, status: 'interrupted' }] } });
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  });
+
+  it('does not borrow the reviewed result’s scene or requirements when two attempts share a file', async () => {
+    const { render, pageId, apply, getProject } = setup();
+    const checks = [keptDetail, { id: 'check-2', dimension: 'style', required: true, requirement: 'Use a matte finish.' }];
+    const reviewedScene = 'A lantern with a blue flame is suspended over the middle of a river.';
+    const verdict = (status: 'fix' | 'pass') => ({ ...passingContinuity, adoptableScene: reviewedScene,
+      checks: [...passingContinuity.checks, { id: 'check-2', dimension: 'style', status, observation: 'Finish inspected.' }],
+      ...(status === 'fix' && { repairPrompt: 'Use matte pigments.' }),
+    });
+    transport.invoke.mockResolvedValueOnce({ checks, continuityPlan: { scene: originalScene, baselinePassedIds: [] } })
+      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockResolvedValueOnce(verdict('fix'))
+      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockResolvedValueOnce(verdict('pass'));
+    expect(render().refine(pageId, 'Use matte colors.')).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    const job = ready.jobs[0];
+    expect(job).toMatchObject({ proposedScene: reviewedScene, autoProgress: { best: { attempt: 2, candidate: candidateA } } });
+    await expect(ready.acceptRenderedAttempt(job.id, 2, candidateA)).resolves.toBe(false);
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    await expect(ready.acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidateA }], expect.any(String));
+    expect(render().jobs[0]).toMatchObject({ status: 'applied', manualAdoptedAttempt: 1, autoProgress: { best: { attempt: 2 } } });
+    expect(getProject().storyboard?.scenes[pageId]).toBe(originalScene);
+    expect(getProject().storyboard?.illustration_continuity).toBeUndefined();
+  });
+
+  it('rechecks the exact target after promotion and blocks concurrent, stale and other-edition actions', async () => {
+    const { render, pageId, getProject, context, apply, switchLanguage } = setup();
+    transport.invoke.mockResolvedValueOnce(continuityPlan())
+      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockRejectedValueOnce('REVIEW_UNAVAILABLE');
+    expect(render().refine(pageId, 'Move the lantern.')).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'failed'));
+    const job = ready.jobs[0];
+    let finishCopy: (filename: string) => void = () => {};
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishCopy = resolve; }));
+    const first = ready.acceptRenderedAttempt(job.id, 1, candidateA);
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_promote', { workspaceId, filename: candidateA }));
+    await expect(ready.acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(false);
+    expect(render().jobs[0]).toMatchObject({ status: 'applying', manualAdoptingAttempt: 1 });
+
+    apply([{ type: 'artwork', pageId, filename: 'replacement.png' }], context().lastModified);
+    apply.mockClear();
+    finishCopy(candidateA);
+    await expect(first).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    expect(getProject().visible_images).toContain('replacement.png');
+    const expired = render();
+    expect(expired.jobs[0].manualAdoptionAvailable).toBeUndefined();
+    expect(expired.jobs[0].manualAdoptionError?.attempt).toBe(1);
+    const calls = transport.invoke.mock.calls.length;
+    await expect(expired.acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(false);
+    switchLanguage('zh-CN');
+    await expect(render().acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(false);
+    expect(transport.invoke).toHaveBeenCalledTimes(calls);
+  });
+});
+
+describe('background illustration completion notices', () => {
+  it('dispatches after automatic adoption and never retries a suppressed notice on rerender', async () => {
+    const { render, pageId, getProject } = setup(false);
+    notifications.notifyIllustrationReady.mockResolvedValue(false);
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(candidateA);
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Paint the lantern' }], selection)).toBe(1);
+    const finished = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'applied'));
+    expect(getProject().visible_images).toContain(candidateA);
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expect.objectContaining({
+      jobId: finished.jobs[0].id, status: 'applied', page: expect.objectContaining({ id: pageId }),
+    }));
+    render();
+    render();
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch when the artwork changed during generation', async () => {
+    const { render, pageId, context, apply } = setup();
+    let complete: (image: { filename: string; scene: string }) => void = () => {};
+    transport.invoke.mockResolvedValueOnce(continuityPlan()).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    render().enqueue([{ type: 'illustrate', pageId, instructions: 'Move the lantern', review: true }], selection);
+    await waitForJob(render, queue => queue.jobs.some(job => job.status === 'drawing') && transport.invoke.mock.calls.length === 2);
+    apply([{ type: 'artwork', pageId, filename: 'replacement.png' }], context().lastModified);
+    complete({ filename: candidateA, scene: originalScene });
+    await waitForJob(render, queue => queue.jobs.some(job => job.status === 'failed' && !job.candidate));
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  });
+
+  it('keeps unchecked output outside normal review adoption and notifications after a failed visual review', async () => {
+    const { render, pageId, otherPageId } = setup(false);
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks })
+      .mockResolvedValueOnce({ filename: candidateA }).mockRejectedValueOnce(new Error('REVIEW_UNAVAILABLE'))
+      .mockRejectedValueOnce(new Error('NO_IMAGE'));
+    render().enqueue([{ type: 'illustrate', pageId, instructions: 'Move the lantern', autoRefine: { maxAttempts: 3 } }], selection);
+    const failed = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'failed'));
+    expect(failed.jobs[0]).toMatchObject({ autoProgress: { reason: 'error',
+      attempts: [{ attempt: 1, candidate: candidateA, status: 'interrupted', reason: 'error' }],
+    } });
+    expect(failed.jobs[0].candidate).toBeUndefined();
+    expect(failed.getReviewCandidate(pageId, failed.jobs[0].id)).toBeUndefined();
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+    failed.enqueue([{ type: 'illustrate', pageId: otherPageId, instructions: 'Illustrate the path' }], selection);
+    await waitForJob(render, queue => queue.jobs.some(job => job.page.id === otherPageId && job.status === 'failed'));
+    expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  });
+});
+
+describe('opening the exact result of a delivered illustration notification', () => {
+  it('opens the earlier candidate while a newer result exists, supports read-only stale review, and refuses a discarded image', async () => {
+    const { render, pageId, context, apply, getProject, update } = setup();
+    mockContinuousResult(candidateA);
+    mockContinuousResult(candidateB);
+    render().enqueue([{ type: 'illustrate', pageId, instructions: 'Lantern', review: true }], selection);
+    const first = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateA));
+    const earlier = first.jobs[0];
+    expect(first.refine(pageId, '', earlier)).toBe(true);
+    const results = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateB));
+    const newer = results.jobs.find(job => job.candidate === candidateB)!;
+    const target = { workspaceId, pageId, jobId: earlier.id, language: 'en-US' };
+    expect(results.resolveNotifiedIllustration(target)).toEqual({ kind: 'candidate', image: candidateA });
+    expect(results.resolveNotifiedIllustration({ ...target, jobId: newer.id })).toEqual({ kind: 'candidate', image: candidateB });
+    expect(results.resolveNotifiedIllustration({ ...target, language: 'zh-CN' })).toBeUndefined();
+    expect(results.resolveNotifiedIllustration({ ...target, regionId: 'image-1' })).toBeUndefined();
+    expect(results.resolveNotifiedIllustration({ ...target, workspaceId: 'other-window' })).toBeUndefined();
+
+    apply([{ type: 'edit', pageId, scene: 'A changed direction.' }], context().lastModified);
+    const stale = await waitForJob(render, queue => queue.jobs.some(job => job.id === earlier.id && job.stale));
+    expect(stale.resolveNotifiedIllustration(target)).toEqual({ kind: 'candidate', image: candidateA });
+    stale.keep(earlier);
+    expect(render().resolveNotifiedIllustration(target)).toBeUndefined();
+    expect(render().resolveNotifiedIllustration({ ...target, jobId: newer.id })).toEqual({ kind: 'candidate', image: candidateB });
+    update(deletePage(getProject(), context().pages.find(page => page.id === pageId)!.index));
+    expect(render().resolveNotifiedIllustration({ ...target, jobId: newer.id })).toBeUndefined();
+  });
+
+  it('keeps the exact applied artwork link when new jobs remove the completed row, and rejects replacement art', async () => {
+    const { render, pageId, otherPageId, context, apply } = setup(false);
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(candidateA)
+      .mockResolvedValueOnce({ filename: candidateB });
+    render().enqueue([{ type: 'illustrate', pageId, instructions: 'Paint a lantern' }], selection);
+    const finished = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'applied'));
+    const target = { workspaceId, pageId, jobId: finished.jobs[0].id, language: 'en-US' };
+    expect(finished.resolveNotifiedIllustration(target)).toEqual({ kind: 'artwork', image: candidateA });
+    finished.enqueue([{ type: 'illustrate', pageId: otherPageId, instructions: 'Paint the path', review: true }], selection);
+    const pruned = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateB));
+    expect(pruned.jobs.some(job => job.id === target.jobId)).toBe(false);
+    expect(pruned.resolveNotifiedIllustration(target)).toEqual({ kind: 'artwork', image: candidateA });
+    apply([{ type: 'artwork', pageId, filename: 'changed.png' }], context().lastModified);
+    expect(render().resolveNotifiedIllustration(target)).toBeUndefined();
+  });
+
+  it('resolves an adopted review candidate only after application and only in its own image region', async () => {
+    const { render, pageId, context, apply } = setup();
+    apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    mockContinuousResult(candidateA);
+    const firstRegion = getStudioImageRegion(context(), pageId, 'image-1')!;
+    const start = render().prepareRequests([{ type: 'illustrate', pageId, regionId: firstRegion.id, instructions: 'Light the lantern', review: true }], selection);
+    expect(start?.()).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
+    const job = ready.jobs[0];
+    const target = { workspaceId, pageId, regionId: firstRegion.id, jobId: job.id, language: 'en-US' };
+    expect(ready.resolveNotifiedIllustration(target)).toEqual({ kind: 'candidate', image: candidateA });
+    expect(ready.resolveNotifiedIllustration({ ...target, regionId: 'image-2' })).toBeUndefined();
+    let publish: (filename: string) => void = () => {};
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { publish = resolve; }));
+    const adoption = ready.accept(job);
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledTimes(4));
+    expect(render().resolveNotifiedIllustration(target)).toBe('pending');
+    publish(candidateA);
+    await adoption;
+    expect(render().resolveNotifiedIllustration(target)).toEqual({ kind: 'artwork', image: candidateA });
+    apply([{ type: 'regions', pageId, edits: [{ kind: 'image', id: firstRegion.id, action: 'remove' }] }], context().lastModified);
+    expect(render().resolveNotifiedIllustration(target)).toBeUndefined();
   });
 });

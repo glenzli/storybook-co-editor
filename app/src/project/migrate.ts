@@ -86,7 +86,7 @@ export function migrateProjectState(rawState: unknown): ProjectState {
 
   if (state.schema_version === PROJECT_SCHEMA_VERSION && Array.isArray(state.visible_images)
       && (state.storyboard || state.visible_images.length > 0)) {
-    state.storyboard = getStoryboard({ storyboard: state.storyboard, visible_images: state.visible_images });
+    state.storyboard = getStoryboard({ storyboard: state.storyboard, visible_images: state.visible_images, page_compositions: state.page_compositions });
   }
 
   if (Array.isArray(state.visible_images)) {

@@ -1,8 +1,12 @@
+use crate::local_image_import::PreparedImage;
 use crate::project_manager::ProjectManager;
-use crate::project_model::{PageTextOverride, ProjectState};
+use crate::project_model::{PageTextOverride, ProjectState, Storyboard};
 use crate::project_storage;
+use crate::storyboard_assets;
+use crate::style_library::VerifiedPresetSample;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use tauri::{AppHandle, Emitter, Manager};
 
 const EXTERNAL_PROJECT_UPDATE_EVENT: &str = "external-project-update";
@@ -105,6 +109,35 @@ fn next_revision(previous: &str) -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn require_project_revision(state: &ProjectState, expected: &str) -> Result<(), String> {
+    if state.last_modified != expected {
+        return Err(format!(
+            "PROJECT_CONFLICT: expected {}, current {}",
+            expected, state.last_modified
+        ));
+    }
+    Ok(())
+}
+
+/// Read a snapshot under the same revision guard used for native project writes.
+/// The callback must not acquire another project lock.
+pub(crate) fn read_active_project_revision<T>(
+    app: &AppHandle,
+    expected_workspace: &str,
+    expected_last_modified: &str,
+    read: impl FnOnce(&ProjectState) -> Result<T, String>,
+) -> Result<T, String> {
+    let manager = app.state::<ProjectManager>();
+    let _guard = manager
+        .operation_lock
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    require_workspace(&manager, expected_workspace)?;
+    let snapshot = load_active_unlocked(app, &manager)?;
+    require_project_revision(&snapshot.state, expected_last_modified)?;
+    read(&snapshot.state)
+}
+
 fn update_active_project<F>(
     app: &AppHandle,
     manager: &ProjectManager,
@@ -125,19 +158,23 @@ where
     require_workspace(manager, expected_workspace)?;
     let mut snapshot = load_active_unlocked(app, manager)?;
 
-    if snapshot.state.last_modified != expected_last_modified {
-        return Err(format!(
-            "PROJECT_CONFLICT: expected {}, current {}",
-            expected_last_modified, snapshot.state.last_modified
-        ));
-    }
+    require_project_revision(&snapshot.state, expected_last_modified)?;
 
     update(&mut snapshot.state)?;
     snapshot.state.synchronize_composition_sources();
     snapshot.state.last_modified = next_revision(expected_last_modified);
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
     project_storage::save_state(&workspace_dir, &snapshot.state)?;
+    emit_external_project_update(app, &snapshot, expected_last_modified, source)?;
+    Ok(snapshot)
+}
 
+fn emit_external_project_update(
+    app: &AppHandle,
+    snapshot: &ActiveProjectSnapshot,
+    expected_last_modified: &str,
+    source: &str,
+) -> Result<(), String> {
     app.emit(
         EXTERNAL_PROJECT_UPDATE_EVENT,
         ExternalProjectUpdate {
@@ -147,8 +184,86 @@ where
             source: source.to_string(),
         },
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())
+}
 
+fn replace_applied_style(
+    state: &mut ProjectState,
+    prompt: String,
+    preset_style_sample: Option<String>,
+) {
+    if let Some(board) = &mut state.storyboard {
+        board.style = prompt;
+        board.preset_style_sample = preset_style_sample;
+    } else {
+        state.storyboard = Some(Storyboard {
+            page_ids: storyboard_assets::project_page_ids(state),
+            style: prompt,
+            preset_style_sample,
+            ..Default::default()
+        });
+    }
+}
+
+fn persist_applied_style(
+    workspace: &std::path::Path,
+    mut state: ProjectState,
+    expected_last_modified: &str,
+    prompt: String,
+    sample: Option<PreparedImage>,
+) -> Result<ProjectState, String> {
+    require_project_revision(&state, expected_last_modified)?;
+    if !std::fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("PROJECT_CHANGED".into());
+    }
+    let stored = sample
+        .map(|sample| storyboard_assets::persist_reference_with_status(workspace, sample))
+        .transpose()?;
+    let filename = stored.as_ref().map(|(filename, _)| filename.clone());
+    replace_applied_style(&mut state, prompt, filename);
+    state.synchronize_composition_sources();
+    state.last_modified = next_revision(expected_last_modified);
+    if let Err(error) = project_storage::save_state(workspace, &state) {
+        if let Some((filename, true)) = stored {
+            // Only discard the asset created by this failed transaction. A
+            // reused digest may already be a hand-saved reference in the book.
+            let _ = std::fs::remove_file(
+                workspace
+                    .join(storyboard_assets::REFERENCE_DIRECTORY)
+                    .join(filename),
+            );
+        }
+        return Err(error);
+    }
+    Ok(state)
+}
+
+/// Adopt the verified generated display sample with the prompt in one project
+/// revision. Earlier sample files remain available to workspace undo history.
+pub(crate) fn apply_style_profile(
+    app: &AppHandle,
+    manager: &ProjectManager,
+    expected_workspace: &str,
+    expected_last_modified: &str,
+    prompt: String,
+    sample: Option<VerifiedPresetSample>,
+    source: &str,
+) -> Result<ActiveProjectSnapshot, String> {
+    let _guard = manager
+        .operation_lock
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED".to_string())?;
+    require_workspace(manager, expected_workspace)?;
+    let mut snapshot = load_active_unlocked(app, manager)?;
+    let directory = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
+    snapshot.state = persist_applied_style(
+        &directory,
+        snapshot.state,
+        expected_last_modified,
+        prompt,
+        sample.map(VerifiedPresetSample::into_image),
+    )?;
+    emit_external_project_update(app, &snapshot, expected_last_modified, source)?;
     Ok(snapshot)
 }
 
@@ -169,6 +284,7 @@ pub fn replace_story_script(
         expected_last_modified,
         source,
         move |state| {
+            require_same_story_shape(state.story_script(language.as_deref())?, &script)?;
             let updates_legacy_language = state.languages.is_empty()
                 && language
                     .as_deref()
@@ -182,6 +298,32 @@ pub fn replace_story_script(
             Ok(())
         },
     )
+}
+
+fn require_same_story_shape(current: &str, next: &str) -> Result<(), String> {
+    fn body_labels(script: &str) -> BTreeSet<&str> {
+        script
+            .match_indices('[')
+            .filter_map(|(start, _)| {
+                let (tag, _) = script[start + 1..].split_once(']')?;
+                if !crate::project_model::valid_story_region_tag(tag) {
+                    return None;
+                }
+                // A caption slot does not create a new identity for its page.
+                // Zero is the legacy numeric alias for front matter.
+                let label = tag.split('.').next()?.trim_start_matches('0');
+                (!label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then_some(label)
+            })
+            .collect()
+    }
+
+    if crate::project_model::has_story_title(current) != crate::project_model::has_story_title(next)
+        || body_labels(current) != body_labels(next)
+    {
+        return Err("STORY_SCRIPT_STRUCTURE_REQUIRES_EDITOR".into());
+    }
+    Ok(())
 }
 
 pub fn set_page_text_position(
@@ -463,6 +605,14 @@ pub(crate) fn active_project_for_workspace(
 mod tests {
     use super::validate_story_script;
 
+    fn reference_image(color: u8) -> crate::local_image_import::PreparedImage {
+        let mut output = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 2, image::Rgb([color, 0, 0]))
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        crate::local_image_import::prepare_image(output.into_inner()).unwrap()
+    }
+
     #[test]
     fn workspace_checks_reject_a_missing_or_replaced_canvas() {
         let manager = crate::project_manager::ProjectManager::default();
@@ -481,9 +631,211 @@ mod tests {
     }
 
     #[test]
+    fn style_adoption_updates_only_prompt_and_preserves_existing_reference_bytes() {
+        use crate::project_model::{ProjectState, Storyboard, StoryboardCharacter};
+        use crate::storyboard_assets::{persist_reference, REFERENCE_DIRECTORY};
+        let workspace = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let old_reference = persist_reference(workspace.path(), reference_image(1)).unwrap();
+        let character_reference = persist_reference(workspace.path(), reference_image(2)).unwrap();
+        let board = Storyboard {
+            source: "Manuscript".into(),
+            scenes: [("body".into(), "Forest".into())].into(),
+            page_ids: vec!["body".into()],
+            style: "Old style".into(),
+            references: vec![old_reference.clone()],
+            characters: vec![StoryboardCharacter {
+                id: "cat".into(),
+                name: "Cat".into(),
+                description: "A cat".into(),
+                reference: Some(character_reference.clone()),
+            }],
+            ..Default::default()
+        };
+        let mut state = ProjectState {
+            last_modified: "captured-revision".into(),
+            storyboard: Some(board.clone()),
+            ..ProjectState::default()
+        };
+        assert!(super::require_project_revision(&state, "stale-revision").is_err());
+        assert!(super::require_project_revision(&state, "captured-revision").is_ok());
+        super::replace_applied_style(&mut state, "New style".into(), None);
+        let updated = state.storyboard.as_ref().unwrap();
+        assert_eq!(updated.style, "New style");
+        assert_eq!(updated.references, board.references);
+        assert_eq!(updated.characters, board.characters);
+        assert_eq!(updated.source, board.source);
+        assert_eq!(updated.scenes, board.scenes);
+        assert_eq!(updated.page_ids, board.page_ids);
+        let directory = workspace.path().join(REFERENCE_DIRECTORY);
+        assert_eq!(
+            std::fs::read(directory.join(old_reference)).unwrap(),
+            reference_image(1).bytes
+        );
+        assert_eq!(
+            std::fs::read(directory.join(character_reference)).unwrap(),
+            reference_image(2).bytes
+        );
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn preset_sample_switch_and_text_only_keep_all_six_curated_references() {
+        use crate::project_model::{ProjectState, Storyboard};
+        use crate::storyboard_assets::{persist_reference, reference_path};
+
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = directory.path();
+        let curated = (1..=6)
+            .map(|color| persist_reference(workspace, reference_image(color)).unwrap())
+            .collect::<Vec<_>>();
+        let legacy = ProjectState {
+            last_modified: "legacy-revision".into(),
+            storyboard: Some(Storyboard {
+                style: "Preset A".into(),
+                references: curated.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let first = super::persist_applied_style(
+            workspace,
+            legacy,
+            "legacy-revision",
+            "Preset A".into(),
+            Some(reference_image(42)),
+        )
+        .unwrap();
+        let a = first.storyboard.as_ref().unwrap();
+        let a_sample = a.preset_style_sample.clone().unwrap();
+        assert_eq!(a.references, curated);
+        assert_eq!(
+            a.effective_style_references(),
+            std::iter::once(a_sample.clone())
+                .chain(curated.iter().take(5).cloned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            std::fs::read(reference_path(workspace, &a_sample).unwrap()).unwrap(),
+            reference_image(42).bytes
+        );
+
+        let revision = first.last_modified.clone();
+        let second = super::persist_applied_style(
+            workspace,
+            first,
+            &revision,
+            "Preset B".into(),
+            Some(reference_image(3)),
+        )
+        .unwrap();
+        let b = second.storyboard.as_ref().unwrap();
+        assert_eq!(b.style, "Preset B");
+        assert_eq!(b.preset_style_sample.as_deref(), Some(curated[2].as_str()));
+        assert_eq!(b.references, curated);
+        let ordered = b.effective_style_references();
+        assert_eq!(ordered.len(), 6);
+        assert_eq!(ordered.first(), curated.get(2));
+        assert_eq!(
+            ordered.iter().filter(|name| *name == &curated[2]).count(),
+            1
+        );
+        assert!(!ordered.contains(&a_sample));
+
+        let revision = second.last_modified.clone();
+        let text_only =
+            super::persist_applied_style(workspace, second, &revision, "Only words".into(), None)
+                .unwrap();
+        let board = text_only.storyboard.unwrap();
+        assert_eq!(board.style, "Only words");
+        assert!(board.preset_style_sample.is_none());
+        assert_eq!(board.effective_style_references(), curated);
+        for (index, name) in board.references.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(reference_path(workspace, name).unwrap()).unwrap(),
+                reference_image(index as u8 + 1).bytes
+            );
+        }
+    }
+
+    #[test]
+    fn preset_sample_staging_rolls_back_only_new_bytes_on_project_write_error() {
+        use crate::project_model::ProjectState;
+        use crate::storyboard_assets::{persist_reference, REFERENCE_DIRECTORY};
+
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = directory.path();
+        let existing = persist_reference(workspace, reference_image(7)).unwrap();
+        let references = workspace.join(REFERENCE_DIRECTORY);
+        let state = ProjectState {
+            last_modified: "captured".into(),
+            ..Default::default()
+        };
+        assert!(super::persist_applied_style(
+            workspace,
+            state.clone(),
+            "stale",
+            "New preset".into(),
+            Some(reference_image(8))
+        )
+        .is_err());
+        assert_eq!(std::fs::read_dir(&references).unwrap().count(), 1);
+
+        // An actual file rename failure after staging must leave no new asset.
+        std::fs::create_dir(workspace.join(crate::project_storage::PROJECT_STATE_FILENAME))
+            .unwrap();
+        assert!(super::persist_applied_style(
+            workspace,
+            state.clone(),
+            "captured",
+            "New preset".into(),
+            Some(reference_image(8))
+        )
+        .is_err());
+        assert!(super::persist_applied_style(
+            workspace,
+            state,
+            "captured",
+            "Deduped preset".into(),
+            Some(reference_image(7))
+        )
+        .is_err());
+        assert_eq!(std::fs::read_dir(&references).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(references.join(existing)).unwrap(),
+            reference_image(7).bytes
+        );
+    }
+
+    #[test]
     fn accepts_supported_bilingual_tags() {
         let script = "[封面]\n标题\n\n[Title]\n副标题\n\n[12]\n正文\n\n[作者]\n姓名";
         assert!(validate_story_script(script).is_ok());
+    }
+
+    #[test]
+    fn legacy_script_replacement_accepts_wording_and_regions_but_guards_physical_shape() {
+        let before = "[Cover] Before [Title] Front matter\n[1] One\n[3] Three";
+        assert!(super::require_same_story_shape(before,
+            "[封面] New [扉页] Title [扉页.2] Subtitle\n[1] New one [1.2] Sidebar\n[3] New three\n[作者] New byline"
+        ).is_ok());
+        assert!(super::require_same_story_shape(
+            "[Cover] Cover [0.2] Caption [01] One [003.2] Three",
+            "[Cover] Revised [000.1] Caption [1.1] One [001.3] Sidebar [3] Three",
+        )
+        .is_ok());
+        for changed in [
+            "[Title] Title\n[1] One [2] New\n[3] Three",
+            "[Title] Title\n[1] One [099.2] New page caption\n[3] Three",
+            "[Title] Title\n[1] One",
+            "[Title] Title\n[1] One\n[4] Renumbered",
+            "[Title] Title\n[1] One\n[04.1] Renumbered caption",
+            "[1] One\n[3] Three",
+        ] {
+            assert_eq!(
+                super::require_same_story_shape(before, changed).unwrap_err(),
+                "STORY_SCRIPT_STRUCTURE_REQUIRES_EDITOR"
+            );
+        }
     }
 
     #[test]

@@ -273,6 +273,22 @@ pub(crate) fn reference_path(workspace: &Path, filename: &str) -> Result<PathBuf
     Ok(path)
 }
 
+pub(crate) fn verify_preset_sample(workspace: &Path, filename: &str) -> Result<(), String> {
+    let path = reference_path(workspace, filename)?;
+    // `reference_path` already validates the name's digest and extension fields.
+    let expected = filename
+        .strip_prefix(REFERENCE_PREFIX)
+        .and_then(|name| name.split_once('.'))
+        .map(|(digest, _)| digest)
+        .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+    let file = File::open(path).map_err(|_| "STORYBOARD_REFERENCE_MISSING")?;
+    let bytes = read_bounded(file, MAX_FILE_BYTES, "STORYBOARD_REFERENCE_INVALID")?;
+    if format!("{:x}", Sha256::digest(bytes)) != expected {
+        return Err("STYLE_PROFILE_HASH_MISMATCH".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_attachment_names(attachments: &[String]) -> Result<(), String> {
     if attachments.len() > MAX_CHAT_ATTACHMENTS {
         return Err("STORYBOARD_REFERENCE_LIMIT".to_string());
@@ -502,6 +518,13 @@ pub async fn storyboard_collect_style_references(
 }
 
 pub(crate) fn persist_reference(workspace: &Path, image: PreparedImage) -> Result<String, String> {
+    persist_reference_with_status(workspace, image).map(|(filename, _)| filename)
+}
+
+pub(crate) fn persist_reference_with_status(
+    workspace: &Path,
+    image: PreparedImage,
+) -> Result<(String, bool), String> {
     let filename = format!(
         "{REFERENCE_PREFIX}{:x}.{}",
         Sha256::digest(&image.bytes),
@@ -525,7 +548,7 @@ pub(crate) fn persist_reference(workspace: &Path, image: PreparedImage) -> Resul
             if existing != image.bytes {
                 return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string());
             }
-            return Ok(filename);
+            return Ok((filename, false));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         _ => return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string()),
@@ -537,7 +560,7 @@ pub(crate) fn persist_reference(workspace: &Path, image: PreparedImage) -> Resul
         let _ = fs::remove_file(temporary);
         return Err("STORYBOARD_REFERENCE_WRITE_FAILED".to_string());
     }
-    Ok(filename)
+    Ok((filename, true))
 }
 
 fn prepare_data_url(url: &str) -> Result<PreparedImage, String> {
@@ -971,6 +994,7 @@ mod tests {
                         reference: Some(filename.clone()),
                     },
                 ],
+                ..Default::default()
             }),
             ..Default::default()
         };

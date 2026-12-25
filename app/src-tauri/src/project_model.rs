@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[path = "project_composition.rs"]
@@ -338,8 +338,50 @@ pub struct Storyboard {
     pub source: String,
     pub style: String,
     pub references: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_style_sample: Option<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub illustration_continuity: HashMap<String, HashMap<String, IllustrationContinuity>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub characters: Vec<StoryboardCharacter>,
+}
+
+pub(crate) const LEGACY_ILLUSTRATION_SLOT: &str = "@page";
+pub(crate) const MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS: usize = 12;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct IllustrationContinuity {
+    pub image: String,
+    pub requirements: Vec<String>,
+}
+
+impl Storyboard {
+    pub(crate) fn effective_style_references(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.preset_style_sample
+            .iter()
+            .chain(&self.references)
+            .filter(|&filename| seen.insert(filename.as_str()))
+            .take(6)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn illustration_requirements(
+        &self,
+        page_id: &str,
+        region_id: Option<&str>,
+        active_image: &str,
+    ) -> &[String] {
+        self.illustration_continuity
+            .get(page_id)
+            .and_then(|page| page.get(region_id.unwrap_or(LEGACY_ILLUSTRATION_SLOT)))
+            .filter(|entry| {
+                entry.image == active_image
+                    && entry.requirements.len() <= MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS
+            })
+            .map_or(&[], |entry| entry.requirements.as_slice())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1127,6 +1169,45 @@ mod tests {
             serialized["languages"]["zh-CN"]["page_text_overrides"]["1"]["text_effects"]
                 ["wash_style"],
             "soft"
+        );
+    }
+
+    #[test]
+    fn illustration_continuity_round_trips_only_its_exact_page_region_and_image() {
+        let old: super::Storyboard =
+            serde_json::from_value(serde_json::json!({"page_ids":["p1"]})).unwrap();
+        let old_wire = serde_json::to_value(old).unwrap();
+        assert!(old_wire.get("illustration_continuity").is_none());
+        assert!(old_wire.get("preset_style_sample").is_none());
+        let board: super::Storyboard = serde_json::from_value(serde_json::json!({
+            "page_ids":["p1"], "preset_style_sample":"sample.png",
+            "illustration_continuity":{"p1":{
+                "@page":{"image":"whole.png","requirements":["The kettle is red."]},
+                "image-2":{"image":"second.png","requirements":["The fox faces left."]}
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            board.illustration_requirements("p1", None, "whole.png"),
+            ["The kettle is red."]
+        );
+        assert_eq!(
+            board.illustration_requirements("p1", Some("image-2"), "second.png"),
+            ["The fox faces left."]
+        );
+        assert!(board
+            .illustration_requirements("p1", Some("image-1"), "second.png")
+            .is_empty());
+        assert!(board
+            .illustration_requirements("p2", None, "whole.png")
+            .is_empty());
+        assert!(board
+            .illustration_requirements("p1", Some("image-2"), "whole.png")
+            .is_empty());
+        assert_eq!(
+            serde_json::from_value::<super::Storyboard>(serde_json::to_value(&board).unwrap())
+                .unwrap(),
+            board
         );
     }
 }

@@ -224,6 +224,11 @@ export interface StoryCharacter {
   reference?: string;
 }
 
+export interface IllustrationContinuity {
+  image: string;
+  requirements: string[];
+}
+
 export interface Storyboard {
   page_ids: string[];
   scenes: Record<string, string>;
@@ -231,6 +236,8 @@ export interface Storyboard {
   style: string;
   references: string[];
   characters?: StoryCharacter[];
+  preset_style_sample?: string;
+  illustration_continuity?: Record<string, Record<string, IllustrationContinuity>>;
 }
 
 export interface ProjectState {

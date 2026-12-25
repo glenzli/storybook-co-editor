@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { ClipboardPaste, Copy, RotateCcw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ImageAdjustments, PageImageRegion, ProjectState, SelectiveColor } from '../../project/model';
@@ -60,6 +60,7 @@ interface ImageInspectorProps {
   updateProjectState: (updates: Partial<ProjectState>) => void;
   region?: PageImageRegion;
   onRegionChange?: (adjustments: Partial<ImageAdjustments>, fit?: PageImageRegion['fit']) => void;
+  frameGeometry?: ReactNode;
 }
 
 const DEFAULT_REGION_ADJUSTMENTS: ImageAdjustments = {
@@ -68,7 +69,7 @@ const DEFAULT_REGION_ADJUSTMENTS: ImageAdjustments = {
   tint: 0, selective_colors: [], remove_white_bg: 0, remove_bg_color: '#ffffff',
 };
 
-export function CanvasImageInspector({ project, index, imageMeta, hasImage, colors, isCurrent, updateProjectState, region, onRegionChange }: ImageInspectorProps) {
+export function CanvasImageInspector({ project, index, imageMeta, hasImage, colors, isCurrent, updateProjectState, region, onRegionChange, frameGeometry }: ImageInspectorProps) {
   const { t } = useTranslation();
   const key = String(index);
   const overrides = project.image_adjustments || {};
@@ -108,45 +109,59 @@ export function CanvasImageInspector({ project, index, imageMeta, hasImage, colo
   };
   const actionStyle = 'flex min-w-0 flex-1 items-center justify-center gap-1 rounded border border-border px-1 py-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40';
 
+  const summaryStyle = 'cursor-pointer rounded py-0.5 font-semibold text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary';
   return <>
-    <div role="group" aria-label={t('rightSidebar.imageAdjustments')} className="flex min-w-0 gap-1" data-image-actions>
-      <button type="button" className={actionStyle} title={t('rightSidebar.copyAdjustments')} aria-label={t('rightSidebar.copyAdjustments')}
-        data-image-copy onClick={copyAdjustments}><Copy size={13} aria-hidden="true" />{t('rightSidebar.copyShort')}</button>
-      <button type="button" className={actionStyle} aria-label={t('rightSidebar.paste')} disabled={!hasClipboard}
-        data-image-paste onClick={() => { if (clipboardAdjustments) replaceAdjustments(clipboardAdjustments); }}><ClipboardPaste size={13} aria-hidden="true" />{t('rightSidebar.paste')}</button>
-      <button type="button" className={actionStyle} title={t('rightSidebar.reset')} aria-label={t('rightSidebar.reset')} disabled={region ? !Object.keys(adjustment).length : !(key in overrides)}
-        data-image-reset onClick={() => replaceAdjustments({})}><RotateCcw size={13} aria-hidden="true" />{t('rightSidebar.resetShort')}</button>
-    </div>
-
-    <InspectorGroup id="composition" title={t('rightSidebar.composition')}>
-      {(hasImage || region) && <div role="group" aria-label={t('rightSidebar.imageFit')} className="grid grid-cols-2 gap-1 rounded border border-border bg-muted/50 p-0.5">
+    {(hasImage || region) && <InspectorGroup id="composition" title={t('rightSidebar.imageFraming')}>
+      <div role="group" aria-label={t('rightSidebar.imageFit')} className="grid grid-cols-2 gap-1 rounded border border-border bg-muted/50 p-0.5">
         {([{ name: 'contain', scale: 1, label: t('rightSidebar.fitImage') }, { name: 'cover', scale: coverScale, label: t('rightSidebar.fillImage') }] as const).map(fit => {
-          const pressed = region ? region.fit === fit.name : hasImage && centered && fit.scale !== undefined && Math.abs(fit.scale - scale) < 0.0001;
-          return <button type="button" key={fit.name} data-image-fit={fit.name} disabled={(!hasImage && !region) || fit.scale === undefined}
+          const pressed = region ? region.fit === fit.name : centered && fit.scale !== undefined && Math.abs(fit.scale - scale) < 0.0001
+            && (fit.name === 'contain' || Math.abs(fit.scale - 1) >= .0001);
+          return <button type="button" key={fit.name} data-image-fit={fit.name} disabled={fit.scale === undefined}
             aria-pressed={pressed} onClick={() => { if (fit.scale !== undefined) chooseFit(fit.name, fit.scale); }}
             className={`rounded px-1 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40 ${pressed ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
             {fit.label}
           </button>;
         })}
-      </div>}
+      </div>
       {hasImage && <>
-      <SliderControl field="scale" label={t('rightSidebar.scale')} value={scale} min={0.1} max={Math.max(3, Math.ceil((coverScale || 1) * 20) / 20, scale)} step={0.05}
-        defaultValue={1} unit="×" valueFormat={value => value.toFixed(2)} onChange={value => updateAdjustment({ scale: value })} />
-      <div className="grid min-w-0 gap-x-3 gap-y-2" style={responsiveControls}>
-        <SliderControl field="offset-x" label={t('rightSidebar.horizontalOffset')} value={offsetX} min={-100} max={100} defaultValue={0} unit="%" onChange={value => updateAdjustment({ offset_x: value })} />
-        <SliderControl field="offset-y" label={t('rightSidebar.verticalOffset')} value={offsetY} min={-100} max={100} defaultValue={0} unit="%" onChange={value => updateAdjustment({ offset_y: value })} />
-      </div></>}
-      <ColorPickerPanel colors={colors} value={adjustment.bg_color || 'transparent'} allowTransparent isCurrent={isCurrent}
-        onChange={color => updateAdjustment({ bg_color: color })} title={t(region ? 'layout.regionBackground' : 'rightSidebar.canvasColor')} />
-    </InspectorGroup>
+        <SliderControl field="scale" label={t('rightSidebar.imageZoom')} value={scale} min={0.1} max={Math.max(3, Math.ceil((coverScale || 1) * 20) / 20, scale)} step={0.05}
+          defaultValue={1} unit="×" valueFormat={value => value.toFixed(2)} onChange={value => updateAdjustment({ scale: value })} />
+        <div className="grid min-w-0 grid-cols-2 gap-2">
+          <SliderControl field="offset-x" label={t('rightSidebar.imagePanX')} value={offsetX} min={-100} max={100} defaultValue={0} unit="%" stacked onChange={value => updateAdjustment({ offset_x: value })} />
+          <SliderControl field="offset-y" label={t('rightSidebar.imagePanY')} value={offsetY} min={-100} max={100} defaultValue={0} unit="%" stacked onChange={value => updateAdjustment({ offset_y: value })} />
+        </div>
+      </>}
+    </InspectorGroup>}
 
-    {hasImage && <><InspectorGroup id="tone" title={t('rightSidebar.lightAndColor')}>
+    {hasImage && <InspectorGroup id="tone" title={t('rightSidebar.lightAndColor')}>
       <div className="grid min-w-0 gap-x-3 gap-y-2" style={responsiveControls}>{TONE_CONTROLS.map(toneSlider)}</div>
-    </InspectorGroup>
+    </InspectorGroup>}
 
-    <details data-canvas-inspector-section="advanced" className="border-t border-border pt-2.5 text-xs">
-      <summary className="cursor-pointer rounded py-0.5 font-semibold text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">{t('rightSidebar.advancedAdjustments')}</summary>
+    {frameGeometry && <details data-canvas-inspector-section="image-frame" className="border-t border-border pt-2.5 text-xs">
+      <summary className={summaryStyle}>{t('rightSidebar.imageFrame')}</summary>
+      <div className="grid gap-2 pt-2.5">
+        {frameGeometry}
+        <ColorPickerPanel colors={colors} value={adjustment.bg_color || 'transparent'} allowTransparent isCurrent={isCurrent}
+          onChange={color => updateAdjustment({ bg_color: color })} title={t(region ? 'layout.regionBackground' : 'rightSidebar.canvasColor')} />
+      </div>
+    </details>}
+
+    {hasImage && <details data-canvas-inspector-section="advanced" className="border-t border-border pt-2.5 text-xs">
+      <summary className={summaryStyle}>{t('rightSidebar.advancedAdjustments')}</summary>
       <div className="grid min-w-0 gap-3 pt-2.5">
+        <div role="group" aria-label={t('rightSidebar.imageAdjustments')} className="grid min-w-0 grid-cols-2 gap-1" data-image-actions>
+          <button type="button" className={actionStyle} data-image-copy onClick={copyAdjustments}>
+            <Copy size={13} className="shrink-0" aria-hidden="true" />{t('rightSidebar.copyAdjustments')}
+          </button>
+          <button type="button" className={actionStyle} disabled={!hasClipboard} data-image-paste
+            onClick={() => { if (clipboardAdjustments) replaceAdjustments(clipboardAdjustments); }}>
+            <ClipboardPaste size={13} className="shrink-0" aria-hidden="true" />{t('rightSidebar.pasteAdjustments')}
+          </button>
+          <button type="button" className={`${actionStyle} col-span-2`} disabled={region ? !Object.keys(adjustment).length : !(key in overrides)}
+            data-image-reset onClick={() => replaceAdjustments({})}>
+            <RotateCcw size={13} className="shrink-0" aria-hidden="true" />{t('rightSidebar.resetAdjustments')}
+          </button>
+        </div>
         <div className="grid min-w-0 gap-x-3 gap-y-2" style={responsiveControls}>{ADVANCED_TONE_CONTROLS.map(toneSlider)}</div>
         <div className="grid min-w-0 gap-2 border-t border-border pt-2">
           <ColorPickerPanel colors={colors} value={adjustment.remove_bg_color || '#ffffff'} isCurrent={isCurrent}
@@ -174,7 +189,7 @@ export function CanvasImageInspector({ project, index, imageMeta, hasImage, colo
           </div>)}
         </div>
       </div>
-    </details></>}
+    </details>}
   </>;
 }
 

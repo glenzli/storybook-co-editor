@@ -3,15 +3,23 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
 import { resolveProjectLanguageState } from '../../project/languages';
-import type { ProjectState } from '../../project/model';
-import { getStoryboard } from '../../project/storyboard';
+import type { ProjectState, RegionRect } from '../../project/model';
+import { getStoryboard, storyboardStyleReferences } from '../../project/storyboard';
 import {
-  getStudioImageRegion, isStudioAttachments, isStudioGeneratedImageFilename, isStudioImageFilename, isStudioSceneText,
-  type StudioAction, type StudioContext, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext,
+  getStudioImageRegion, isIllustrationAutoRefine, isIllustrationRestyle, isStudioAttachments, isStudioGeneratedImageFilename, isStudioImageFilename, isStudioSceneText,
+  validStudioRestylePlan, type IllustrationAutoRefine, type IllustrationRestyle, type StudioAction, type StudioContext, type StudioDockProps,
+  type StudioImageRegionContext, type StudioPageContext,
 } from '../../storyboard/contract';
 import { codexModelParams, type CodexStudioSelection } from './studioModels';
-import { storyIllustrationReferences, type IllustrationRequest } from './studioRequests';
+import { hasTurnStyleReferences, storyIllustrationReferences, type IllustrationRequest } from './studioRequests';
 import { buildStoryPages, layoutStoryPageText } from '../../utils/storyPageRenderer';
+import { notifyIllustrationReady, type IllustrationNotificationTarget, type NotifiedIllustrationView } from './illustrationNotifications';
+import { drawIllustrationRestyle, planIllustrationRestyle, reviewIllustrationRestyle, type IllustrationRestylePlan, type RestyleSceneDraft } from './illustrationRestyle';
+import {
+  approvedIllustrationRequirements, DEFAULT_CONTINUOUS_ATTEMPTS, planIllustrationContinuity, planIllustrationReview, readIllustrationEditRect,
+  reviewIllustrationContinuity, reviewIllustrationVariant, runIllustrationRefinement,
+  type IllustrationAttempt, type IllustrationReviewBasis, type IllustrationVariant, type RefinementProgress,
+} from './illustrationRefinement';
 
 type JobStatus = 'queued' | 'drawing' | 'applying' | 'review' | 'applied' | 'kept' | 'failed';
 const SERVICE_ERRORS = new Set([
@@ -31,24 +39,81 @@ export interface IllustrationJob {
   instructions: string;
   review?: boolean;
   originRequestId?: string;
+  retryRootId?: string;
   decisionRevision?: string;
   attachments?: string[];
   variant: number;
   selection?: CodexStudioSelection;
   plannedScene?: string;
   refinement?: { scene: string; candidateId?: string; candidateImage?: string; preparedScene?: string; preparedSceneIsDraft?: boolean };
+  autoRefine?: IllustrationAutoRefine;
+  continuity?: { maxAttempts: number; revision: string; draft?: RestyleSceneDraft };
+  restyle?: IllustrationRestyle;
+  restyleRevision?: string;
+  restyleDraft?: RestyleSceneDraft;
+  autoProgress?: RefinementProgress;
+  recordedAttemptCount?: number;
   status: JobStatus;
   startedAt?: number;
   candidate?: string;
   proposedScene?: string;
+  manualAdoptingAttempt?: number;
+  manualAdoptedAttempt?: number;
+  manualAdoptionError?: { attempt: number; message: string };
+  manualAdoptionAvailable?: boolean;
   appearance?: string;
   stale?: boolean;
   error?: string;
 }
 
-interface IllustrationCandidate {
-  candidate: string;
-  proposedScene?: string;
+export function renderedIllustrationAttemptCount(job: Pick<IllustrationJob, 'autoProgress' | 'recordedAttemptCount'>) {
+  return job.autoProgress?.attempts?.length ?? job.recordedAttemptCount ?? 0;
+}
+
+export function illustrationJobForResult(jobs: readonly IllustrationJob[], originRequestId: string,
+  target: { workspaceId: string; language: string; pageId: string; regionId?: string }) {
+  const matching = jobs.filter(job => job.originRequestId === originRequestId && job.workspaceId === target.workspaceId
+    && job.language === target.language && job.page.id === target.pageId && (target.regionId === undefined || job.region?.id === target.regionId));
+  matching.reverse();
+  return matching.find(manuallyAdopted)
+    ?? matching.find(job => renderedIllustrationAttemptCount(job) > 0 || job.status === 'review' && job.candidate)
+    ?? matching[0];
+}
+
+function isCompletedJob(job: IllustrationJob) {
+  return job.status === 'applied' || job.status === 'kept';
+}
+
+function manuallyAdopted(job: IllustrationJob) {
+  return job.status === 'applied' && job.manualAdoptedAttempt !== undefined;
+}
+
+function retainReplacedJob(job: IllustrationJob) {
+  return renderedIllustrationAttemptCount(job) > 0 ? [{ ...job, status: 'kept' as const }] : [];
+}
+
+type IllustrationCandidate = Pick<IllustrationVariant, 'candidate'>;
+type IllustrationAdoption = IllustrationCandidate & { manualAttempt?: number };
+
+export function canAdoptReviewedAttempt(job: IllustrationJob, attempt: IllustrationAttempt) {
+  return job.status === 'review' && !job.stale && attempt.status === 'reviewed' && attempt.decision === 'eligible'
+    && job.autoProgress?.best?.attempt === attempt.attempt && job.candidate === attempt.candidate;
+}
+
+export function sceneForIllustrationAdoption(job: IllustrationJob, filename = job.candidate): string | undefined {
+  if (!filename) return undefined;
+  if (job.autoRefine || job.continuity || job.restyle || job.autoProgress) {
+    const best = job.autoProgress?.best;
+    return best?.candidate === filename ? best.review?.adoptableScene : undefined;
+  }
+  // A first draw may use the author's explicit draft or the standalone tool scene.
+  if (job.original || job.refinement?.candidateId || job.refinement?.candidateImage) return undefined;
+  const explicit = job.plannedScene ?? (job.refinement?.preparedSceneIsDraft ? job.refinement.preparedScene : undefined);
+  return isStudioSceneText(explicit) && explicit.trim() ? explicit : undefined;
+}
+
+function stagedIllustration(job: IllustrationJob, { candidate }: IllustrationCandidate) {
+  return { candidate, proposedScene: sceneForIllustrationAdoption(job, candidate) };
 }
 
 export interface IllustrationSnapshot {
@@ -59,12 +124,15 @@ export interface IllustrationSnapshot {
 type IllustrationEditor = Pick<StudioDockProps, 'context' | 'project' | 'apply' | 'enabled'>
   & Partial<Pick<StudioDockProps, 'getProjectSnapshot' | 'prepareGeneration'>>;
 
+type NotifiedIllustration = IllustrationNotificationTarget & { image: string; applied: boolean };
+
 interface RunningJob {
   id: string;
   requestId: string;
   cancelled: boolean;
   sent: boolean;
   phase: 'drawing' | 'applying';
+  stopReason?: 'stopped' | 'disconnected';
 }
 
 function readStudioContext(props: Pick<StudioDockProps, 'context'>) {
@@ -84,7 +152,15 @@ function captureJob(
   if (request.regionId !== undefined ? !region : page.composed) return null;
   const original = region ? region.source : page.hasImage ? project.visible_images[page.index] : undefined;
   if (original !== undefined && !isStudioImageFilename(original)) return null;
+  const autoRefine = request.autoRefine;
+  if (autoRefine !== undefined && (!isIllustrationAutoRefine(autoRefine) || request.review === false)) return null;
   if (request.review === false && region && original) return null;
+  const restyle = request.restyle;
+  const continuous = !restyle && Boolean(original || request.candidateId);
+  if (restyle !== undefined && (!isIllustrationRestyle(restyle) || !validStudioRestylePlan([request]) || !original
+      || !hasTurnStyleReferences(restyle, request.attachments)
+      || (restyle.styleSource === 'project' && !context.style.trim()
+        && !storyboardStyleReferences(getStoryboard(project)).some(file => file !== original && isStudioImageFilename(file))))) return null;
   const job: Omit<IllustrationJob, 'variant'> = {
     id: crypto.randomUUID(),
     workspaceId: context.workspaceId,
@@ -99,9 +175,16 @@ function captureJob(
     ...(request.attachments?.length && { attachments: [...request.attachments] }),
     plannedScene: request.proposedScene ?? request.scene,
     selection: selection.model ? { ...selection } : undefined,
+    ...(!continuous && autoRefine && { autoRefine: { maxAttempts: autoRefine.maxAttempts } }),
+    ...(continuous && { continuity: { maxAttempts: autoRefine?.maxAttempts ?? DEFAULT_CONTINUOUS_ATTEMPTS, revision: context.lastModified,
+      ...(request.preparedSceneIsDraft && request.proposedScene !== undefined
+        && { draft: { base: region?.scene ?? page.scene, text: request.proposedScene } }) } }),
+    ...(restyle && { restyle: structuredClone(restyle), restyleRevision: context.lastModified }),
+    ...(restyle && request.preparedSceneIsDraft && request.proposedScene !== undefined
+      && { restyleDraft: { base: region?.scene ?? page.scene, text: request.proposedScene } }),
     status: 'queued',
   };
-  if (region) job.appearance = illustrationAppearance(job, { project, context }, page.index);
+  if (region || autoRefine || restyle || continuous) job.appearance = illustrationAppearance(job, { project, context }, page.index);
   return job;
 }
 
@@ -122,15 +205,27 @@ function sameRegionBasis(left: StudioImageRegionContext, right: StudioImageRegio
     && Math.abs(left.rect.width / left.rect.height - right.rect.width / right.rect.height) <= 1e-9;
 }
 
-function illustrationAppearance(job: Pick<IllustrationJob, 'original' | 'attachments' | 'region'>, snapshot: IllustrationSnapshot, pageIndex: number) {
+function illustrationAppearance(job: Pick<IllustrationJob, 'original' | 'attachments' | 'page' | 'region' | 'restyle' | 'continuity'>,
+  snapshot: IllustrationSnapshot, pageIndex: number) {
   const { context, project } = snapshot;
+  const board = getStoryboard(project);
+  if (job.restyle) return JSON.stringify([
+    context.canvasWidth, context.canvasHeight,
+    job.restyle.styleSource === 'project' ? [context.style, board.preset_style_sample, storyboardStyleReferences(board)] : job.restyle.styleAttachmentFilenames,
+  ]);
   const { references, characters } = storyIllustrationReferences(project, pageIndex, job.original);
-  const stableReferences = job.region ? getStoryboard(project).references : references;
+  const stableReferences = job.region ? storyboardStyleReferences(board) : references;
   return JSON.stringify([context.style, stableReferences, characters, job.region ? regionAspect(job.region, context) : [context.canvasWidth, context.canvasHeight],
-    !job.region && context.pages[pageIndex]?.role === 'cover' ? context.author : '', job.attachments ?? []]);
+    !job.region && context.pages[pageIndex]?.role === 'cover' ? context.author : '', job.attachments ?? [], board.preset_style_sample,
+    job.continuity ? board.illustration_continuity?.[job.page.id]?.[job.region?.id ?? '@page'] : undefined]);
 }
 
-function illustrationTargetMatches(job: Pick<IllustrationJob, 'workspaceId' | 'language' | 'page' | 'region' | 'original' | 'pageSource' | 'appearance' | 'attachments'>,
+function illustrationCaption(page: StudioPageContext, region?: StudioImageRegionContext) {
+  return region ? (page.regions ?? []).flatMap(item => item.kind === 'text' ? [item.text] : [])
+    .filter(Boolean).join('\n\n').slice(0, 8000) : page.text;
+}
+
+function illustrationTargetMatches(job: Pick<IllustrationJob, 'workspaceId' | 'language' | 'page' | 'region' | 'original' | 'pageSource' | 'appearance' | 'attachments' | 'autoRefine' | 'restyle' | 'continuity'>,
   snapshot: IllustrationSnapshot) {
   const { context, project } = snapshot;
   const page = context.pages.find(candidate => candidate.id === job.page.id);
@@ -139,7 +234,10 @@ function illustrationTargetMatches(job: Pick<IllustrationJob, 'workspaceId' | 'l
   }
   if (job.region) {
     const region = getStudioImageRegion(context, page.id, job.region.id);
+    const originalRegion = job.region;
     return Boolean(region && sameRegionBasis(job.region, region)
+      && (!(job.restyle || job.continuity) || (['x', 'y', 'width', 'height'] as const).every(field => region.rect[field] === originalRegion.rect[field]))
+      && (!(job.autoRefine || job.restyle || job.continuity) || illustrationCaption(job.page, job.region) === illustrationCaption(page, region))
       && (!job.appearance || job.appearance === illustrationAppearance(job, snapshot, page.index)));
   }
   if (page.composed) return false;
@@ -177,7 +275,12 @@ function findReviewCandidate(jobs: IllustrationJob[], base: IllustrationJob, sna
 
 const isWorking = (job: IllustrationJob) => job.status === 'queued' || job.status === 'drawing' || job.status === 'applying';
 
-function refinementSourceAvailable(job: IllustrationJob, jobs: IllustrationJob[]) {
+function otherWorkAtIllustrationTarget(job: IllustrationJob, jobs: IllustrationJob[]) {
+  return jobs.some(item => item.id !== job.id && item.workspaceId === job.workspaceId
+    && sameTarget(item, job.page.id, job.region?.id) && isWorking(item));
+}
+
+function refinementSourceAvailable(job: Omit<IllustrationJob, 'variant'>, jobs: IllustrationJob[]) {
   const { candidateId, candidateImage } = job.refinement ?? {};
   if (!candidateImage) return true;
   return jobs.some(source => source.id === candidateId && source.status === 'review'
@@ -185,8 +288,10 @@ function refinementSourceAvailable(job: IllustrationJob, jobs: IllustrationJob[]
     && sameTarget(source, job.page.id, job.region?.id) && source.candidate === candidateImage);
 }
 
-function drawingTargetMatches(job: IllustrationJob, snapshot: IllustrationSnapshot, jobs: IllustrationJob[]) {
-  return illustrationTargetMatches(job, snapshot) && refinementSourceAvailable(job, jobs);
+function drawingTargetMatches(job: Omit<IllustrationJob, 'variant'>, snapshot: IllustrationSnapshot, jobs: IllustrationJob[]) {
+  return (!job.restyle || job.restyleRevision === snapshot.context.lastModified)
+    && (!job.continuity || job.continuity.revision === snapshot.context.lastModified)
+    && illustrationTargetMatches(job, snapshot) && refinementSourceAvailable(job, jobs);
 }
 
 function blocksPage(job: IllustrationJob, snapshot: IllustrationSnapshot, jobs: IllustrationJob[], includeReview = false) {
@@ -197,8 +302,8 @@ function blocksPage(job: IllustrationJob, snapshot: IllustrationSnapshot, jobs: 
   );
 }
 
-export function requiresStudioIllustrationReview(job: Pick<IllustrationJob, 'review' | 'original' | 'refinement'>): boolean {
-  return job.review === true || Boolean(job.refinement || job.original);
+export function requiresStudioIllustrationReview(job: Pick<IllustrationJob, 'review' | 'original' | 'refinement' | 'autoRefine' | 'restyle'>): boolean {
+  return job.review === true || Boolean(job.refinement || job.original || job.autoRefine || job.restyle);
 }
 
 function pageTextReadingRegions(project: ProjectState, language: string, pageIndex: number, imageRegion?: StudioImageRegionContext) {
@@ -229,14 +334,13 @@ function pageTextReadingRegions(project: ProjectState, language: string, pageInd
 
 export async function drawStudioIllustration(
   job: IllustrationJob & { selection: CodexStudioSelection }, snapshot: IllustrationSnapshot,
-  pageIndex: number, requestId: string, invalidReply: string,
-): Promise<IllustrationCandidate> {
+  pageIndex: number, requestId: string, invalidReply: string, continuous?: { expectedLastModified: string; editRect?: RegionRect },
+): Promise<IllustrationVariant> {
   const { project, context } = snapshot;
   const frame = job.region && (getStudioImageRegion(context, job.page.id, job.region.id) ?? job.region);
   const textRegions = pageTextReadingRegions(project, job.language, pageIndex, frame);
   const scene = job.region?.scene ?? job.page.scene;
-  const caption = job.region ? (job.page.regions ?? []).flatMap(region => region.kind === 'text' ? [region.text] : [])
-    .filter(Boolean).join('\n\n').slice(0, 8000) : job.page.text;
+  const caption = illustrationCaption(job.page, job.region);
   const regionTarget = frame && { pageId: job.page.id, regionId: frame.id,
     source: frame.source, rect: frame.rect, scene: frame.scene };
   const params = {
@@ -255,7 +359,7 @@ export async function drawStudioIllustration(
   if (job.refinement) {
     const { scene, candidateImage, preparedScene } = job.refinement;
     const expectedScene = preparedScene ?? (job.instructions ? undefined : scene);
-    const image = await invoke<{ filename: string; scene: string }>('storyboard_refine_page', {
+    const image = await invoke<{ filename: string; scene: string; editRect?: RegionRect }>('storyboard_refine_page', {
       request: {
         ...params,
         scene,
@@ -265,13 +369,23 @@ export async function drawStudioIllustration(
         sourceImage: candidateImage ? undefined : job.original,
         candidateImage,
         ...(preparedScene !== undefined ? { preparedScene } : {}),
+        ...(continuous && { expectedLastModified: continuous.expectedLastModified,
+          ...(continuous.editRect && { editRect: continuous.editRect }) }),
       },
     });
     if (!isStudioImageFilename(image?.filename) || !isStudioSceneText(image.scene)
-      || (expectedScene !== undefined && image.scene !== expectedScene)) {
+      || (expectedScene !== undefined && image.scene !== expectedScene)
+      || (continuous && (!isStudioGeneratedImageFilename(image.filename) || image.filename === job.original || image.filename === candidateImage))) {
       throw new Error(invalidReply);
     }
-    return { candidate: image.filename, proposedScene: image.scene };
+    const requestedRect = continuous?.editRect;
+    const actualRect = readIllustrationEditRect(image.editRect);
+    if (requestedRect && (!actualRect || (['x', 'y', 'width', 'height'] as const).some(axis => requestedRect[axis] !== actualRect[axis]))) {
+      throw new Error('ILLUSTRATION_LOCAL_EDIT_UNCONFIRMED');
+    }
+    if (continuous && !requestedRect && image.editRect != null) throw new Error(invalidReply);
+    return { candidate: image.filename, generationScene: image.scene,
+      ...(requestedRect && actualRect && { editRect: actualRect }) };
   }
   const direction = job.plannedScene ?? scene;
   const instructions = [
@@ -284,11 +398,11 @@ export async function drawStudioIllustration(
   ].filter(Boolean).join('\n\n');
   const image = await invoke<{ filename: string }>('storyboard_illustrate', { ...params, instructions, sourceImage: job.original });
   if (!isStudioImageFilename(image?.filename)) throw new Error(invalidReply);
-  return { candidate: image.filename, proposedScene: job.plannedScene };
+  return { candidate: image.filename, generationScene: job.plannedScene };
 }
 
 export async function promoteStudioIllustration(
-  job: IllustrationJob, { candidate, proposedScene }: IllustrationCandidate,
+  job: IllustrationJob, { candidate, manualAttempt }: IllustrationAdoption,
   getProps: () => IllustrationEditor, mayApply: (live: IllustrationEditor) => boolean, staleMessage: string,
 ) {
   const verify = async () => {
@@ -306,11 +420,15 @@ export async function promoteStudioIllustration(
   if (filename !== candidate) throw new Error('CODEX_IMAGE_VARIANT_INVALID');
   const { live, context } = await verify();
   const actions: StudioAction[] = [];
+  const proposedScene = manualAttempt === undefined ? sceneForIllustrationAdoption(job, candidate) : undefined;
+  const requirements = manualAttempt === undefined && job.autoProgress?.best?.candidate === candidate
+    ? approvedIllustrationRequirements(job.autoProgress) : [];
+  const continuity = requirements.length ? { continuityRequirements: requirements } : {};
   if (job.region) actions.push({ type: 'regionArtwork', pageId: job.page.id, regionId: job.region.id, filename,
-    ...(proposedScene !== undefined && { scene: proposedScene }) });
+    ...(proposedScene !== undefined && { scene: proposedScene }), ...continuity });
   else {
     if (proposedScene !== undefined) actions.push({ type: 'edit', pageId: job.page.id, scene: proposedScene });
-    actions.push({ type: 'artwork', pageId: job.page.id, filename });
+    actions.push({ type: 'artwork', pageId: job.page.id, filename, ...continuity });
   }
   live.apply(actions, context.lastModified);
 }
@@ -327,6 +445,8 @@ export function useIllustrationQueue(
   const [notice, setNotice] = useState<{ text: string; success?: boolean }>({ text: '' });
   const inflight = useRef<RunningJob | null>(null);
   const promoting = useRef(new Set<string>());
+  // Keep the notification binding even when later enqueues retire completed queue rows.
+  const notificationResults = useRef(new Map<string, NotifiedIllustration>());
   const variants = useRef(new Map<string, number>());
   const mounted = useRef(false);
 
@@ -342,9 +462,12 @@ export function useIllustrationQueue(
     const record = (job: IllustrationJob) => {
       if (!job.originRequestId) return;
       const outcomes = jobOutcomes.current.get(job.originRequestId) ?? [];
+      const earlier = outcomes.find(item => targetKey(item) === targetKey(job));
+      if (earlier && !manuallyAdopted(job) && (earlier.variant > job.variant || (manuallyAdopted(earlier) && isCompletedJob(job)))) return;
       // Retrying the same requested region replaces its earlier outcome; other
       // regions from the same conversation retain their own records.
-      jobOutcomes.current.set(job.originRequestId, [...outcomes.filter(item => targetKey(item) !== targetKey(job)), job]);
+      const summary = { ...job, autoProgress: undefined, recordedAttemptCount: renderedIllustrationAttemptCount(job) };
+      jobOutcomes.current.set(job.originRequestId, [...outcomes.filter(item => targetKey(item) !== targetKey(job)), summary]);
     };
     const retained = new Set(next.map(job => job.id));
     for (const job of liveJobs.current) {
@@ -379,6 +502,7 @@ export function useIllustrationQueue(
       setNotice({ text: t('studio.unavailableQueue') });
       return 0;
     }
+    if (!validStudioRestylePlan(actions) || (actions.length !== 1 && actions.some(action => action.autoRefine !== undefined))) return 0;
     if (actions.some(action => action.candidateId)) {
       setNotice({ text: t('studio.feedbackCandidateUnavailable') });
       return 0;
@@ -389,9 +513,13 @@ export function useIllustrationQueue(
       if (actions.length > 0) setNotice({ text: t('studio.discardedImage') });
       return 0;
     }
-    const outstanding = liveJobs.current.filter(job => job.status !== 'applied' && job.status !== 'kept');
+    const outstanding = liveJobs.current.filter(job => !isCompletedJob(job));
     // A page's illustration is shared across content languages.
-    const activePages = new Set(outstanding.filter(job => blocksPage(job, current, outstanding, true)).map(targetKey));
+    const nextByTarget = new Map(additions.map(item => [targetKey(item), item]));
+    const activePages = new Set(outstanding.filter(job => {
+      const incoming = nextByTarget.get(targetKey(job));
+      return blocksPage(job, current, outstanding, !(incoming?.restyle || incoming?.continuity));
+    }).map(targetKey));
     const next = additions.filter(job => {
       const key = targetKey(job);
       if (activePages.has(key)) return false;
@@ -402,8 +530,12 @@ export function useIllustrationQueue(
       setNotice({ text: t('studio.alreadyQueued') });
       return 0;
     }
-    replaceJobs([...outstanding.filter(job => job.status !== 'failed' || job.workspaceId !== current.context.workspaceId
-      || job.language !== current.context.language || !next.some(newJob => targetKey(newJob) === targetKey(job))), ...next.map(assignVariant)]);
+    replaceJobs([...liveJobs.current.flatMap(job => {
+      if (isCompletedJob(job)) return renderedIllustrationAttemptCount(job) ? [job] : [];
+      const replaced = job.status === 'failed' && job.workspaceId === current.context.workspaceId
+        && job.language === current.context.language && next.some(newJob => targetKey(newJob) === targetKey(job));
+      return replaced ? retainReplacedJob(job) : [job];
+    }), ...next.map(assignVariant)]);
     return next.length;
   }, [assignVariant, getProps, replaceJobs, t]);
 
@@ -416,7 +548,8 @@ export function useIllustrationQueue(
   }, [getProps]);
 
   const refine = useCallback((pageId: string, feedback: string, base?: IllustrationJob, preparedScene?: string, attachments?: string[],
-    options?: { regionId?: string; originRequestId?: string; selection?: CodexStudioSelection; capturedBasis?: boolean; preparedSceneIsDraft?: boolean }) => {
+    options?: { regionId?: string; originRequestId?: string; selection?: CodexStudioSelection; capturedBasis?: boolean; preparedSceneIsDraft?: boolean;
+      autoRefine?: IllustrationAutoRefine; capturedDraft?: RestyleSceneDraft }) => {
     const live = getProps();
     const chosen = options?.selection ?? selection;
     setNotice({ text: '' });
@@ -428,7 +561,8 @@ export function useIllustrationQueue(
     const project = live.getProjectSnapshot();
     const regionId = options?.regionId ?? base?.region?.id;
     const job = context && project?.workspace_id === context.workspaceId && captureJob(project.state, context, { type: 'illustrate', pageId, regionId, instructions: feedback.trim(), attachments,
-      originRequestId: options?.originRequestId }, chosen);
+      candidateId: base?.id, originRequestId: options?.originRequestId, autoRefine: options?.autoRefine,
+      proposedScene: preparedScene, preparedSceneIsDraft: options?.preparedSceneIsDraft }, chosen);
     if (!job || !context || !project || context.lastModified !== project.state.last_modified) {
       setNotice({ text: t('studio.discardedImage') });
       return false;
@@ -436,6 +570,10 @@ export function useIllustrationQueue(
     if (preparedScene !== undefined && (!isStudioSceneText(preparedScene) || !preparedScene.trim())) {
       setNotice({ text: t('studio.invalidReply') });
       return false;
+    }
+    const draft = options?.capturedDraft;
+    if (job.continuity && draft?.base === (job.region?.scene ?? job.page.scene) && isStudioSceneText(draft.text) && draft.text.trim()) {
+      job.continuity.draft = { ...draft };
     }
     const retained = liveJobs.current;
     const snapshot = { project: project.state, context };
@@ -453,8 +591,8 @@ export function useIllustrationQueue(
       setNotice({ text: t('studio.staleImage') });
       return false;
     }
-    replaceJobs([...retained.filter(item => !sameTarget(item, pageId, regionId) || item.status !== 'failed'
-      || item.workspaceId !== job.workspaceId || item.language !== job.language), assignVariant({
+    replaceJobs([...retained.flatMap(item => sameTarget(item, pageId, regionId) && item.status === 'failed'
+      && item.workspaceId === job.workspaceId && item.language === job.language ? retainReplacedJob(item) : [item]), assignVariant({
       ...job,
       appearance: illustrationAppearance(job, snapshot, job.page.index),
       refinement: { scene: source?.proposedScene ?? job.region?.scene ?? job.page.scene, candidateId: source?.id, candidateImage: source?.candidate, preparedScene,
@@ -475,6 +613,7 @@ export function useIllustrationQueue(
 
   const prepareRequests = useCallback((actions: IllustrationRequest[], chosen: CodexStudioSelection, projected?: IllustrationSnapshot): (() => number) | null => {
     if (!actions.length) return () => 0;
+    if (!validStudioRestylePlan(actions) || (actions.length !== 1 && actions.some(action => action.autoRefine !== undefined))) return null;
     if (actions.every(action => action.regionId !== undefined)) {
       if (actions.some(action => action.pageId !== actions[0].pageId)
           || new Set(actions.map(action => action.regionId)).size !== actions.length) return null;
@@ -487,7 +626,7 @@ export function useIllustrationQueue(
       for (const request of actions) {
         const job = captureJob(draft.project, draft.context, request, chosen);
         if (!job || retained.some(item => sameTarget(item, request.pageId, request.regionId)
-            && blocksPage(item, draft, retained, !request.candidateId))) return null;
+            && blocksPage(item, draft, retained, !request.candidateId && !job.restyle && !job.continuity))) return null;
         if (request.candidateId) {
           const base = getReviewCandidate(request.pageId, request.candidateId, request.regionId);
           if (!base || !illustrationTargetMatches(base, draft)) return null;
@@ -503,14 +642,16 @@ export function useIllustrationQueue(
         const fresh = getProps();
         const actual = readIllustrationSnapshot(fresh);
         const outstanding = liveJobs.current;
-        if (!actual || !fresh.enabled || !fresh.models.canUse(chosen) || additions.some(job => !illustrationTargetMatches(job, actual)
-            || outstanding.some(item => targetKey(item) === targetKey(job) && blocksPage(item, actual, outstanding, !job.refinement))
-            || (job.refinement && !outstanding.some(item => item.id === job.refinement?.candidateId
-              && item.candidate === job.refinement?.candidateImage && item.status === 'review')))) return 0;
+        if (!actual || !fresh.enabled || !fresh.models.canUse(chosen)) return 0;
+        // The enclosing editor transaction may have just committed the projected edits.
+        const scoped = additions.map(job => job.continuity ? { ...job, continuity: { ...job.continuity, revision: actual.context.lastModified } } : job);
+        if (scoped.some(job => !drawingTargetMatches(job, actual, outstanding)
+            || outstanding.some(item => targetKey(item) === targetKey(job) && blocksPage(item, actual, outstanding, !job.refinement && !job.restyle && !job.continuity)))) return 0;
         setNotice({ text: '' });
-        replaceJobs([...outstanding.filter(item => item.status !== 'failed' || item.workspaceId !== actual.context.workspaceId
-          || item.language !== actual.context.language || !additions.some(job => targetKey(job) === targetKey(item))),
-        ...additions.map(assignVariant)]);
+        replaceJobs([...outstanding.flatMap(item => item.status === 'failed' && item.workspaceId === actual.context.workspaceId
+          && item.language === actual.context.language && additions.some(job => targetKey(job) === targetKey(item))
+          ? retainReplacedJob(item) : [item]),
+        ...scoped.map(assignVariant)]);
         return additions.length;
       };
     }
@@ -520,16 +661,18 @@ export function useIllustrationQueue(
     const context = readStudioContext(live);
     const project = live.getProjectSnapshot();
     if (!live.enabled || !live.models.canUse(chosen) || !context || project?.workspace_id !== context.workspaceId
-        || project.state.last_modified !== context.lastModified || !captureJob(project.state, context, request, chosen)) return null;
+        || project.state.last_modified !== context.lastModified) return null;
+    const checked = captureJob(project.state, context, request, chosen);
+    if (!checked) return null;
     const snapshot = { project: project.state, context };
     const retained = liveJobs.current;
     if (request.candidateId) {
       const base = getReviewCandidate(request.pageId, request.candidateId);
       if (!base || retained.some(job => sameTarget(job, request.pageId) && blocksPage(job, snapshot, retained))) return null;
       return () => refine(request.pageId, request.instructions, base, request.proposedScene, request.attachments,
-        { selection: chosen, capturedBasis: true, originRequestId: request.originRequestId }) ? 1 : 0;
+        { selection: chosen, capturedBasis: true, originRequestId: request.originRequestId, autoRefine: request.autoRefine }) ? 1 : 0;
     }
-    if (retained.some(job => sameTarget(job, request.pageId) && blocksPage(job, snapshot, retained, true))) return null;
+    if (retained.some(job => sameTarget(job, request.pageId) && blocksPage(job, snapshot, retained, !checked.restyle && !checked.continuity))) return null;
     return () => enqueue(actions, chosen);
   }, [assignVariant, enqueue, getProps, getReviewCandidate, refine, replaceJobs]);
 
@@ -553,10 +696,11 @@ export function useIllustrationQueue(
       && (job.status !== 'review' || isStudioGeneratedImageFilename(job.candidate)));
   }, [getProps]);
 
-  const cancelDrawing = useCallback(() => {
+  const cancelDrawing = useCallback((reason: NonNullable<RunningJob['stopReason']> = 'stopped') => {
     const current = inflight.current;
     if (current?.phase !== 'drawing' || current.cancelled) return;
     current.cancelled = true;
+    current.stopReason = reason;
     if (current.sent) void invoke('storyboard_cancel', { requestId: current.requestId }).catch(() => {});
   }, []);
 
@@ -575,33 +719,83 @@ export function useIllustrationQueue(
   }, [cancelDrawing]);
 
   useEffect(() => {
-    if (!connected) cancelDrawing();
+    if (!connected) cancelDrawing('disconnected');
   }, [connected, cancelDrawing]);
 
-  const promote = useCallback(async (job: IllustrationJob, candidate: IllustrationCandidate, automatic = false) => {
+  const promote = useCallback(async (job: IllustrationJob, candidate: IllustrationAdoption, automatic = false, isCurrent?: () => boolean) => {
     const key = targetKey(job);
     if (promoting.current.has(key)) throw new Error(t('studio.alreadyQueued'));
     promoting.current.add(key);
     try {
       await promoteStudioIllustration(job, candidate, getProps,
-        live => mounted.current && (!automatic || live.enabled), t('studio.staleImage'));
+        live => mounted.current && (!automatic || live.enabled) && (!isCurrent || isCurrent()), t('studio.staleImage'));
     } finally {
       promoting.current.delete(key);
     }
   }, [getProps, t]);
 
-  const finishApplying = useCallback((job: IllustrationJob, candidate: IllustrationCandidate) => {
+  const finishApplying = useCallback((job: IllustrationJob, adoption: IllustrationAdoption) => {
+    const { candidate, manualAttempt } = adoption;
     const samePage = (item: IllustrationJob) => item.workspaceId === job.workspaceId && targetKey(item) === targetKey(job);
     if (liveJobs.current.some(item => item.id === inflight.current?.id && item.id !== job.id && samePage(item))) cancelDrawing();
+    const notified = notificationResults.current.get(job.id);
+    if (notified?.image === candidate) notified.applied = true;
     const decisionRevision = getProps().getProjectSnapshot()?.state.last_modified;
-    replaceJobs(liveJobs.current.map(item => {
-      if (item.id === job.id) return { ...item, ...candidate, status: 'applied', decisionRevision, error: undefined };
+    const next = liveJobs.current.map((item): IllustrationJob => {
+      if (item.id === job.id) {
+        const selection = manualAttempt === undefined ? stagedIllustration(job, adoption) : {
+          candidate, proposedScene: undefined, manualAdoptingAttempt: undefined, manualAdoptedAttempt: manualAttempt, manualAdoptionError: undefined,
+        };
+        return { ...item, ...selection, status: 'applied', decisionRevision, error: undefined };
+      }
       if (samePage(item) && item.status !== 'applied' && item.status !== 'kept') {
-        return { ...item, status: 'kept', decisionRevision, error: undefined };
+        return { ...item, status: 'kept', decisionRevision, error: undefined, manualAdoptionError: undefined };
       }
       return item;
-    }));
+    });
+    // The selected run becomes the conversation result even if a later retry exists.
+    const applied = manualAttempt === undefined ? undefined : next.find(item => item.id === job.id);
+    replaceJobs(applied ? [...next.filter(item => item.id !== job.id), applied] : next);
   }, [cancelDrawing, getProps, replaceJobs]);
+
+  const notifyCompletion = useCallback((id: string, status: 'review' | 'applied') => {
+    if (notificationResults.current.has(id)) return;
+    const job = liveJobs.current.find(item => item.id === id && item.status === status);
+    if (!job || !isStudioGeneratedImageFilename(job.candidate) || job.autoProgress?.reason === 'stopped') return;
+    const current = readIllustrationSnapshot(getProps());
+    if (!current || current.context.workspaceId !== job.workspaceId || current.context.language !== job.language) return;
+    const page = current.context.pages.find(item => item.id === job.page.id);
+    if (!page) return;
+    const region = job.region ? getStudioImageRegion(current.context, page.id, job.region.id) : undefined;
+    const available = status === 'review' ? illustrationTargetMatches(job, current)
+      : job.region ? region?.source === job.candidate : !page.composed && current.project.visible_images[page.index] === job.candidate;
+    if (!available) return;
+    notificationResults.current.set(id, { workspaceId: job.workspaceId, jobId: id, pageId: job.page.id, regionId: job.region?.id,
+      language: job.language, image: job.candidate, applied: status === 'applied' });
+    void notifyIllustrationReady(t, { workspaceId: job.workspaceId, jobId: id, language: job.language,
+      bookName: current.project.project_name, page, region, status });
+  }, [getProps, t]);
+
+  const resolveNotifiedIllustration = useCallback((target: IllustrationNotificationTarget): NotifiedIllustrationView | 'pending' | undefined => {
+    const stored = notificationResults.current.get(target.jobId);
+    if (!stored || stored.workspaceId !== target.workspaceId || stored.pageId !== target.pageId
+        || stored.regionId !== target.regionId || stored.language !== target.language) return;
+    const current = readIllustrationSnapshot(getProps());
+    if (!current || current.context.workspaceId !== target.workspaceId || current.context.language !== target.language) return;
+    const page = current.context.pages.find(item => item.id === target.pageId);
+    if (!page) return;
+    const region = target.regionId ? getStudioImageRegion(current.context, page.id, target.regionId) : undefined;
+    if (target.regionId ? !region : page.composed) return;
+    if (stored.applied) {
+      const image = region ? region.source : current.project.visible_images[page.index];
+      if (image === stored.image) return { kind: 'artwork', image };
+      return;
+    }
+    const job = liveJobs.current.find(item => item.id === stored.jobId);
+    if (!job || job.candidate !== stored.image) return;
+    if (job.status === 'applying') return 'pending';
+    if (job.status === 'review') return { kind: 'candidate', image: stored.image };
+  }, [getProps]);
 
   useEffect(() => {
     const live = getProps();
@@ -637,7 +831,124 @@ export function useIllustrationQueue(
       let updates: Partial<IllustrationJob> | undefined;
       let candidate: IllustrationCandidate | undefined;
       let applied = false;
+      const pauseForService = (error: unknown) => {
+        if (!error || !mounted.current || current.cancelled) return;
+        const code = String(error instanceof Error ? error.message : error).split('|', 1)[0];
+        if (SERVICE_ERRORS.has(code)) {
+          setPausedForService(true);
+          setPaused(true);
+        }
+      };
       try {
+        const reviewedWorkflow = job.continuity ?? job.restyle ?? job.autoRefine;
+        if (reviewedWorkflow) {
+          const scene = job.refinement?.preparedScene ?? job.refinement?.scene ?? job.plannedScene ?? job.region?.scene ?? job.page.scene;
+          const caption = illustrationCaption(job.page, job.region);
+          const basis: IllustrationReviewBasis = {
+            workspaceId: job.workspaceId, pageId: job.page.id, regionId: job.region?.id, language: job.language,
+            caption, scene, originalImage: job.original,
+            instructions: job.instructions || 'Illustrate the requested scene. Preserve the unaffected subjects, story details, and established art direction.',
+          };
+          const dispatch = async <Value>(run: (fresh: IllustrationSnapshot, requestId: string) => Promise<Value>, keepRendered = false) => {
+            const assertActive = () => {
+              if (current.cancelled || !mounted.current) throw new Error('STUDIO_ILLUSTRATION_CHECK_STOPPED');
+              const live = getProps();
+              if (!live.enabled || !live.models.canUse(chosen)) throw new Error('CODEX_MODEL_INVALID');
+              const snapshot = readIllustrationSnapshot(live);
+              if (!snapshot || !drawingTargetMatches(job, snapshot, liveJobs.current)) throw new Error(t('studio.staleImage'));
+              return snapshot;
+            };
+            const before = assertActive();
+            await getProps().prepareGeneration(job.workspaceId, before.context.lastModified);
+            const fresh = assertActive();
+            if (before.context.lastModified !== fresh.context.lastModified) throw new Error(t('studio.staleImage'));
+            current.requestId = crypto.randomUUID();
+            current.sent = true;
+            try {
+              const result = await run(fresh, current.requestId);
+              if (!keepRendered && (job.restyle || job.continuity)) assertActive();
+              return result;
+            } finally {
+              current.sent = false;
+            }
+          };
+          const modelRequest = (fresh: IllustrationSnapshot, requestId: string) => ({
+            workspaceId: basis.workspaceId, pageId: basis.pageId, regionId: basis.regionId, language: basis.language,
+            caption, ...codexModelParams(chosen), requestId, expectedLastModified: fresh.context.lastModified,
+          });
+          const checkRequest = (fresh: IllustrationSnapshot, requestId: string) => ({
+            ...basis, ...modelRequest(fresh, requestId), style: context.style?.slice(0, 8000), draftImage: job.refinement?.candidateImage,
+          });
+          const lifecycle = {
+            maxAttempts: reviewedWorkflow.maxAttempts, scene,
+            publish: (autoProgress: RefinementProgress) => {
+              if (mounted.current && !current.cancelled) updateJob(job.id, { autoProgress }, 'drawing');
+            },
+            stopped: () => current.stopReason,
+          };
+          const restyle = job.restyle;
+          const originalImage = job.original;
+          if (restyle && !originalImage) throw new Error('STUDIO_RESTYLE_ORIGINAL_REQUIRED');
+          let restylePlan: IllustrationRestylePlan;
+          let sceneForReview = scene;
+          const result = restyle && originalImage ? await runIllustrationRefinement({
+            ...lifecycle,
+            plan: () => dispatch(async (fresh, requestId) => {
+              const planned = await planIllustrationRestyle({ ...modelRequest(fresh, requestId), scene, instructions: job.instructions,
+                originalImage, restyle });
+              restylePlan = planned.restylePlan;
+              return { checklist: planned.checklist, baselinePassedIds: planned.baselinePassedIds };
+            }),
+            draw: repair => dispatch((fresh, requestId) => {
+              const index = fresh.context.pages.find(page => page.id === job.page.id)!.index;
+              const frame = job.region;
+              const width = frame ? Math.max(1, Math.round(fresh.context.canvasWidth * frame.rect.width)) : fresh.context.canvasWidth;
+              const height = frame ? Math.max(1, Math.round(fresh.context.canvasHeight * frame.rect.height)) : fresh.context.canvasHeight;
+              const textRegions = pageTextReadingRegions(fresh.project, job.language, index, frame);
+              return drawIllustrationRestyle({ ...modelRequest(fresh, requestId), width, height, originalImage, restyle,
+                ...(textRegions.length && { textRegions }) }, restylePlan, repair?.feedback);
+            }, true),
+            review: (checklist, image) => dispatch((fresh, requestId) => reviewIllustrationRestyle({ ...modelRequest(fresh, requestId),
+              scene, instructions: job.instructions, originalImage, restyle }, checklist, image, restylePlan)),
+          }) : job.continuity ? await runIllustrationRefinement({
+            ...lifecycle,
+            continuityInstructions: job.instructions,
+            plan: () => dispatch(async (fresh, requestId) => {
+              const plan = await planIllustrationContinuity({ ...checkRequest(fresh, requestId), instructions: job.instructions }, job.attachments?.slice(0, 2));
+              sceneForReview = plan.scene;
+              return plan;
+            }),
+            draw: (repair, scope) => dispatch((fresh, requestId) => {
+              const index = fresh.context.pages.find(page => page.id === job.page.id)!.index;
+              const initialDraft = job.refinement?.candidateImage;
+              const candidateImage = scope.editRect ? repair?.candidateImage ?? initialDraft
+                : repair && job.original ? undefined : initialDraft;
+              const edit = { ...job, instructions: repair?.feedback ?? job.instructions,
+                refinement: { scene, candidateImage, preparedScene: scope.scene } };
+              return drawStudioIllustration(edit, fresh, index, requestId, t('studio.invalidReply'),
+                { expectedLastModified: fresh.context.lastModified, editRect: scope.editRect });
+            }, true),
+            review: (checklist, image) => dispatch((fresh, requestId) => reviewIllustrationContinuity({ ...checkRequest(fresh, requestId),
+              scene: sceneForReview, instructions: job.instructions }, checklist, image, job.attachments?.slice(0, 2))),
+          }) : await runIllustrationRefinement({
+            ...lifecycle,
+            plan: () => dispatch((fresh, requestId) => planIllustrationReview(checkRequest(fresh, requestId))),
+            draw: repair => dispatch((fresh, requestId) => {
+              const index = fresh.context.pages.find(page => page.id === job.page.id)!.index;
+              const draft = repair ? { ...job, instructions: repair.feedback,
+                refinement: { scene, candidateImage: repair.candidateImage, preparedScene: repair.scene } } : job;
+              return drawStudioIllustration(draft, fresh, index, requestId, t('studio.invalidReply'));
+            }),
+            review: (checklist, image) => dispatch((fresh, requestId) => reviewIllustrationVariant(checkRequest(fresh, requestId), checklist, image,
+              job.attachments?.slice(0, 2))),
+          });
+          pauseForService(result.error);
+          const best = result.progress.best;
+          updates = { status: best ? 'review' : 'failed', autoProgress: result.progress,
+            ...(best && stagedIllustration({ ...job, autoProgress: result.progress }, best)),
+            error: result.error ? localizeAppError(result.error) : undefined };
+          return;
+        }
         await live.prepareGeneration(job.workspaceId, context.lastModified);
         if (current.cancelled || !mounted.current) return;
         if (!matchingLiveContext(job, getProps()) || !refinementSourceAvailable(job, liveJobs.current)) throw new Error(t('studio.staleImage'));
@@ -645,7 +956,7 @@ export function useIllustrationQueue(
         candidate = await drawStudioIllustration(job, drawingSnapshot, pageIndex, current.requestId, t('studio.invalidReply'));
         if (current.cancelled || !mounted.current) return;
         if (requiresStudioIllustrationReview(job)) {
-          updates = { status: 'review', ...candidate };
+          updates = { status: 'review', ...stagedIllustration(job, candidate) };
         } else {
           current.phase = 'applying';
           updateJob(job.id, { status: 'applying' });
@@ -653,28 +964,26 @@ export function useIllustrationQueue(
           applied = true;
         }
       } catch (error) {
-        if (mounted.current && !current.cancelled) {
-          const code = String(error instanceof Error ? error.message : error).split('|', 1)[0];
-          if (SERVICE_ERRORS.has(code)) {
-            setPausedForService(true);
-            setPaused(true);
-          }
-        }
+        pauseForService(error);
         updates = {
           status: candidate ? 'review' : 'failed',
-          ...candidate,
+          ...(candidate && stagedIllustration(job, candidate)),
           error: localizeAppError(error),
         };
       } finally {
         if (inflight.current === current) inflight.current = null;
         if (mounted.current) {
-          if (applied && candidate) finishApplying(job, candidate);
-          else if (current.cancelled) updateJob(job.id, { status: 'queued', appearance: queued.appearance }, 'drawing');
-          else if (updates) updateJob(job.id, updates, current.phase);
+          if (applied && candidate) {
+            finishApplying(job, candidate);
+            notifyCompletion(job.id, 'applied');
+          } else if (updates && (job.autoRefine || job.restyle || job.continuity || !current.cancelled)) {
+            updateJob(job.id, updates, current.phase);
+            if (updates.status === 'review') notifyCompletion(job.id, 'review');
+          } else if (current.cancelled) updateJob(job.id, { status: 'queued', appearance: queued.appearance }, 'drawing');
         }
       }
     })();
-  }, [connected, finishApplying, getProps, jobs, paused, promote, replaceJobs, selection, snapshot.context.language, snapshot.project, t, targetError, updateJob]);
+  }, [connected, finishApplying, getProps, jobs, notifyCompletion, paused, promote, replaceJobs, selection, snapshot.context.language, snapshot.project, t, targetError, updateJob]);
 
   const retry = (previous: IllustrationJob) => {
     const job = liveJobs.current.find(item => item.id === previous.id
@@ -704,32 +1013,38 @@ export function useIllustrationQueue(
     const latestRegion = getStudioImageRegion(current.context, job.page.id, job.region?.id);
     const directionUnchanged = job.region ? latestRegion?.scene === job.region.scene : latestPage.scene === job.page.scene
       && !(latestSource.startsWith('blank://empty-') && latestSource !== job.pageSource);
+    const retainedDraft = job.continuity && illustrationTargetMatches(job, current) && refinementSourceAvailable(job, retained)
+      ? job.refinement : undefined;
+    const sceneDraft = directionUnchanged ? job.restyleDraft ?? job.continuity?.draft : undefined;
     const next = captureJob(current.project, current.context, {
-      type: 'illustrate', pageId: job.page.id, regionId: job.region?.id, instructions: job.instructions, review: rebased || job.review,
-      proposedScene: !rebased || directionUnchanged ? job.plannedScene : undefined,
-      attachments: job.attachments, originRequestId: job.originRequestId,
+      type: 'illustrate', pageId: job.page.id, regionId: job.region?.id, instructions: job.instructions, review: Boolean(job.restyle) || rebased || job.review,
+      proposedScene: sceneDraft?.text ?? (!rebased || directionUnchanged ? job.plannedScene : undefined),
+      attachments: job.attachments, originRequestId: job.originRequestId, restyle: job.restyle,
+      preparedSceneIsDraft: Boolean(sceneDraft), candidateId: retainedDraft?.candidateId,
+      ...(job.continuity ? { autoRefine: { maxAttempts: job.continuity.maxAttempts } } : job.autoRefine && { autoRefine: job.autoRefine }),
     }, chosen);
-    if (!next) {
+    if (!next || (job.continuity && !next.continuity)) {
       updateJob(job.id, { error: t('studio.discardedImage') });
       return;
     }
     if (job.refinement) {
       // The old candidate and planned scene cannot be input to a retry after the basis changed.
       // A direction explicitly drafted by the user is still their requested direction.
-      next.refinement = rebased ? {
+      next.refinement = retainedDraft ?? (rebased ? {
         scene: next.region?.scene ?? next.page.scene,
         ...(directionUnchanged && job.refinement.preparedSceneIsDraft
           && { preparedScene: job.refinement.preparedScene, preparedSceneIsDraft: true }),
-      } : job.refinement;
+      } : job.refinement);
       next.appearance = illustrationAppearance(next, current, next.page.index);
     }
-    if (job.status === 'review') {
+    if (job.status === 'review' || renderedIllustrationAttemptCount(job) > 0) {
       // A new candidate must not inherit an obsolete candidate's ID or be reachable through an old pin.
       replaceJobs([...retained.map(item => item.id === job.id ? { ...item, status: 'kept' as const,
-        decisionRevision: current.context.lastModified } : item), assignVariant(next)]);
+        decisionRevision: current.context.lastModified } : item), assignVariant({ ...next, retryRootId: job.retryRootId ?? job.id })]);
     } else {
       updateJob(job.id, { ...next, id: job.id, appearance: next.appearance, refinement: next.refinement,
-        candidate: undefined, proposedScene: undefined, stale: undefined, error: undefined });
+        restyleDraft: next.restyleDraft, candidate: undefined, proposedScene: undefined, continuity: next.continuity, stale: undefined, error: undefined,
+        autoRefine: next.autoRefine, autoProgress: undefined });
     }
     setNotice({ text: rebased ? t('studio.retryUsingLatestPage') : '', success: rebased });
     setPausedForService(false);
@@ -738,26 +1053,77 @@ export function useIllustrationQueue(
 
   const accept = async (reviewed: IllustrationJob) => {
     const job = liveJobs.current.find(item => item.id === reviewed.id && item.status === 'review');
-    if (!job?.candidate || job.candidate !== reviewed.candidate || promoting.current.has(targetKey(job))) return;
+    if (!job?.candidate || job.candidate !== reviewed.candidate || promoting.current.has(targetKey(job))) return false;
+    if ((job.autoRefine || job.continuity || job.restyle) && (job.autoProgress?.best?.candidate !== job.candidate || !job.autoProgress.best.review)) return false;
     if (!matchingLiveContext(job, getProps())) {
       updateJob(job.id, { error: t('studio.staleImage') });
-      return;
+      return false;
     }
-    const candidate = { candidate: job.candidate, proposedScene: job.proposedScene };
+    const candidate = { candidate: job.candidate };
     updateJob(job.id, { status: 'applying', startedAt: performance.now(), error: undefined });
     try {
       await promote(job, candidate);
       if (mounted.current) finishApplying(job, candidate);
+      return true;
     } catch (error) {
       if (mounted.current) updateJob(job.id, { status: 'review', error: localizeAppError(error) }, 'applying');
+      return false;
+    }
+  };
+
+  const acceptRenderedAttempt = async (jobId: string, attemptNumber: number, filename: string) => {
+    const findAttempt = (job?: IllustrationJob) => job?.autoProgress?.attempts?.find(
+      attempt => attempt.attempt === attemptNumber && attempt.candidate === filename);
+    const job = liveJobs.current.find(item => item.id === jobId);
+    const selected = findAttempt(job);
+    if (!mounted.current || !job || !selected || !isStudioGeneratedImageFilename(filename) || selected.status === 'reviewing'
+        || job.autoProgress?.phase !== 'finished' || isWorking(job) || canAdoptReviewedAttempt(job, selected)
+        || otherWorkAtIllustrationTarget(job, liveJobs.current) || promoting.current.has(targetKey(job))) return false;
+
+    const applyError = (error: string) => ({ attempt: attemptNumber, message: t('studio.illustrationAttempts.manualError', { error }) });
+    if (!matchingLiveContext(job, getProps())) {
+      updateJob(job.id, { manualAdoptionError: applyError(t('studio.staleImage')) });
+      return false;
+    }
+    const adoption = { candidate: filename, manualAttempt: attemptNumber };
+    updateJob(job.id, { status: 'applying', startedAt: performance.now(), manualAdoptingAttempt: attemptNumber, manualAdoptionError: undefined });
+    try {
+      await promote(job, adoption, false, () => {
+        const active = liveJobs.current.find(item => item.id === jobId);
+        return active?.status === 'applying' && active.manualAdoptingAttempt === attemptNumber
+          && findAttempt(active) === selected && !otherWorkAtIllustrationTarget(job, liveJobs.current);
+      });
+      if (mounted.current) finishApplying(job, adoption);
+      return true;
+    } catch (error) {
+      if (mounted.current) updateJob(job.id, { status: job.status, manualAdoptingAttempt: undefined,
+        manualAdoptionError: applyError(localizeAppError(error)) }, 'applying');
+      return false;
+    }
+  };
+
+  const stopAutoRefinement = (id: string) => {
+    const job = liveJobs.current.find(item => item.id === id && (item.autoRefine || item.restyle || item.continuity));
+    if (!job) return;
+    if (job.status === 'queued') {
+      updateJob(id, { status: 'failed', autoProgress: { phase: 'finished', attempt: 0, reason: 'stopped' } }, 'queued');
+    } else if (job.status === 'drawing' && inflight.current?.id === id) {
+      cancelDrawing('stopped');
+      updateJob(id, { autoProgress: { phase: 'planning', attempt: 0, ...job.autoProgress, stopping: true } }, 'drawing');
     }
   };
 
   return {
-    jobs: jobs.map(job => job.status === 'review' && !illustrationTargetMatches(job, snapshot)
-      ? { ...job, stale: true, error: targetError(job, snapshot.context) } : job),
+    jobs: jobs.map(job => {
+      const hasAttempts = job.autoProgress?.phase === 'finished' && renderedIllustrationAttemptCount(job) > 0;
+      if (job.status !== 'review' && !hasAttempts) return job;
+      const matches = illustrationTargetMatches(job, snapshot);
+      if (job.status === 'review' && !matches) return { ...job, stale: true, error: targetError(job, snapshot.context) };
+      return matches && hasAttempts && !isWorking(job) && !otherWorkAtIllustrationTarget(job, jobs)
+        ? { ...job, manualAdoptionAvailable: true } : job;
+    }),
     paused, pausedForService, notice: notice.text, noticeSuccess: notice.success, enqueue, refine, isReviewCandidate, prepareRequests, getReviewCandidate, getJobOutcome, getJobOutcomes, getPendingJobs,
-    pause, retry, accept,
+    pause, stopAutoRefinement, retry, accept, acceptRenderedAttempt, resolveNotifiedIllustration,
     resume: (useCurrentModel = false) => {
       if (useCurrentModel && selection.model) {
         const language = readStudioContext(getProps())?.language;

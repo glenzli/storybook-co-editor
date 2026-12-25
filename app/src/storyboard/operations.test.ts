@@ -32,6 +32,28 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
+  it('stores and undoes the approved legacy image, full scene and visual locks together and keeps curated references on preset detach', () => {
+    const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = start.storyboard!.page_ids[2];
+    const sample = `style-ref-${'b'.repeat(64)}.png`;
+    const state = { ...start, storyboard: { ...start.storyboard!, style: 'Dry ink', preset_style_sample: sample, references: [sample] } };
+    const history = new ProjectHistory<ProjectState>(structuredClone, 10, sameProjectContent);
+    history.reset(state);
+    const art = { type: 'artwork', pageId, filename: 'approved.png', continuityRequirements: ['Keep the same coat.'] } as const;
+    expect(() => parseStudioActions([art])).toThrow('STUDIO_LOCAL_ACTION_ONLY');
+    const actions = parseLocalStudioActions([{ type: 'edit', pageId, scene: 'A full direction.' }, art]);
+    const adopted = applyStudioBatch(state, 'en-US', actions).state;
+    history.push(adopted);
+    expect(adopted.storyboard).toMatchObject({ scenes: { [pageId]: 'A full direction.' },
+      illustration_continuity: { [pageId]: { '@page': { image: 'approved.png', requirements: ['Keep the same coat.'] } } } });
+    expect(history.undo()).toEqual(state);
+    const detached = applyStudioBatch(adopted, 'en-US', parseLocalStudioActions([{ type: 'materials', detachPresetSample: true }])).state;
+    expect(detached.storyboard).toMatchObject({ references: [sample], style: 'Dry ink' });
+    expect(detached.storyboard?.preset_style_sample).toBeUndefined();
+    const replaced = applyStudioBatch(detached, 'en-US', [{ type: 'artwork', pageId, filename: 'replacement.png' }]).state;
+    expect(replaced.storyboard?.illustration_continuity).toBeUndefined();
+  });
+
   it('admits a single-layout survivor through the typed batch and rejects stale generation to retired regions', () => {
     let state = applyStudioBatch(initial(), 'en-US', [plan]).state;
     const pageId = state.storyboard!.page_ids[2];

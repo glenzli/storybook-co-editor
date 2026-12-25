@@ -144,10 +144,17 @@ pub fn extract(archive_path: &str, workspace_dir: &Path) -> Result<(), String> {
     // Capture which legacy files were never managed by the original manifest.
     // Once a listed file expires, shortening the manifest must not turn it
     // into a compatibility file on a later save of the same workspace.
-    if workspace_dir.join("trash").is_dir() {
-        if let Ok(raw) = fs::read(workspace_dir.join(PROJECT_STATE_FILENAME)) {
-            if let Ok(manifest) = serde_json::from_slice::<Value>(&raw) {
-                if let Ok(state) = serde_json::from_slice::<ProjectState>(&raw) {
+    if let Ok(raw) = fs::read(workspace_dir.join(PROJECT_STATE_FILENAME)) {
+        if let Ok(state) = serde_json::from_slice::<ProjectState>(&raw) {
+            if let Some(sample) = state
+                .storyboard
+                .as_ref()
+                .and_then(|board| board.preset_style_sample.as_deref())
+            {
+                storyboard_assets::verify_preset_sample(workspace_dir, sample)?;
+            }
+            if workspace_dir.join("trash").is_dir() {
+                if let Ok(manifest) = serde_json::from_slice::<Value>(&raw) {
                     let names = unlisted_legacy_trash(
                         workspace_dir,
                         &manifest,
@@ -202,6 +209,10 @@ pub fn write(
     let mut references = HashSet::new();
     if let Some(storyboard) = state.storyboard.as_ref().or(storyboard) {
         storyboard_assets::validate_characters(&storyboard.characters)?;
+        if let Some(sample) = storyboard.preset_style_sample.as_deref() {
+            storyboard_assets::verify_preset_sample(workspace_dir, sample)?;
+            references.insert(sample);
+        }
         for filename in storyboard
             .characters
             .iter()
@@ -371,6 +382,70 @@ mod tests {
         assert!(final_progress.is_some_and(|(current, total)| current == total));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preset_sample_archive_reopens_without_a_library_and_keeps_curated_references() {
+        use crate::local_image_import::prepare_image;
+        use crate::project_model::{ProjectState, Storyboard};
+        use crate::project_storage::{load_state, save_state};
+        use crate::storyboard_assets::{persist_reference, reference_path};
+
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = directory.path().join("book-workspace");
+        let reopened = directory.path().join("reopened");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&reopened).unwrap();
+        let png = |color| {
+            let mut output = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(3, 3, image::Rgb([color, 0, 0]))
+                .write_to(&mut output, image::ImageFormat::Png)
+                .unwrap();
+            output.into_inner()
+        };
+        let store =
+            |color| persist_reference(&workspace, prepare_image(png(color)).unwrap()).unwrap();
+        let curated = (1..=6).map(store).collect::<Vec<_>>();
+        let sample = store(32);
+        let unrelated_fitting_input = store(203);
+        let state = ProjectState {
+            storyboard: Some(Storyboard {
+                style: "A new style".into(),
+                references: curated.clone(),
+                preset_style_sample: Some(sample.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        save_state(&workspace, &state).unwrap();
+        let archive = directory.path().join("project.scproj");
+        write(&workspace, archive.to_str().unwrap(), None, |_, _| {}).unwrap();
+        extract(archive.to_str().unwrap(), &reopened).unwrap();
+
+        let board = load_state(&reopened).unwrap().storyboard.unwrap();
+        assert_eq!(board.style, "A new style");
+        assert_eq!(board.preset_style_sample.as_deref(), Some(sample.as_str()));
+        assert_eq!(board.references, curated);
+        assert_eq!(board.effective_style_references().first(), Some(&sample));
+        assert_eq!(
+            fs::read(reference_path(&reopened, &sample).unwrap()).unwrap(),
+            png(32)
+        );
+        for (index, name) in curated.iter().enumerate() {
+            assert_eq!(
+                fs::read(reference_path(&reopened, name).unwrap()).unwrap(),
+                png(index as u8 + 1)
+            );
+        }
+        assert!(reference_path(&reopened, &unrelated_fitting_input).is_err());
+
+        fs::write(reference_path(&reopened, &sample).unwrap(), png(33)).unwrap();
+        let damaged = directory.path().join("damaged.scproj");
+        assert_eq!(
+            write(&reopened, damaged.to_str().unwrap(), None, |_, _| {}).unwrap_err(),
+            "STYLE_PROFILE_HASH_MISMATCH"
+        );
+        assert!(!damaged.exists());
     }
 
     #[test]

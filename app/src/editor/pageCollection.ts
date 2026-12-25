@@ -194,10 +194,13 @@ export function changePageCollection(
 
 function remappedStoryboard(board: ReturnType<typeof getStoryboard>, ids: string[]) {
   const retained = new Set(ids);
+  const { illustration_continuity, ...materials } = board;
+  const continuity = illustration_continuity && Object.fromEntries(Object.entries(illustration_continuity).filter(([id]) => retained.has(id)));
   return {
-    ...board,
+    ...materials,
     page_ids: ids,
     scenes: Object.fromEntries(Object.entries(board.scenes).filter(([id]) => retained.has(id))),
+    ...(continuity && Object.keys(continuity).length > 0 && { illustration_continuity: continuity }),
   };
 }
 
@@ -270,7 +273,8 @@ export function replacePageArtwork(state: ProjectState, index: number, filename:
   }
   const visibleImages = [...state.visible_images];
   visibleImages[index] = filename;
-  const storyboard = state.storyboard?.page_ids[index] === id ? state.storyboard : getStoryboard(state);
+  const storyboard = state.storyboard?.page_ids[index] === id && !state.storyboard.illustration_continuity
+    ? state.storyboard : getStoryboard({ ...state, visible_images: visibleImages });
   const updates = { visible_images: visibleImages, storyboard };
   return { ...updates, trashed_images: getArtworkTrashAfterChange(state, { ...state, ...updates }) };
 }
@@ -341,7 +345,8 @@ export function clearPageArtwork(state: ProjectState, index: number): Partial<Pr
   }
   const visibleImages = [...state.visible_images];
   visibleImages[index] = storyPlaceholder(id);
-  const updates = { visible_images: visibleImages, storyboard: board };
+  const updates = { visible_images: visibleImages,
+    storyboard: board.illustration_continuity ? getStoryboard({ ...state, storyboard: board, visible_images: visibleImages }) : board };
   return { ...updates, trashed_images: getArtworkTrashAfterChange(state, { ...state, ...updates }) };
 }
 
@@ -410,7 +415,8 @@ export function setStoryPageBlank(state: ProjectState, index: number): Partial<P
   const updates: Partial<ProjectState> = {
     ...regionUpdates,
     visible_images: visibleImages,
-    storyboard: { ...board, scenes },
+    storyboard: board.illustration_continuity ? getStoryboard({ ...state, ...regionUpdates, visible_images: visibleImages,
+      storyboard: { ...board, scenes } }) : { ...board, scenes },
     ...scripts,
     ...(state.region_text_overrides && { region_text_overrides: withoutPageRegionOverrides(state.region_text_overrides, id) }),
     ...(index === 0 && state.author_name && { author_name: '' }),

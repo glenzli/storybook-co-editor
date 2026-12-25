@@ -183,6 +183,22 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
     else if (typeof paths === 'string') await importAttachments([{ path: paths }]);
   });
 
+  const chooseFitReferences = (limit: number) => runImport(async () => {
+    const workspaceId = getProps().workspaceId;
+    const paths = await open({ title: t('studio.openReferences'), multiple: true, filters: [
+      { name: t('common.imageFile'), extensions: REFERENCE_EXTENSIONS },
+    ] });
+    const files = Array.isArray(paths) ? paths : typeof paths === 'string' ? [paths] : [];
+    if (files.length > limit) throw new Error(t('studio.styleTools.fitReferenceLimit', { count: limit }));
+    const selected = new Map<string, string>();
+    for (const path of files) {
+      const { filename, name } = await importReference(workspaceId, { path });
+      if (getProps().workspaceId !== workspaceId) return [];
+      selected.set(filename, name || '');
+    }
+    return [...selected].map(([filename, name]) => ({ filename, name }));
+  });
+
   const attachPageArt = (pageId: string) => runImport(async () => {
     const live = getProps();
     const { workspaceId, lastModified, language, pages } = live.context();
@@ -226,7 +242,7 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
 
   return {
     draft, referenceNames, attachments, loading, error, importPaths, importFiles,
-    chooseSource, chooseAttachments, attachPageArt, chooseReferences, chooseCharacterReference, removeReference,
+    chooseSource, chooseAttachments, attachPageArt, chooseReferences, chooseFitReferences, chooseCharacterReference, removeReference,
     reuseAttachment: (filename: string) => {
       if (!isStoryboardReferenceFilename(filename)) {
         setError(t('studio.badAttachment'));

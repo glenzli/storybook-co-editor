@@ -2,7 +2,8 @@ import type { WorkspaceAssets } from '../project/instance';
 import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
 import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
-import { isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter, MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
+import { isIllustrationContinuityRequirements, isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter,
+  MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
 import type { StoryImageLayer, StoryPage, StoryTextLayer, StoryTextTypography } from '../utils/storyPageRenderer';
 import { isStudioFontFamilyName, type StudioFontOption } from '../utils/fonts';
@@ -58,6 +59,17 @@ export interface StudioPageEdit {
   resetImage?: true;
 }
 
+export const MAX_ILLUSTRATION_ATTEMPTS = 5;
+
+export interface IllustrationAutoRefine {
+  maxAttempts: number;
+}
+
+export type IllustrationRestyle = { maxAttempts: number } & (
+  | { styleSource: 'project'; styleAttachmentFilenames?: never }
+  | { styleSource: 'attachments'; styleAttachmentFilenames: string[] }
+);
+
 export type StudioAction =
   | { type: 'paginate'; cover: string; author: string; title: string | null; pages: { text: string; scene: string }[] }
   | StudioPageEdit
@@ -67,11 +79,12 @@ export type StudioAction =
   | { type: 'editCharacter'; characterId: string; description: string }
   | { type: 'layout'; pageId: string; preset: PageLayoutPreset; keepImageRegionId?: string }
   | { type: 'regions'; pageId: string; edits: PageRegionEdit[] }
-  | { type: 'illustrate'; pageId: string; regionId?: string; scene?: string; instructions: string; review?: boolean; candidateId?: string }
+  | { type: 'illustrate'; pageId: string; regionId?: string; scene?: string; instructions: string; review?: boolean;
+    candidateId?: string; autoRefine?: IllustrationAutoRefine; restyle?: IllustrationRestyle }
   | { type: 'select'; pageId: string; regionId?: string }
-  | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[] }
-  | { type: 'artwork'; pageId: string; filename: string }
-  | { type: 'regionArtwork'; pageId: string; regionId: string; filename: string; scene?: string };
+  | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[]; detachPresetSample?: true }
+  | { type: 'artwork'; pageId: string; filename: string; continuityRequirements?: string[] }
+  | { type: 'regionArtwork'; pageId: string; regionId: string; filename: string; scene?: string; continuityRequirements?: string[] };
 
 export type StudioImageRegionContext = {
   kind: 'image'; id: string; name: string; rect: RegionRect; source?: string; hasImage: boolean;
@@ -326,6 +339,45 @@ function readFields(value: unknown, fields: Record<string, FieldRule>): boolean 
 const required = (validate: FieldRule['validate']): FieldRule => ({ validate });
 const optional = (validate: FieldRule['validate']): FieldRule => ({ validate, optional: true });
 
+function validIllustrationAttempts(count: unknown) {
+  return typeof count === 'number' && Number.isInteger(count) && count >= 1 && count <= MAX_ILLUSTRATION_ATTEMPTS;
+}
+
+export function isIllustrationAutoRefine(value: unknown): value is IllustrationAutoRefine {
+  return readFields(value, { maxAttempts: required(validIllustrationAttempts) });
+}
+
+export function isIllustrationRestyle(value: unknown): value is IllustrationRestyle {
+  if (!isRecord(value)) return false;
+  if (value.styleSource === 'project') return readFields(value, {
+    styleSource: required(source => source === 'project'), maxAttempts: required(validIllustrationAttempts),
+  });
+  return readFields(value, {
+    styleSource: required(source => source === 'attachments'), maxAttempts: required(validIllustrationAttempts),
+    styleAttachmentFilenames: required(files => isStudioAttachments(files) && files.length > 0),
+  });
+}
+
+export function validStudioRestylePlan(actions: readonly StudioAction[]): boolean {
+  const drawing = actions.find(action => action.type === 'illustrate' && action.restyle !== undefined);
+  if (!drawing) return true;
+  return actions.length === 1 && drawing.type === 'illustrate' && drawing.review === true && isIllustrationRestyle(drawing.restyle)
+    && drawing.candidateId === undefined && drawing.autoRefine === undefined && drawing.scene === undefined;
+}
+
+export function validStudioAutoRefinePlan(actions: readonly StudioAction[]): boolean {
+  const illustrations = actions.filter(action => action.type === 'illustrate');
+  const drawing = illustrations.find(action => action.autoRefine !== undefined);
+  if (!drawing) return true;
+  if (illustrations.length !== 1 || drawing.review === false || !isIllustrationAutoRefine(drawing.autoRefine)) return false;
+  if (!drawing.regionId) return true;
+  // The generator's proposed scene belongs to the image candidate, even when
+  // the same operation immediately updates caption or non-scene layout fields.
+  return !actions.some(action => 'pageId' in action && action.pageId === drawing.pageId
+    && (action.type === 'edit' && action.scene !== undefined || action.type === 'regions'
+      && action.edits.some(edit => edit.id === drawing.regionId && edit.scene !== undefined)));
+}
+
 export function isStudioTarget(value: unknown, context: StudioContext): value is StudioTarget {
   if (!isRecord(value)) return false;
   if (value.kind === 'region') {
@@ -482,17 +534,21 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     && value.length <= 64 && Array.from(value).every(isStudioRegionEdit)) },
   illustrate: { pageId: required(isStoryboardPageId), instructions: required(boundedText(8_000)),
     regionId: optional(isStudioRegionId), scene: optional(scene => isStudioSceneText(scene) && Boolean(scene.trim())),
-    review: optional(value => typeof value === 'boolean'), candidateId: optional(isStoryboardPageId) },
+    review: optional(value => typeof value === 'boolean'), candidateId: optional(isStoryboardPageId),
+    autoRefine: optional(isIllustrationAutoRefine), restyle: optional(isIllustrationRestyle) },
   select: { pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId) },
   materials: {
     source: optional(boundedText(MAX_STUDIO_SOURCE_LENGTH)),
     references: optional(value => Array.isArray(value) && value.length <= MAX_STUDIO_REFERENCES
       && Array.from(value).every(isStudioImageFilename)),
     characters: optional(isCharacterList),
+    detachPresetSample: optional(value => value === true),
   },
-  artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename) },
+  artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename),
+    continuityRequirements: optional(isIllustrationContinuityRequirements) },
   regionArtwork: { pageId: required(isStoryboardPageId), regionId: required(isStudioRegionId),
-    filename: required(isStudioImageFilename), scene: optional(isStudioSceneText) },
+    filename: required(isStudioImageFilename), scene: optional(isStudioSceneText),
+    continuityRequirements: optional(isIllustrationContinuityRequirements) },
 };
 
 function parseActions(value: unknown, local: boolean): StudioAction[] {
@@ -520,6 +576,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
     return action as StudioAction;
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
+  if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) throw new Error('STUDIO_INVALID_BATCH');
   if (actions.some(action => action.type === 'editScenes') && actions.length !== 1) {
     throw new Error('STUDIO_INVALID_BATCH');
   }

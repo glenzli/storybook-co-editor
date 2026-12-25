@@ -6,6 +6,7 @@ use crate::editor_context::{
 use crate::storyboard_assets::{is_reference_filename, MAX_SOURCE_UNITS};
 use crate::storyboard_chat::valid_editor_page_edit;
 use crate::storyboard_jobs::valid_id;
+use crate::style_fit::{StyleToolOperation, MAX_FIT_ROUNDS, MAX_VALIDATION_IMAGES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -17,6 +18,8 @@ const REGION_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 const COLOR_PATTERN: &str = "^#[0-9A-Fa-f]{6}$";
 const REFERENCE_PATTERN: &str = "^style-ref-[0-9a-f]{64}\\.(png|jpg|webp|gif)$";
 const MAX_REFERENCES: usize = 6;
+const MAX_ILLUSTRATION_ATTEMPTS: u64 = 5;
+const DEFAULT_RESTYLE_ATTEMPTS: u64 = 2;
 const DEFAULT_HISTORY_LIMIT: usize = 10;
 const MAX_HISTORY_LIMIT: usize = 32;
 const DEFAULT_MANUSCRIPT_LIMIT: usize = 8_000;
@@ -64,6 +67,7 @@ pub(crate) enum EditorToolCall {
         limit: usize,
         detail: EditorHistoryDetail,
     },
+    Style(StyleToolOperation),
     /// Internal typed operation envelope, shared by the native chat plan resolver
     /// and the frontend executor. It is never exposed as a model output schema.
     Plan(Value),
@@ -83,6 +87,39 @@ fn id() -> Value {
 
 fn region_id() -> Value {
     json!({"type":"string","pattern":REGION_ID_PATTERN})
+}
+
+fn illustration_schema(region: bool) -> Value {
+    let mut fields = json!({
+        "pageId":id(),"scene":text(4000,true),"instructions":text(8000,false),
+        "candidateId":id(),"review":{"type":"boolean","default":true},
+        "autoRefine":object(json!({"maxAttempts":integer(1,MAX_ILLUSTRATION_ATTEMPTS)}), &["maxAttempts"])
+    });
+    fields["scene"]["description"] = json!("Standalone picture-book scene a new illustrator can draw from a blank canvas. Describe final subjects, layout, colors, actions and props in the authored language.");
+    fields["instructions"]["description"] = json!("Working instructions for this request, including image references, requested changes and details to preserve.");
+    if region {
+        fields["regionId"] = region_id();
+        object(fields, &["pageId", "regionId"])
+    } else {
+        object(fields, &["pageId"])
+    }
+}
+
+fn restyle_selection_properties() -> Value {
+    let mut attachments = attachment_filenames_schema();
+    attachments["minItems"] = json!(1);
+    let mut attempts = integer(1, MAX_ILLUSTRATION_ATTEMPTS);
+    attempts["default"] = json!(DEFAULT_RESTYLE_ATTEMPTS);
+    json!({"styleSource":choice(&["project","attachments"]),
+        "styleAttachmentFilenames":attachments,"maxAttempts":attempts})
+}
+
+fn restyle_tool_schema() -> Value {
+    let mut fields = restyle_selection_properties();
+    fields["pageId"] = id();
+    fields["regionId"] = region_id();
+    fields["instructions"] = text(8000, false);
+    object(fields, &["pageId", "styleSource"])
 }
 
 fn number(min: f64, max: f64) -> Value {
@@ -320,7 +357,7 @@ fn build_full_tool_specs() -> Vec<Value> {
             "offset":integer(0,MAX_SOURCE_UNITS as u64),
             "limit":{"type":"integer","minimum":1,"maximum":MAX_MANUSCRIPT_LIMIT,"default":DEFAULT_MANUSCRIPT_LIMIT}
         }), &[])),
-        spec("describe_editor_tools", "Return the complete canonical function definitions, exact schemas, limits and detailed operation rules for the named tools. Supply exact tool names; use this when a compact tool definition lacks a needed detail.", object(json!({"names":array(text(80,true),1,21,true)}), &["names"])),
+        spec("describe_editor_tools", "Return the complete canonical function definitions, exact schemas, limits and detailed operation rules for the named tools. Supply exact tool names; use this when a compact tool definition lacks a needed detail.", object(json!({"names":array(text(80,true),1,30,true)}), &["names"])),
         spec("get_editor_history", "Read retained native editor conversation exchanges by logical sequence number. Pass explicit sequences to retrieve those exact entries, or afterSequence for ascending entries strictly after that cursor; without either, returns the latest limit entries (default 10, maximum 32). Exact sequences are independent of limit and cannot be combined with afterSequence. detail=compact (default) gives concise exchange facts; detail=full expands the retained original exchange. Missing requested sequences are unavailable. External MCP clients do not have access to this internal thread.", object(json!({
             "sequences":array(integer(1,MAX_CURSOR),1,MAX_HISTORY_LIMIT,true),"afterSequence":integer(0,MAX_CURSOR),
             "limit":{"type":"integer","minimum":1,"maximum":MAX_HISTORY_LIMIT,"default":DEFAULT_HISTORY_LIMIT},
@@ -328,7 +365,7 @@ fn build_full_tool_specs() -> Vec<Value> {
         }), &[])),
         spec("edit_pages", concat!(
             "Change existing pages in one undoable batch using stable page IDs. Each changes object is sparse: omit untouched fields. ",
-            "Use text for reader text (including the separate title page), scene for storyboard direction alone, and reversible fields for typography/image filters. All actual pages, including a print-only or blank back cover, are editable regardless of their electronic-export flags. ",
+            "Use text for reader text (including the separate title page), scene for standalone storyboard direction that can be drawn from a blank canvas, and reversible fields for typography/image filters. All actual pages, including a print-only or blank back cover, are editable regardless of their electronic-export flags. ",
             "To clear a page, clearContent=artwork removes all artwork while preserving its layout, captions in every edition and scenes; clearContent=all makes an ordinary blank page, clearing artwork, every caption/byline, scenes, region layout and canvas background without deleting the page. Supply clearContent alone in changes. Use edit_page_regions clear_artwork for one image region. ",
             "hideText=true hides all page captions and cover byline visually in every edition; false shows them. It preserves text, artwork, geometry, print-only status and typography; it is page-wide, independent of author or body-default typography scopes. ",
             "Author typography uses textLayer=author on the cover; default main. Use edit_cover for the cover title/byline wording. ",
@@ -340,15 +377,24 @@ fn build_full_tool_specs() -> Vec<Value> {
         spec("edit_cover", "Change the reader-facing book title on the cover and/or author byline independently, without changing pagination or publication metadata. Use edit_pages for the separate title page. Supply only the fields to update; empty string clears a field.", object(json!({"cover":text(8000,false),"author":text(8000,false)}), &[])),
         spec("paginate", "Propose ordered body pages for review, with separate reader text and complete independent illustration scene. Include cover title and author. Omit title to preserve the existing title page and its text, or leave a book without one unchanged. Supply a string (including empty) to explicitly retain or create a title page. Supply null only when explicitly requested to remove or omit it. The editor assigns actual body page IDs when the proposal is adopted.", object(json!({"cover":text(8000,false),"author":text(8000,false),"title":nullable(text(8000,false)),"pages":array(page,1,120,false)}), &["cover","author","pages"])),
         spec("set_page_layout", "Set the composition preset on an actual page. single collapses to one full-page image and one primary caption, keeping a separate cover author region. Optional keepImageRegionId is only valid for single and must identify an existing image region; otherwise the first region with artwork is kept, then the first empty region or a new one. The other image regions are retired; all caption slots are combined in reading order within each edition, retaining the primary caption and retiring extras. single preserves the surviving IDs; removed IDs are never reused. Other presets retain existing content: columns/rows provide two panels, grid four, diagonal-down starts upper-left and diagonal-up mirrors it with opposing captions, and free retains custom geometry. Receipts include the projected regions for subsequent calls. Use edit_page_regions for individual changes.", object(json!({"pageId":id(),"preset":choice(&["single","columns","rows","grid","diagonal-down","diagonal-up","free"]),"keepImageRegionId":region_id()}), &["pageId","preset"])),
-        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Rectangles must fit within the page. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height is shared between editions. Other image fields: scene, fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
-        spec("generate_page", "Request one illustration for an actual single-picture legacy page, including blank cover, title, or print-only back cover. Use generate_region for composed pages. Use its exact stable page ID. Include a complete proposed scene when changing the visual narrative and instructions for artwork. To refine an unadopted candidate, use its exact candidateId from current context for this page. The editor stages the image and scene for review by default. review=false may only be used for an initial missing illustration when immediate adoption is requested.", object(json!({"pageId":id(),"scene":text(4000,true),"instructions":text(8000,false),"candidateId":id(),"review":{"type":"boolean","default":true}}), &["pageId"])),
-        spec("generate_region", "Stage creation/refinement of one independent image region, using its exact pageId and regionId. Regions created earlier in this same turn are valid. Explicitly requested distinct image regions on the same page may each be generated with separate calls; generation remains independent and each is normally reviewed. Optional scene is the complete candidate direction and is adopted only with the artwork; instructions are the requested visual changes. candidateId picks an exact current review candidate for this same region. review=false only for a missing illustration and immediate adoption requested.", object(json!({"pageId":id(),"regionId":region_id(),"scene":text(4000,true),"instructions":text(8000,false),"candidateId":id(),"review":{"type":"boolean","default":true}}), &["pageId","regionId"])),
+        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Rectangles must fit within the page. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height is shared between editions. Other image fields: scene (standalone direction for drawing from a blank canvas), fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
+        spec("generate_page", "Request an illustration for one actual legacy single-picture page, including blank cover, title or print-only back cover. Use generate_region for composed pages. Write scene as a complete final visual description for drawing from a blank canvas. Put image references, requested changes and preservation directions in instructions. candidateId refines the exact pending candidate. review=false is only for missing art with explicit immediate adoption. Existing artwork revisions default to two total attempts with visual checks. Blank slots draw once by default, or use three total attempts when the user requests automatic review without a count. Use autoRefine.maxAttempts for an explicit attempt budget, 1–5 total images including the first, single reviewed target. Adoption saves the image and, when confirmed by visual review, its standalone scene. A first draw without automatic visual review can save the explicitly supplied scene.", illustration_schema(false)),
+        spec("generate_region", "Request an illustration for one exact pageId and image regionId, including a region created earlier this turn. Ordinary requests for distinct regions on the same page may use separate calls. Write scene as a complete final visual description for drawing this region from a blank canvas. Put image references, requested changes and preservation directions in instructions. candidateId picks the same region's pending candidate. review=false only for missing art with explicit immediate adoption. Existing artwork revisions default to two total attempts with visual checks. Blank slots draw once by default, or use three total attempts when the user requests automatic review without a count. For an explicit attempt budget use autoRefine.maxAttempts, 1–5 total images including the first, one reviewed target. Adoption saves the image and, when confirmed by visual review, its standalone scene. A first draw without automatic visual review can save the explicitly supplied scene.", illustration_schema(true)),
+        spec("restyle_illustration", "Change the visual style of one existing illustration while preserving the composition, subjects, framing and actions (e.g. '这页换成这个画风，构图和动作保留'). Use the actual pageId for a single-picture page, or its exact existing image regionId on a composed page. Resolve the user's target from the pin, request or selection; ask only if the page, image frame or intended style remains ambiguous. styleSource=project uses the current book's art direction and stored style references; omit styleAttachmentFilenames. styleSource=attachments uses one to six exact current request image filenames listed in styleAttachmentFilenames, without changing the book style. The existing picture supplies the composition, and the app reads it with the current or captured draft scene to plan the rendering. Optional instructions convey the user's preservation priorities. maxAttempts counts all attempts, 1–5, default 2. Stage this operation alone. Adoption saves the reviewed image together with any standalone storyboard scene confirmed for that exact image.", restyle_tool_schema()),
         spec("edit_character", "Update the description of an existing reusable character card by stable character ID, preserving compatible identity details.", object(json!({"characterId":id(),"description":text(1000,false)}), &["characterId","description"])),
         spec("generate_character", "Request a standalone single-view or front-side-back character reference for review. Use the exact existing character ID and stored name for an existing card; omit existingCharacterId for a new character. Include the name, established description and latest visual instructions.", object(json!({"name":text(80,true),"description":text(1000,false),"existingCharacterId":nullable(id()),"instructions":text(8000,true),"layout":choice(&["single","front-side-back"])}), &["name","instructions"])),
         spec("extract_characters", "Save depicted characters from one illustrated page as reusable cards. Use exact existing IDs/names for matching cards. Before supplying crop boxes, read that page image. Coordinates are integers 0–1000 over the full delivered image; original artwork takes precedence if both original and rendered versions were read. Omit unreliable boxes.", object(json!({"pageId":id(),"cards":array(card,1,16,false)}), &["pageId","cards"])),
         spec("set_style", "Set the complete reusable book-wide textual art direction, preserving compatible existing style details. Empty text clears the style.", object(json!({"style":text(8000,false)}), &["style"])),
         spec("save_style_references", "Save selected one-time attachment filenames or illustrated body page IDs (including print-only body pages) as reusable book-style references. Select one to six total. Optional style replaces textual art direction in the same edit.", object(json!({"pageIds":page_ids(0,MAX_REFERENCES),"attachmentFilenames":attachment_filenames_schema(),"style":text(8000,false)}), &[])),
         spec("generate_style", "Request a standalone sample of the desired art style for review. Select zero to six reference attachment filenames or illustrated body page IDs, including print-only body pages. Optional proposedStyle is the complete book-wide text style to adopt with the sample.", object(json!({"description":text(8000,true),"instructions":text(8000,true),"pageIds":page_ids(0,MAX_REFERENCES),"attachmentFilenames":attachment_filenames_schema(),"proposedStyle":nullable(text(8000,true))}), &["description","instructions"])),
+        spec("start_style_fit", "Start an independent iterative style-fitting task. Choose exact reference filenames from current attachments or saved book style references. Omitting referenceFilenames uses current attachments, otherwise stored references. Default 4 fit rounds and 2 verification images, threshold 80/100. Optional generator/critic models and efforts must come from the actual Codex catalog; default to the current Codex selection. Does not change the book's art direction.", object(json!({"name":text(120,true),"instructions":text(4000,false),"referenceFilenames":attachment_filenames_schema(),"generatorModel":text(200,true),"generatorEffort":text(32,true),"criticModel":text(200,true),"criticEffort":text(32,true),"maxRounds":integer(1,MAX_FIT_ROUNDS as u64),"validationImages":integer(1,MAX_VALIDATION_IMAGES as u64),"threshold":integer(0,100)}), &[])),
+        spec("list_style_fits", "List this book's fitting jobs including the best score and state, and storedReferenceFilenames in their book order for selecting exact fitting references.", object(json!({}), &[])),
+        spec("get_style_fit", "Read one fitting job's detailed status, best prompt, evaluated rounds and an optional exact selected round.", object(json!({"jobId":id(),"roundId":id()}), &["jobId"])),
+        spec("cancel_style_fit", "Request cancellation of one fitting job while preserving its completed work.", object(json!({"jobId":id()}), &["jobId"])),
+        spec("continue_style_fit", "Resume or refine a stopped fitting job using optional feedback and additional fit rounds. Preserves earlier samples; the cumulative fit-round cap is twelve.", object(json!({"jobId":id(),"additionalRounds":integer(1,MAX_FIT_ROUNDS as u64),"feedback":text(4000,false)}), &["jobId"])),
+        spec("save_fitted_style", "Save an evaluated fitting round's reusable prompt, generated preview and historical scores to the independent style library. Use the best round by default or an exact evaluated round ID. Source reference images stay with the fitting job.", object(json!({"jobId":id(),"roundId":id(),"name":text(120,true)}), &["jobId","name"])),
+        spec("list_style_profiles", "List saved reusable style profiles in the local library with exact IDs.", object(json!({}), &[])),
+        spec("apply_style_profile", "Apply a library profile's prompt as the active book's written art direction. The editor keeps the book's existing reference images. Use an exact profile ID from list_style_profiles when the user requests adoption.", object(json!({"profileId":id()}), &["profileId"])),
         spec("show_target", "Navigate to an existing page, exact region, character card, book style or script without editing its content.", object(json!({"target":target_schema()}), &["target"])),
         spec("ask_user", "Ask a concise question when the current task needs the editor's choice, information or confirmation. Use two to four distinct response options, or omit options for a free answer. A target option pins its exact existing editor target on continuation. The answer is a complete natural-language follow-up.", object(json!({"question":text(1000,true),"options":array(option,0,4,false)}), &["question"])),
     ]
@@ -408,14 +454,23 @@ fn concise_description(name: &str) -> &'static str {
         "paginate" => "Draft ordered body pages for review with text and scene. title omitted preserves, null removes, string retains/creates. Editor assigns actual IDs.",
         "set_page_layout" => "Set a page preset. single keeps one full-page image (optional exact keepImageRegionId; default first with art) and merges captions in each edition, retiring extras. Other presets retain content; diagonal-down starts upper-left, diagonal-up mirrors it. Receipts give projected IDs.",
         "edit_page_regions" => "Create/update/remove exact regions. Text auto_height true sizes to content, false uses stored height; new defaults auto. Image/update clear_artwork=true alone detaches art. Create needs name+rect; remove retires exact ID and omits other fields.",
-        "generate_page" => "Request one legacy page illustration for review; use an exact candidateId to refine. Use scene for complete proposed direction; review=false only for immediate adoption of missing art.",
-        "generate_region" => "Request one image region's illustration for review by exact pageId/regionId. Each distinct region is independent; candidateId refines existing review.",
+        "generate_page" => "Request one legacy illustration; candidateId refines. scene is a standalone visual description; instructions carry references and requested changes. review=false only for immediate adoption of missing art. Revisions default to 2 total; blank art draws once, or 3 with requested auto review. Explicit autoRefine: one reviewed target, 1–5 total.",
+        "generate_region" => "Draw one exact pageId/regionId; candidateId refines. scene is a standalone visual description; instructions carry references and requested changes. Revisions default to 2 total; blank art draws once, or 3 with requested auto review. Explicit autoRefine: one reviewed target, 1–5 total.",
+        "restyle_illustration" => "Restyle one existing page or exact image region, preserving composition and action. Use project style or exact current attachments. Stage alone for review.",
         "edit_character" => "Update an existing reusable character description by exact characterId.",
         "generate_character" => "Request a reusable character reference or turnaround. Use exact existing ID/name, or omit ID for a new card.",
         "extract_characters" => "Extract depicted characters into reusable cards. Read page art before crop boxes (normalized 0–1000); reuse exact existing IDs/names.",
         "set_style" => "Set complete book-wide art direction. Empty clears.",
         "save_style_references" => "Save one to six attached reference filenames or illustrated body-page IDs as style references; optional style text.",
         "generate_style" => "Request a standalone artwork style sample for review; optional reference IDs and complete proposedStyle.",
+        "start_style_fit" => "Start iterative style fitting from current attachments or stored style refs. Default 4 fit/2 validation images, threshold 80; independent job without adoption.",
+        "list_style_fits" => "List this book's fits, current status and ordered storedReferenceFilenames.",
+        "get_style_fit" => "Read job status, best trial and optional exact round for evidence.",
+        "cancel_style_fit" => "Stop one fitting job, retaining prior work.",
+        "continue_style_fit" => "Resume/refine a stopped fitting job with feedback and optional extra rounds (max 12 total).",
+        "save_fitted_style" => "Save an evaluated round's prompt, generated preview and scores to the style library.",
+        "list_style_profiles" => "List exact IDs of reusable library styles.",
+        "apply_style_profile" => "Apply only a library style's prompt when the user asks, by exact profile ID.",
         "show_target" => "Navigate to an actual page, region, character, style or script.",
         "ask_user" => "Ask a concise question with optional choices; a target choice can pin the editor target.",
         _ => unreachable!("catalog tool must have a visible description"),
@@ -491,6 +546,9 @@ pub(crate) fn is_read_tool(name: &str) -> bool {
             | "get_manuscript"
             | "describe_editor_tools"
             | "get_editor_history"
+            | "list_style_fits"
+            | "get_style_fit"
+            | "list_style_profiles"
     )
 }
 
@@ -630,6 +688,169 @@ fn strings(value: &Value) -> Vec<String> {
 
 fn plan_actions(actions: Vec<Value>) -> EditorToolCall {
     EditorToolCall::Plan(json!({"actions":actions}))
+}
+
+fn illustration_plan(args: &Value) -> Result<EditorToolCall, String> {
+    let review = args["review"].as_bool().unwrap_or(true);
+    if !review && args.get("candidateId").is_some() {
+        return Err(argument_error("$.review", "CANDIDATE_REQUIRES_REVIEW"));
+    }
+    if !review && args.get("autoRefine").is_some() {
+        return Err(argument_error("$.review", "AUTO_REFINE_REQUIRES_REVIEW"));
+    }
+    let mut actions = Vec::new();
+    let mut illustrate = json!({"type":"illustrate","pageId":args["pageId"],
+        "instructions":args["instructions"].as_str().unwrap_or(""),"review":review});
+    for key in ["regionId", "candidateId", "autoRefine"] {
+        if let Some(value) = args.get(key) {
+            illustrate[key] = value.clone();
+        }
+    }
+    if let Some(scene) = args.get("scene") {
+        if args.get("regionId").is_some() {
+            illustrate["scene"] = scene.clone();
+        } else {
+            // The frontend pairs an ordinary page's scene edit with its candidate.
+            actions.push(json!({"type":"edit","pageId":args["pageId"],"scene":scene}));
+        }
+    }
+    actions.push(illustrate);
+    Ok(plan_actions(actions))
+}
+
+pub(crate) fn restyle_attachment_filenames(selection: &Value) -> Result<&[Value], &'static str> {
+    let schema = object(
+        restyle_selection_properties(),
+        &["styleSource", "maxAttempts"],
+    );
+    validate_schema(&schema, selection, "$.restyle").map_err(|_| "INVALID_RESTYLE")?;
+    match (
+        selection["styleSource"].as_str(),
+        selection
+            .get("styleAttachmentFilenames")
+            .and_then(Value::as_array),
+    ) {
+        (Some("project"), None) => Ok(&[]),
+        (Some("attachments"), Some(filenames)) => Ok(filenames),
+        _ => Err("RESTYLE_STYLE_SOURCE_INVALID"),
+    }
+}
+
+fn restyle_plan(args: &Value) -> Result<EditorToolCall, String> {
+    let mut selection = json!({"styleSource":args["styleSource"],
+        "maxAttempts":args["maxAttempts"].as_u64().unwrap_or(DEFAULT_RESTYLE_ATTEMPTS)});
+    if let Some(filenames) = args.get("styleAttachmentFilenames") {
+        selection["styleAttachmentFilenames"] = filenames.clone();
+    }
+    restyle_attachment_filenames(&selection).map_err(|reason| argument_error("$", reason))?;
+    let mut action = json!({"type":"illustrate","pageId":args["pageId"],
+        "instructions":args["instructions"].as_str().unwrap_or(""),"review":true,"restyle":selection});
+    if let Some(region) = args.get("regionId") {
+        action["regionId"] = region.clone();
+    }
+    Ok(plan_actions(vec![action]))
+}
+
+pub(crate) fn prepare_auto_refine_plan(actions: &mut Vec<Value>) -> Result<(), &'static str> {
+    let illustrations = || {
+        actions
+            .iter()
+            .filter(|action| action["type"] == "illustrate")
+    };
+    let Some(auto) = illustrations().find(|action| action.get("autoRefine").is_some()) else {
+        return Ok(());
+    };
+    let valid = auto["autoRefine"].as_object().is_some_and(|value| {
+        value.len() == 1
+            && value
+                .get("maxAttempts")
+                .and_then(Value::as_u64)
+                .is_some_and(|count| (1..=MAX_ILLUSTRATION_ATTEMPTS).contains(&count))
+    });
+    if !valid {
+        return Err("INVALID_AUTO_REFINE");
+    }
+    if illustrations().count() != 1 {
+        return Err("AUTO_REFINE_REQUIRES_SINGLE_TARGET");
+    }
+    if auto["review"] == false {
+        return Err("AUTO_REFINE_REQUIRES_REVIEW");
+    }
+    if let (Some(page), Some(region)) = (auto["pageId"].as_str(), auto["regionId"].as_str()) {
+        if actions.iter().any(|action| {
+            action["pageId"] == page && action["type"] == "edit" && action.get("scene").is_some()
+        }) {
+            return Err("AUTO_REFINE_SCENE_MUST_BE_ON_GENERATE_REGION");
+        }
+        let (page, region) = (page.to_owned(), region.to_owned());
+        let pending_scene = take_target_scene_edits(actions, &page, Some(&region));
+        if let Some(scene) = pending_scene {
+            let drawing = actions
+                .iter_mut()
+                .find(|action| action["type"] == "illustrate")
+                .expect("one auto-refine illustration");
+            if drawing.get("scene").is_none() {
+                if scene.as_str().is_none_or(|text| text.trim().is_empty()) {
+                    return Err("AUTO_REFINE_NEEDS_NONEMPTY_SCENE");
+                }
+                drawing["scene"] = scene;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detach a candidate target's earlier scene edits. Exact image-region edits
+/// keep their geometry and appearance fields, and other targets are untouched.
+pub(crate) fn take_target_scene_edits(
+    actions: &mut Vec<Value>,
+    page_id: &str,
+    region_id: Option<&str>,
+) -> Option<Value> {
+    let mut scene = None;
+    actions.retain_mut(|action| {
+        if action["pageId"] != page_id {
+            return true;
+        }
+        if let Some(region_id) = region_id {
+            if action["type"] != "regions"
+                || action.as_object().is_none_or(|fields| fields.len() != 3)
+            {
+                return true;
+            }
+            let Some(edits) = action["edits"]
+                .as_array_mut()
+                .filter(|edits| !edits.is_empty() && edits.len() <= 64)
+            else {
+                return true;
+            };
+            edits.retain_mut(|edit| {
+                if edit["id"] != region_id
+                    || edit["kind"] != "image"
+                    || edit.get("scene").is_none()
+                    || !valid_region_edit(edit)
+                {
+                    return true;
+                }
+                let fields = edit.as_object_mut().expect("valid image edit");
+                scene = fields.remove("scene");
+                fields.len() > 3
+            });
+            return !edits.is_empty();
+        }
+        if action["type"] != "edit" || !action["scene"].is_string() {
+            return true;
+        }
+        let fields = action.as_object_mut().expect("page edit");
+        scene = fields.remove("scene");
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type" | "pageId" | "textLayer" | "typographyScope"
+            )
+        })
+    });
+    scene
 }
 
 fn plan_field(key: &str, value: Value) -> EditorToolCall {
@@ -846,37 +1067,8 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
                 json!({"type":"regions","pageId":args["pageId"],"edits":edits}),
             ])
         }
-        "generate_page" => {
-            let mut actions = Vec::new();
-            if let Some(scene) = args.get("scene") {
-                actions.push(json!({"type":"edit","pageId":args["pageId"],"scene":scene}));
-            }
-            let review = args["review"].as_bool().unwrap_or(true);
-            let mut illustrate = json!({"type":"illustrate","pageId":args["pageId"],"instructions":args["instructions"].as_str().unwrap_or(""),"review":review});
-            if let Some(candidate) = args.get("candidateId") {
-                if !review {
-                    return Err(argument_error("$.review", "CANDIDATE_REQUIRES_REVIEW"));
-                }
-                illustrate["candidateId"] = candidate.clone();
-            }
-            actions.push(illustrate);
-            plan_actions(actions)
-        }
-        "generate_region" => {
-            let review = args["review"].as_bool().unwrap_or(true);
-            let mut illustrate = json!({"type":"illustrate","pageId":args["pageId"],"regionId":args["regionId"],
-                "instructions":args["instructions"].as_str().unwrap_or(""),"review":review});
-            if let Some(scene) = args.get("scene") {
-                illustrate["scene"] = scene.clone();
-            }
-            if let Some(candidate) = args.get("candidateId") {
-                if !review {
-                    return Err(argument_error("$.review", "CANDIDATE_REQUIRES_REVIEW"));
-                }
-                illustrate["candidateId"] = candidate.clone();
-            }
-            plan_actions(vec![illustrate])
-        }
+        "generate_page" | "generate_region" => illustration_plan(args)?,
+        "restyle_illustration" => restyle_plan(args)?,
         "edit_character" => plan_actions(vec![
             json!({"type":"editCharacter","characterId":args["characterId"],"description":args["description"]}),
         ]),
@@ -919,6 +1111,29 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
             "styleDesign",
             json!({"description":args["description"],"instructions":args["instructions"],"references":references(args,true)?,"proposedStyle":args["proposedStyle"]}),
         ),
+        "start_style_fit" => EditorToolCall::Style(StyleToolOperation::Start(args.clone())),
+        "list_style_fits" => EditorToolCall::Style(StyleToolOperation::List),
+        "get_style_fit" => EditorToolCall::Style(StyleToolOperation::Status {
+            job_id: args["jobId"].as_str().ok_or(INVALID)?.to_owned(),
+            round_id: args["roundId"].as_str().map(str::to_owned),
+        }),
+        "cancel_style_fit" => EditorToolCall::Style(StyleToolOperation::Cancel {
+            job_id: args["jobId"].as_str().ok_or(INVALID)?.to_owned(),
+        }),
+        "continue_style_fit" => EditorToolCall::Style(StyleToolOperation::Continue {
+            job_id: args["jobId"].as_str().ok_or(INVALID)?.to_owned(),
+            additional_rounds: args["additionalRounds"].as_u64().map(|n| n as usize),
+            feedback: args["feedback"].as_str().map(str::to_owned),
+        }),
+        "save_fitted_style" => EditorToolCall::Style(StyleToolOperation::Save {
+            job_id: args["jobId"].as_str().ok_or(INVALID)?.to_owned(),
+            round_id: args["roundId"].as_str().map(str::to_owned),
+            name: args["name"].as_str().ok_or(INVALID)?.to_owned(),
+        }),
+        "list_style_profiles" => EditorToolCall::Style(StyleToolOperation::Profiles),
+        "apply_style_profile" => EditorToolCall::Style(StyleToolOperation::Apply {
+            profile_id: args["profileId"].as_str().ok_or(INVALID)?.to_owned(),
+        }),
         "show_target" => {
             if args["target"]["kind"] == "page" {
                 plan_actions(vec![json!({"type":"select","pageId":args["target"]["id"]})])
@@ -1004,6 +1219,8 @@ pub(crate) fn parse_legacy_batch(actions: &[Value]) -> Result<Value, String> {
                 .cloned(),
         );
     }
+    prepare_auto_refine_plan(&mut normalized)
+        .map_err(|reason| argument_error("$.actions", reason))?;
     let drawings: Vec<_> = normalized
         .iter()
         .filter(|action| action["type"] == "illustrate")
@@ -1025,6 +1242,68 @@ pub(crate) fn parse_legacy_batch(actions: &[Value]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_illustration_autorefine_is_opt_in_and_shared_with_legacy_actions() {
+        for (tool, mut args) in [
+            (
+                "generate_page",
+                json!({"pageId":"p1","scene":"A lantern at dawn."}),
+            ),
+            (
+                "generate_region",
+                json!({"pageId":"p1","regionId":"image-1","scene":"A lantern at dawn."}),
+            ),
+        ] {
+            let ordinary = plan(tool, args.clone());
+            assert!(ordinary["actions"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("autoRefine")
+                .is_none());
+            for count in [1, 3, 5] {
+                args["autoRefine"] = json!({"maxAttempts":count});
+                let canonical = plan(tool, args.clone());
+                let drawing = canonical["actions"].as_array().unwrap().last().unwrap();
+                assert_eq!(drawing["autoRefine"], args["autoRefine"]);
+                assert_eq!(drawing["review"], true);
+                let mut legacy = args.clone();
+                legacy["type"] = json!("illustrate");
+                assert_eq!(parse_legacy_batch(&[legacy]).unwrap(), canonical);
+            }
+            for invalid in [
+                json!(null),
+                json!({}),
+                json!({"maxAttempts":0}),
+                json!({"maxAttempts":6}),
+                json!({"maxAttempts":1.5}),
+                json!({"maxAttempts":"3"}),
+                json!({"maxAttempts":3,"retryUntilPerfect":true}),
+            ] {
+                args["autoRefine"] = invalid;
+                assert!(parse_tool_call(tool, &args).is_err(), "{args}");
+            }
+            args["autoRefine"] = json!({"maxAttempts":3});
+            args["review"] = json!(false);
+            assert!(parse_tool_call(tool, &args)
+                .err()
+                .unwrap()
+                .contains("AUTO_REFINE_REQUIRES_REVIEW"));
+        }
+
+        let first = json!({"type":"illustrate","pageId":"p1","regionId":"image-1","autoRefine":{"maxAttempts":3}});
+        let second = json!({"type":"illustrate","pageId":"p1","regionId":"image-2"});
+        assert!(parse_legacy_batch(&[first.clone(), second])
+            .unwrap_err()
+            .contains("AUTO_REFINE_REQUIRES_SINGLE_TARGET"));
+        let scene = json!({"type":"regions","pageId":"p1","edits":[{"id":"image-1","kind":"image","action":"update","scene":"New scene.","fit":"contain"}]});
+        let normalized = parse_legacy_batch(&[scene, first]).unwrap();
+        assert_eq!(normalized["actions"][0]["edits"][0]["fit"], "contain");
+        assert!(normalized["actions"][0]["edits"][0].get("scene").is_none());
+        assert_eq!(normalized["actions"][1]["scene"], "New scene.");
+    }
 
     #[test]
     fn single_layout_keep_is_exact_optional_and_shared_with_legacy_batches() {
@@ -1194,6 +1473,60 @@ mod tests {
     }
 
     #[test]
+    fn restyle_tool_normalizes_to_one_reviewed_illustration_with_exact_style_source() {
+        assert_eq!(
+            plan(
+                "restyle_illustration",
+                json!({"pageId":"p1","styleSource":"project"})
+            ),
+            json!({"actions":[{"type":"illustrate","pageId":"p1","instructions":"","review":true,
+                "restyle":{"styleSource":"project","maxAttempts":2}}]})
+        );
+        let reference = format!("style-ref-{}.jpg", "a".repeat(64));
+        for max_attempts in [1, 5] {
+            assert_eq!(
+                plan(
+                    "restyle_illustration",
+                    json!({"pageId":"p1","regionId":"image-2",
+                    "styleSource":"attachments","styleAttachmentFilenames":[reference],
+                    "maxAttempts":max_attempts,"instructions":"Keep both children walking."})
+                ),
+                json!({"actions":[{"type":"illustrate","pageId":"p1","regionId":"image-2",
+                    "instructions":"Keep both children walking.","review":true,"restyle":{
+                    "styleSource":"attachments","styleAttachmentFilenames":[reference],"maxAttempts":max_attempts}}]})
+            );
+        }
+    }
+
+    #[test]
+    fn restyle_tool_rejects_unsafe_style_inputs_and_incompatible_illustration_options() {
+        let reference = format!("style-ref-{}.png", "b".repeat(64));
+        for fields in [
+            json!({"styleSource":"project","styleAttachmentFilenames":[reference]}),
+            json!({"styleSource":"attachments"}),
+            json!({"styleSource":"attachments","styleAttachmentFilenames":[]}),
+            json!({"styleSource":"attachments","styleAttachmentFilenames":[reference,reference]}),
+            json!({"styleSource":"attachments","styleAttachmentFilenames":["../p1.png"]}),
+            json!({"styleSource":"attachments","styleAttachmentFilenames":["p1.png"]}),
+            json!({"styleSource":"otherPage"}),
+            json!({"styleSource":"project","maxAttempts":0}),
+            json!({"styleSource":"project","maxAttempts":6}),
+            json!({"styleSource":"project","maxAttempts":2.5}),
+            json!({"styleSource":"project","candidateId":"stale-candidate"}),
+            json!({"styleSource":"project","review":false}),
+            json!({"styleSource":"project","scene":"Apply before drawing"}),
+            json!({"styleSource":"project","autoRefine":{"maxAttempts":2}}),
+        ] {
+            let mut arguments = fields;
+            arguments["pageId"] = json!("p1");
+            assert!(
+                parse_tool_call("restyle_illustration", &arguments).is_err(),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
     fn direct_tool_specs_are_unique_function_catalog_entries_with_sparse_inputs() {
         let specs = tool_specs();
         let names: HashSet<_> = specs
@@ -1217,12 +1550,21 @@ mod tests {
                 "edit_page_regions",
                 "generate_page",
                 "generate_region",
+                "restyle_illustration",
                 "edit_character",
                 "generate_character",
                 "extract_characters",
                 "set_style",
                 "save_style_references",
                 "generate_style",
+                "start_style_fit",
+                "list_style_fits",
+                "get_style_fit",
+                "cancel_style_fit",
+                "continue_style_fit",
+                "save_fitted_style",
+                "list_style_profiles",
+                "apply_style_profile",
                 "show_target",
                 "ask_user"
             ]

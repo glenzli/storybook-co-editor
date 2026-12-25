@@ -11,26 +11,33 @@ const target: PageImageMenuTarget = {
 const noop = () => {};
 
 describe('separate artwork and page menus', () => {
-  it('offers paste and import on an empty legacy canvas image without any page actions', () => {
+  it('offers paste, import and print-only settings on an empty legacy canvas image', () => {
     const markup = renderToStaticMarkup(<PageImageContextMenu target={target} origin="canvas"
       onCopyArtwork={noop} onPasteArtwork={noop} onImportArtwork={noop} onClearArtwork={noop} onDismiss={noop}
-      onCopyPage={noop} onDelete={noop} canCopyPage canDelete />);
+      onCopyPage={noop} onTogglePrintOnly={noop} printOnly canCopyPage />);
     expect(markup).toContain('data-artwork-paste');
     expect(markup).toContain('data-artwork-import');
     expect(markup).toMatch(/data-artwork-copy[^>]*disabled/);
+    expect(markup).toContain('data-page-print-only');
+    expect(markup).toContain('aria-checked="true"');
     expect(markup).not.toContain('data-page-copy');
     expect(markup).not.toContain('data-page-delete-mode');
   });
 
-  it('offers distinct deletion modes and an image-preview copy for a thumbnail, with compact artwork actions', () => {
+  it('keeps the thumbnail menu limited to artwork and image export', () => {
     const single = { ...target, artwork: { ...target.artwork!, source: 'original.png' } };
     const markup = renderToStaticMarkup(<PageImageContextMenu target={single} origin="sidebar"
-      onCopyArtwork={noop} onPasteArtwork={noop} onCopyPage={noop} onDelete={noop} onDismiss={noop} canDelete canCopyPage />);
+      onCopyArtwork={noop} onPasteArtwork={noop} onImportArtwork={noop} onCopyPage={noop}
+      onClearPageArtwork={noop} onExportPage={noop} onTogglePrintOnly={noop} onDismiss={noop} hasArtwork canCopyPage />);
     expect(markup).toContain('data-artwork-copy');
     expect(markup).toContain('data-artwork-paste');
+    expect(markup).toContain('data-artwork-import');
     expect(markup).toContain('data-page-copy');
-    expect(markup).toContain('data-page-delete-mode="with-script"');
-    expect(markup).toContain('data-page-delete-mode="keep-script"');
+    expect(markup).toContain('data-page-clear-artwork');
+    expect(markup).toContain('data-page-export');
+    for (const obsolete of ['data-page-delete', 'data-page-set-blank', 'data-page-print-only', 'sidebar.moveTop', 'sidebar.insertStoryBefore']) {
+      expect(markup).not.toContain(obsolete);
+    }
     expect(markup).not.toContain('data-artwork-clear');
   });
 

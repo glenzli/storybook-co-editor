@@ -132,21 +132,21 @@ shasum -a 256 \
 cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 ## Storybook Co-Editor v${VERSION}
 
-### 本次更新 / What's New
+### 本次更新
 
-- 新增可选的 Antigravity CLI（AGY/Gemini）。Codex 与 Gemini 共用绘本会话和编辑工具，可分别选择模型和推理强度，并指定默认润色模型。插画继续由 Codex 绘制。两个 CLI 都支持自动检测及手动配置，模型列表提前加载，界面显示可获得的额度状态与单轮 Token 用量。
-- 会话按需读取绘本上下文、工具定义、原稿、历史和参考图，减少重复发送的数据。本地会话记录按绘本持久保存，支持恢复和切换历史会话、继续对话，已采用的角色和画风参考可跨会话复用。
-- 可以同时打开多个绘本，每本书只允许一个可写实例。各窗口独立管理图片服务、会话和绘图任务；外部 MCP 可列出打开的绘本并显式选择项目，使用稳定 ID 与修订版本校验操作。配套 Codex 插件更新为 0.4.0。
-- macOS 标题栏融入编辑器工具栏，支持查看和自定义快捷键。优化文字按词换行、文本区域高度自适应、隐藏本页配文、页面缩略图和菜单交互。多图页面可以恢复单图满版，并保留优先选择的插画、归并配文。
-- 图片和页面操作各自独立。支持复制原图、粘贴到指定图像区域、粘贴为新页，以及清空单幅图或全页插画。插页、删页支持同时调整剧本或保留原剧本页号。图片回收站保留最近 30 张可恢复的图片，可复制原图并粘贴到需要的位置，常用编辑操作可撤销。
-- 现有单图、多图绘本和各语言独立版式可继续使用，出版支持电子 PDF、印刷 PDF 和多语言网页出版包。
+- 新增画风拟合与本地画风库。参考图可用于多轮提示词拟合和样图复核。可保存喜欢的任一轮，预设包含画风提示词与生成样图，支持 .scstyle 和 Markdown 导入导出。应用带样图的预设后，后续出图会自动引用样图。
+- 单页和独立图框支持换画风、持续精修和局部修补。换画风时从原图提取构图与动作，再按目标画风生成。视觉复核分别检查画面内容与画风，可限制出图次数，并保留各轮试画及复核记录。
+- 点击候选缩略图可直接缩放查看，流程图标可打开多轮对照。常规采用使用该张候选经复核的独立分镜。可手动选择「仍然采用」来使用被退回的试画，只替换对应插画，并可一键撤销。
+- 主剧本的页码标签决定页数与顺序。带标签的原稿可打开为剧本草稿，应用前可检查将移除的页面和各语言配文。图片操作仍可针对整页或独立图框。
+- 可在设置中开启后台出图通知，从通知直接打开对应绘本的页面、图框与结果。配套 Codex 插件更新为 0.5.0。
 
-- Optional Antigravity CLI (AGY/Gemini) joins Codex in a shared conversation and editor toolset. Choose models and reasoning effort, set a preferred proofreading model, and use Codex for illustration. Both CLIs support automatic discovery and manual configuration, model lists load in advance, and available quota and per-turn token usage are displayed.
-- Conversations retrieve book context, tool definitions, manuscripts, history, and reference images on demand to reduce repeated input. Local conversations persist per book, with history selection and continued editing. Approved character and style references remain available across conversations.
-- Open multiple books at once, with one writable instance per book. Each window manages its image service, conversation, and illustration tasks independently. External MCP clients can list open books and select a project explicitly, with stable IDs and revision checks. The companion Codex plugin is now 0.4.0.
-- The macOS title bar integrates with the editor toolbar. Keyboard shortcuts can be viewed and customized. Text wrapping, auto-height text regions, page caption visibility, thumbnails, and menu behavior have been improved. Return a multi-image page to a full-page layout while keeping the preferred illustration and merging captions.
-- Image and page operations are now distinct. Copy original artwork, paste into a specific image region, paste as a new page, or clear one or all images on a page. Insert or remove pages with corresponding script changes or keep existing script numbering. Copy originals from the latest 30 eligible images in Trash and paste into the desired region. Common edits can be undone.
-- Existing single- and multi-image books retain their editable layouts and per-language styles. Electronic PDF, imposed print PDF, and multilingual web publication exports remain available.
+### What's New
+
+- Fit an art style from reference images through repeated rendering and visual review. Save any useful round's prompt and generated sample to the local style library, exchange .scstyle packages or Markdown descriptions, and use the active preset's sample as a drawing reference.
+- Restyle or refine individual pages and image regions, with local edits when applicable. Restyling extracts composition and action from the original before generating in the target style. Visual review checks scene and style separately, runs within a configurable render limit, and keeps the images and observations from each attempt.
+- Click a thumbnail to zoom in, or open the illustration process to compare rounds. Regular adoption can save the selected image's reviewed standalone storyboard. Use **Use anyway** to choose a returned attempt and replace only that illustration, with one-step undo.
+- Numbered tags in the primary script control page count and order. Open tagged manuscripts as script drafts and review affected pages and translations before applying. Image operations still target a page or a specific image region.
+- Optional background illustration notifications open the result in the correct book, page, and frame. The companion Codex plugin is now 0.5.0.
 
 ### 下载内容 / Downloads
 
