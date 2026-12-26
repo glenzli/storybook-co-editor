@@ -9,6 +9,7 @@ afterEach(() => transport.invoke.mockReset());
 
 const sketch = `codex-${'a'.repeat(64)}.png`;
 const original = `codex-${'b'.repeat(64)}.png`;
+const retained = `codex-${'d'.repeat(64)}.png`;
 const basis = {
   workspaceId: 'book', pageId: 'page-1', regionId: 'image-2', language: 'zh-CN', caption: '小灯在桥上。',
   originalImage: original, model: 'gpt-6.2-sol', effort: 'max', expectedLastModified: 'revision-1',
@@ -22,14 +23,22 @@ const checks = [
 ];
 
 describe('restyle native response checks', () => {
+  it('preserves advisory structure and style when no criterion is explicitly required', async () => {
+    const advisory = checks.map((check, index) => ({ ...check, required: false, source: index ? 'reference' : 'previous' }));
+    transport.invoke.mockResolvedValueOnce({ checks: advisory, restylePlan: framePlan });
+    await expect(planIllustrationRestyle(planRequest)).resolves.toEqual({ checklist: advisory, restylePlan: framePlan });
+  });
+
   it('keeps the plan and checks frozen, sends each new image for review, and checks immutable dimensions', async () => {
     const review = [
       { id: checks[0].id, status: 'pass', observation: 'The arch and lantern match.', dimension: 'structure' },
       { id: checks[1].id, status: 'fix', observation: 'The surface is glossy.', dimension: 'style' },
     ];
+    const comparison = { verdict: 'better', reason: 'The chalk pattern has more even coverage.' };
     transport.invoke.mockResolvedValueOnce({ checks, restylePlan: framePlan })
       .mockResolvedValueOnce({ filename: sketch })
       .mockResolvedValueOnce({ checks: review, repairPrompt: 'Use dry chalk.' })
+      .mockResolvedValueOnce({ checks: review, comparison })
       .mockResolvedValueOnce({ checks: [review[0], { ...review[1], dimension: 'structure' }] });
     const plan = await planIllustrationRestyle(planRequest);
     expect(plan).toEqual({ checklist: checks, restylePlan: framePlan });
@@ -41,10 +50,14 @@ describe('restyle native response checks', () => {
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: {
       ...reviewRequest, mode: 'review', checklist: checks, candidateImage: sketch, restylePlan: framePlan,
     } });
+    await expect(reviewIllustrationRestyle(reviewRequest, plan.checklist, sketch, framePlan, retained)).resolves.toMatchObject({ comparison });
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: {
+      ...reviewRequest, mode: 'review', checklist: checks, candidateImage: sketch, restylePlan: framePlan, comparisonImage: retained,
+    } });
     await expect(reviewIllustrationRestyle(reviewRequest, plan.checklist, sketch, framePlan)).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
   });
 
-  it('rejects a plan that cannot assess either required dimension or exceeds the native direction limit', async () => {
+  it('rejects a plan missing a review axis or exceeding the native direction limit', async () => {
     transport.invoke.mockResolvedValueOnce({ checks: [checks[0]], restylePlan: framePlan })
       .mockResolvedValueOnce({ checks, restylePlan: { ...framePlan, styleDirection: '画'.repeat(4001) } })
       .mockResolvedValueOnce({ checks, restylePlan: { ...framePlan, assetDigest: 'garbled' } });

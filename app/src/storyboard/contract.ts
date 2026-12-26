@@ -2,7 +2,7 @@ import type { WorkspaceAssets } from '../project/instance';
 import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
 import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
-import { isIllustrationContinuityRequirements, isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter,
+import { isIllustrationContinuityRequirements, isIllustrationLockedRequirements, isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter,
   MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
 import type { StoryImageLayer, StoryPage, StoryTextLayer, StoryTextTypography } from '../utils/storyPageRenderer';
@@ -70,6 +70,8 @@ export type IllustrationRestyle = { maxAttempts: number } & (
   | { styleSource: 'attachments'; styleAttachmentFilenames: string[] }
 );
 
+type AdoptedArtwork = { pageId: string; filename: string; continuityRequirements?: string[]; supersededLocks?: string[] };
+
 export type StudioAction =
   | { type: 'paginate'; cover: string; author: string; title: string | null; pages: { text: string; scene: string }[] }
   | StudioPageEdit
@@ -83,8 +85,9 @@ export type StudioAction =
     candidateId?: string; autoRefine?: IllustrationAutoRefine; restyle?: IllustrationRestyle }
   | { type: 'select'; pageId: string; regionId?: string }
   | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[]; detachPresetSample?: true }
-  | { type: 'artwork'; pageId: string; filename: string; continuityRequirements?: string[] }
-  | { type: 'regionArtwork'; pageId: string; regionId: string; filename: string; scene?: string; continuityRequirements?: string[] };
+  | (AdoptedArtwork & { type: 'artwork' })
+  | (AdoptedArtwork & { type: 'regionArtwork'; regionId: string; scene?: string })
+  | { type: 'illustrationLocks'; pageId: string; regionId?: string; image: string; locks: string[] };
 
 export type StudioImageRegionContext = {
   kind: 'image'; id: string; name: string; rect: RegionRect; source?: string; hasImage: boolean;
@@ -545,10 +548,12 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     detachPresetSample: optional(value => value === true),
   },
   artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename),
-    continuityRequirements: optional(isIllustrationContinuityRequirements) },
+    continuityRequirements: optional(isIllustrationContinuityRequirements), supersededLocks: optional(isIllustrationLockedRequirements) },
   regionArtwork: { pageId: required(isStoryboardPageId), regionId: required(isStudioRegionId),
     filename: required(isStudioImageFilename), scene: optional(isStudioSceneText),
-    continuityRequirements: optional(isIllustrationContinuityRequirements) },
+    continuityRequirements: optional(isIllustrationContinuityRequirements), supersededLocks: optional(isIllustrationLockedRequirements) },
+  illustrationLocks: { pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId),
+    image: required(isStudioImageFilename), locks: required(isIllustrationLockedRequirements) },
 };
 
 function parseActions(value: unknown, local: boolean): StudioAction[] {
@@ -561,7 +566,9 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     }
     const { type, ...fields } = action;
-    if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork')) throw new Error('STUDIO_LOCAL_ACTION_ONLY');
+    if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork' || type === 'illustrationLocks')) {
+      throw new Error('STUDIO_LOCAL_ACTION_ONLY');
+    }
     if (!readFields(fields, actionFields[type as StudioActionType])) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     if (type === 'edit' && !isStudioPageEditScopeAllowed(action as unknown as StudioPageEdit)) {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
@@ -577,7 +584,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
   if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) throw new Error('STUDIO_INVALID_BATCH');
-  if (actions.some(action => action.type === 'editScenes') && actions.length !== 1) {
+  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }
   const scriptEdits = actions.filter(action => action.type === 'editScript');

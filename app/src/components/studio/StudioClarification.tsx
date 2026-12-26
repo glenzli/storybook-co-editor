@@ -127,7 +127,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
   });
 
   const submitAnswer = () => {
-    if (canRespond && answer.trim()) choose({ kind: 'manual', answer: answer.trim() });
+    if (canRespond && answer.trim()) choose({ kind: 'manual', answer });
   };
 
   if (!visible || !question) return null;

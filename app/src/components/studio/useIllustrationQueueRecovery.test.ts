@@ -2,12 +2,13 @@ import { createWorkspaceAssets } from '../../project/instance';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearPageArtwork, deletePage, insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
+import { migrateProjectState } from '../../project/migrate';
 import type { ProjectState } from '../../project/model';
 import { applyPageRegionEdits, getPageComposition } from '../../project/pageComposition';
 import type { StudioDockProps } from '../../storyboard/contract';
 import { applyStudioBatch } from '../../storyboard/operations';
 import { buildStudioContext } from '../../storyboard/preview';
-import { getStudioImageRegion } from '../../storyboard/contract';
+import { getStudioImageRegion, MAX_STUDIO_ATTACHMENTS } from '../../storyboard/contract';
 import { illustrationJobForResult, useIllustrationQueue } from './useIllustrationQueue';
 
 // Drive the real hook's callbacks and effects in a deterministic order, without a DOM.
@@ -72,6 +73,7 @@ const candidateA = `codex-${'a'.repeat(64)}.png`;
 const candidateB = `codex-${'b'.repeat(64)}.png`;
 const candidateC = `codex-${'d'.repeat(64)}.png`;
 const attached = `style-ref-${'c'.repeat(64)}.png`;
+const allAttachments = Array.from({ length: MAX_STUDIO_ATTACHMENTS }, (_, index) => `style-ref-${String(index + 1).repeat(64)}.png`);
 const keptDetail = { id: 'check-1', requirement: 'Keep the lantern shape.', required: true, dimension: 'structure' } as const;
 const continuityChecklist = [keptDetail];
 const continuityPlan = (scene = originalScene) => ({ checks: continuityChecklist, continuityPlan: { scene, baselinePassedIds: [] } });
@@ -145,6 +147,82 @@ afterEach(() => {
   hooks.reset();
   transport.invoke.mockReset();
   notifications.notifyIllustrationReady.mockReset();
+});
+
+describe('illustration locks and exact request evidence', () => {
+  it('edits the current image locally while offline, guards stale UI, and reloads the same locks', () => {
+    const { render, pageId, otherPageId, apply, getProject, update, connect } = setup();
+    connect(false);
+    const offline = render();
+    const lock = 'Keep the lantern round.';
+    expect(offline.setIllustrationLocks(otherPageId, undefined, 'approved.png', [lock])).toBe(false);
+    expect(offline.setIllustrationLocks(pageId, undefined, 'approved.png', [lock])).toBe(true);
+    expect(offline.setIllustrationLocks(pageId, undefined, 'approved.png', [])).toBe(false);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'illustrationLocks', pageId, image: 'approved.png', locks: [lock] }], 'revision-0');
+    update(migrateProjectState(JSON.parse(JSON.stringify(getProject()))));
+    hooks.reset();
+    const reopened = render();
+    expect(reopened.lockedDetails?.[pageId]?.['@page']).toEqual({ image: 'approved.png', locked_requirements: [lock], requirements: [] });
+    expect(reopened.setIllustrationLocks(pageId, undefined, 'approved.png', [])).toBe(true);
+    expect(render().lockedDetails).toBeUndefined();
+    expect(transport.invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(['pass', 'fix'] as const)('only retires the quoted lock when the adopted replacement check is %s', async replacementStatus => {
+    const { render, pageId, apply, getProject } = setup();
+    const explicitUserInstructions = 'Please change the lantern.';
+    const explicitUserClarification = 'Make the lantern square.';
+    const instructions = 'Make a square lantern beside a wooden bridge.';
+    const replacedLock = 'Keep the lantern round.';
+    const unchangedLock = 'Keep the stone bridge.';
+    expect(render().setIllustrationLocks(pageId, undefined, 'approved.png', [replacedLock, unchangedLock])).toBe(true);
+    apply.mockClear();
+    const checks = [{ ...keptDetail, source: 'locked', requirement: unchangedLock },
+      { ...keptDetail, id: 'check-2', source: 'request', requirement: explicitUserClarification, quote: explicitUserClarification }];
+    const supersededLocks = [{ lock: replacedLock, quote: explicitUserClarification }];
+    transport.invoke.mockResolvedValueOnce({ checks, supersededLocks, continuityPlan: { scene: originalScene, baselinePassedIds: [] } })
+      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene })
+      .mockResolvedValueOnce({ checks: [{ ...passingContinuity.checks[0], observation: 'The stone bridge is visible.' },
+        { ...passingContinuity.checks[0], id: 'check-2', status: replacementStatus, observation: 'The lantern shape is visible.' }] });
+    expect(render().refine(pageId, instructions, undefined, undefined, undefined,
+      { explicitUserInstructions, explicitUserClarification, autoRefine: { maxAttempts: 1 } })).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    for (const index of [0, 2]) expect(transport.invoke.mock.calls[index][1].request).toMatchObject({
+      instructions, explicitUserInstructions, explicitUserClarification,
+    });
+    expect(ready.jobs[0].autoProgress?.supersededLocks).toEqual(supersededLocks);
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    expect(await ready.accept(ready.jobs[0])).toBe(true);
+    expect(getProject().storyboard?.illustration_continuity?.[pageId]?.['@page']).toEqual({
+      image: candidateA, requirements: replacementStatus === 'pass' ? [explicitUserClarification] : [],
+      locked_requirements: replacementStatus === 'pass' ? [unchangedLock] : [replacedLock, unchangedLock],
+    });
+    expect(getProject().storyboard?.scenes[pageId]).toBe(originalScene);
+  });
+
+  it.each([undefined, '  Brighter amber, please.  '])('preserves provenance from a prepared candidate request through retry (%s)', async explicitUserInstructions => {
+    const { render, pageId } = setup(false);
+    const instructions = 'Make the glass amber and add a candle holder.';
+    const explicitUserClarification = 'Only brighten the glass.';
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw a first version.', review: true }], selection)).toBe(1);
+    const first = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    const prepare = first.prepareRequests([{ type: 'illustrate', pageId, instructions, explicitUserInstructions,
+      explicitUserClarification, candidateId: first.jobs[0].id, review: true }], selection);
+    transport.invoke.mockRejectedValueOnce('REVIEW_UNAVAILABLE');
+    expect(prepare?.()).toBe(1);
+    const failed = await waitForJob(render, queue => queue.jobs[1]?.status === 'failed');
+    mockContinuousResult(candidateB);
+    failed.retry(failed.jobs[1]);
+    await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateB));
+    const reviewCalls = transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_check_illustration');
+    expect(reviewCalls).toHaveLength(3);
+    for (const [, { request }] of reviewCalls) {
+      expect(request).toMatchObject({ instructions, explicitUserClarification, draftImage: candidateA });
+      if (explicitUserInstructions === undefined) expect(request).not.toHaveProperty('explicitUserInstructions');
+      else expect(request.explicitUserInstructions).toBe(explicitUserInstructions);
+    }
+  });
 });
 
 describe('illustration queue recovery from a changed current page', () => {
@@ -415,20 +493,24 @@ describe('optional illustration refinement', () => {
       .mockResolvedValueOnce({ filename: candidateA, scene: direction })
       .mockResolvedValueOnce({ ...refinementReview('fix'), revisedScene: workingDelta })
       .mockResolvedValueOnce({ filename: candidateB, scene: workingDelta })
-      .mockResolvedValueOnce({ ...refinementReview('pass'), adoptableScene: verifiedScene });
-    expect(render().refine(pageId, 'Keep the lantern shape', undefined, direction, [attached], { autoRefine: { maxAttempts: 5 } })).toBe(true);
+      .mockResolvedValueOnce({ ...refinementReview('pass'), adoptableScene: verifiedScene,
+        comparison: { verdict: 'similar', reason: 'The linework and framing are comparable.' } });
+    const feedback = '  Keep the lantern shape  ';
+    expect(render().refine(pageId, feedback, undefined, direction, allAttachments, { autoRefine: { maxAttempts: 5 } })).toBe(true);
     const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
     const job = ready.jobs[0];
     const expectedBasis = { workspaceId, pageId, language: 'en-US', caption: 'A small light.', scene: direction,
-      instructions: 'Keep the lantern shape', originalImage: undefined };
+      instructions: 'Keep the lantern shape', originalImage: undefined, explicitUserInstructions: feedback, referenceImages: allAttachments };
     expect(transport.invoke.mock.calls[0]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'plan' } }]);
-    expect(transport.invoke.mock.calls[0][1].request).not.toHaveProperty('referenceImages');
+    expect(transport.invoke.mock.calls[0][1].request).not.toHaveProperty('comparisonImage');
     expect(transport.invoke.mock.calls[2]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'review',
-      checklist: refinementChecks, candidateImage: candidateA, referenceImages: [attached] } }]);
+      checklist: refinementChecks, candidateImage: candidateA } }]);
+    expect(transport.invoke.mock.calls[2][1].request).not.toHaveProperty('comparisonImage');
     expect(transport.invoke.mock.calls[3]).toMatchObject(['storyboard_refine_page', { request: { candidateImage: candidateA,
       preparedScene: workingDelta, feedback: expect.stringContaining('Keep the lantern shape') } }]);
+    for (const index of [1, 3]) expect(transport.invoke.mock.calls[index][1].request.attachments).toEqual(allAttachments);
     expect(transport.invoke.mock.calls[4]).toMatchObject(['storyboard_check_illustration', { request: { ...expectedBasis, mode: 'review',
-      checklist: refinementChecks, candidateImage: candidateB } }]);
+      checklist: refinementChecks, candidateImage: candidateB, comparisonImage: candidateA } }]);
     expect(transport.invoke).toHaveBeenCalledTimes(5);
     expect(job).toMatchObject({ candidate: candidateB, proposedScene: verifiedScene, autoProgress: { attempt: 2, reason: 'passed' } });
     expect(notifications.notifyIllustrationReady).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expect.objectContaining({
@@ -455,6 +537,7 @@ describe('optional illustration refinement', () => {
     expect(render().refine(pageId, '', undefined, draft, undefined, { regionId, preparedSceneIsDraft: true })).toBe(true);
     const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
     expect(ready.jobs[0]).toMatchObject({ candidate: candidateA, proposedScene: draft });
+    expect(transport.invoke.mock.calls).toEqual([['storyboard_refine_page', expect.any(Object)]]);
     await expect(ready.accept(ready.jobs[0])).resolves.toBe(true);
     expect(apply.mock.lastCall?.[0]).toEqual(regionId ? [{ type: 'regionArtwork', pageId, regionId, filename: candidateA, scene: draft }]
       : [{ type: 'edit', pageId, scene: draft }, { type: 'artwork', pageId, filename: candidateA }]);
@@ -536,20 +619,26 @@ describe('continuous illustration edits', () => {
     ...(status === 'fix' && { repairPrompt: 'Restore the blue light while retaining the lantern.' }) });
     transport.invoke.mockResolvedValueOnce({ checks: checklist, continuityPlan: { scene: normalized, baselinePassedIds: [keptDetail.id] } })
       .mockResolvedValueOnce({ filename: candidateB, scene: normalized }).mockResolvedValueOnce(visual('fix'))
-      .mockResolvedValueOnce({ filename: candidateC, scene: normalized }).mockResolvedValueOnce(visual('pass'));
-    expect(ready.refine(pageId, 'Make the light blue.', base)).toBe(true);
+      .mockResolvedValueOnce({ filename: candidateC, scene: normalized }).mockResolvedValueOnce({
+        ...visual('pass'), comparison: { verdict: 'better', reason: 'The blue light reads clearly on the bridge.' },
+      });
+    const feedback = 'Make the light blue.';
+    expect(ready.refine(pageId, feedback, base, undefined, allAttachments)).toBe(true);
     const final = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
     expect(final.jobs.find(job => job.id === base.id)?.candidate).toBe(candidateA);
     expect(final.jobs.some(job => job.candidate === candidateB)).toBe(false);
     expect(transport.invoke.mock.calls.slice(3)).toMatchObject([
-      ['storyboard_check_illustration', { request: { continuity: true, mode: 'plan', originalImage: 'approved.png', draftImage: candidateA } }],
-      ['storyboard_refine_page', { request: { candidateImage: candidateA, sourceImage: undefined, preparedScene: normalized } }],
+      ['storyboard_check_illustration', { request: { continuity: true, mode: 'plan', originalImage: 'approved.png', draftImage: candidateA,
+        explicitUserInstructions: feedback, referenceImages: allAttachments } }],
+      ['storyboard_refine_page', { request: { candidateImage: candidateA, sourceImage: undefined, preparedScene: normalized, attachments: allAttachments } }],
       ['storyboard_check_illustration', { request: { continuity: true, mode: 'review', checklist, candidateImage: candidateB,
-        scene: normalized, originalImage: 'approved.png', draftImage: candidateA } }],
+        scene: normalized, originalImage: 'approved.png', draftImage: candidateA, explicitUserInstructions: feedback, referenceImages: allAttachments } }],
       ['storyboard_refine_page', { request: { candidateImage: undefined, sourceImage: 'approved.png', preparedScene: normalized,
-        feedback: expect.stringContaining('Restore the blue light') } }],
-      ['storyboard_check_illustration', { request: { continuity: true, mode: 'review', checklist, candidateImage: candidateC, scene: normalized } }],
+        feedback: expect.stringContaining('Restore the blue light'), attachments: allAttachments } }],
+      ['storyboard_check_illustration', { request: { continuity: true, mode: 'review', checklist, candidateImage: candidateC, comparisonImage: candidateB,
+        scene: normalized, originalImage: 'approved.png', draftImage: candidateA, explicitUserInstructions: feedback, referenceImages: allAttachments } }],
     ]);
+    expect(transport.invoke.mock.calls[5][1].request).not.toHaveProperty('comparisonImage');
     expect(apply).not.toHaveBeenCalled();
     expect(getProject().visible_images).toContain('approved.png');
   });
@@ -611,7 +700,7 @@ describe('continuous illustration edits', () => {
     const job = ready.jobs[0];
     expect(job).toMatchObject({ candidate: candidateA, proposedScene: scene,
       autoProgress: { best: { attempt: 1, review: { adoptableScene: scene } }, attempts: [
-        { candidate: candidateA, decision: 'eligible' }, { candidate: candidateB, decision: 'regressed' },
+        { candidate: candidateA, decision: 'eligible' }, { candidate: candidateB, decision: 'unconfirmed', regressed: [] },
       ] },
     });
     expect(transport.invoke.mock.calls[3]).toMatchObject(['storyboard_refine_page', { request: { feedback: expect.stringContaining(repairDelta) } }]);
@@ -680,13 +769,15 @@ describe('conversation restyles', () => {
     const plan = { checks: restyleChecks, restylePlan: frozenRestylePlan, baselinePassedIds: [restyleChecks[0].id] };
     transport.invoke.mockResolvedValueOnce(plan)
       .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(rejected)
-      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce(rejected);
+      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce({
+        ...rejected, comparison: { verdict: 'worse', reason: 'The lantern and figures are harder to read.' },
+      });
     const originRequestId = 'restyle-turn';
     expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Use the book style.', review: true, originRequestId,
       restyle: { styleSource: 'project', maxAttempts: 2 } }], selection)).toBe(1);
     const completed = await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');
     const old = completed.jobs[0];
-    expect(old.autoProgress).toMatchObject({ reason: 'limit', attempts: [
+    expect(old.autoProgress).toMatchObject({ reason: 'limit', preferred: { candidate: candidateA }, attempts: [
       { candidate: candidateA, decision: 'regressed', attempt: 1 },
       { candidate: candidateB, decision: 'regressed', attempt: 2 },
     ] });
@@ -743,15 +834,17 @@ describe('conversation restyles', () => {
     const verifiedScene = 'A round lantern hangs over the midpoint of a low stone bridge. Calm water fills the bottom of the frame.';
     transport.invoke.mockResolvedValueOnce({ checks: restyleChecks, restylePlan: frozenRestylePlan })
       .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(restyleReview('fix'))
-      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce({ ...restyleReview('pass'), adoptableScene: verifiedScene });
-    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Preserve the placement.', review: true,
-      restyle: { ...restyle, styleAttachmentFilenames: [...restyle.styleAttachmentFilenames] }, attachments: [attached],
+      .mockResolvedValueOnce({ filename: candidateB }).mockResolvedValueOnce({ ...restyleReview('pass'), adoptableScene: verifiedScene,
+        comparison: { verdict: 'better', reason: 'The more even chalk texture leaves the lantern easy to read.' } });
+    const explicitUserInstructions = 'Change to the style of the selected reference.';
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Preserve the placement.', review: true, explicitUserInstructions,
+      restyle: { ...restyle, styleAttachmentFilenames: [...restyle.styleAttachmentFilenames] }, attachments: [attached, ...allAttachments.slice(1)],
       proposedScene: draftScene, preparedSceneIsDraft: true }], selection)).toBe(1);
     const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
     const [job] = ready.jobs;
     const base = { workspaceId, pageId, language: 'en-US', caption: 'A small light.', originalImage: 'approved.png',
       expectedLastModified: originalRevision, restyle, ...selection };
-    const reviewBase = { ...base, scene: draftScene, instructions: 'Preserve the placement.' };
+    const reviewBase = { ...base, scene: draftScene, instructions: 'Preserve the placement.', explicitUserInstructions };
     expect(transport.invoke.mock.calls).toMatchObject([
       ['storyboard_check_illustration', { request: { ...reviewBase, mode: 'plan' } }],
       ['storyboard_draw_restyle', { request: { ...base, width: 640, height: 480, restylePlan: frozenRestylePlan } }],
@@ -760,17 +853,20 @@ describe('conversation restyles', () => {
       ['storyboard_draw_restyle', { request: { ...base, width: 640, height: 480, restylePlan: frozenRestylePlan,
         repairPrompt: expect.stringContaining('Use a dry chalk texture.') } }],
       ['storyboard_check_illustration', { request: { ...reviewBase, mode: 'review', candidateImage: candidateB,
-        checklist: restyleChecks, restylePlan: frozenRestylePlan } }],
+        comparisonImage: candidateA, checklist: restyleChecks, restylePlan: frozenRestylePlan } }],
     ]);
+    expect(transport.invoke.mock.calls[2][1].request).not.toHaveProperty('comparisonImage');
     for (const [command, { request }] of transport.invoke.mock.calls) {
       expect(request).not.toHaveProperty('draftImage');
       expect(request).not.toHaveProperty('referenceImages');
       expect(request).not.toHaveProperty('style');
       expect(JSON.stringify(request)).not.toContain('book-style.png');
+      expect(JSON.stringify(request)).not.toContain(allAttachments[5]);
       if (command === 'storyboard_draw_restyle') {
         expect(request).not.toHaveProperty('candidateImage');
         expect(request).not.toHaveProperty('scene');
         expect(request).not.toHaveProperty('instructions');
+        expect(request).not.toHaveProperty('explicitUserInstructions');
       }
     }
     expect(job).toMatchObject({ candidate: candidateB, proposedScene: verifiedScene,
@@ -827,6 +923,8 @@ describe('image-only manual adoption of rendered attempts', () => {
       { id: regionId, kind: 'image', action: 'update', scene },
       { id: 'text-2', kind: 'text', action: 'update', text: 'Leave this separate caption alone.' },
     ] }, { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'neighbor.png', scene: 'Neighboring composition.' }], context().lastModified);
+    apply([{ type: 'illustrationLocks', pageId, regionId, image: 'approved.png', locks: ['Keep the amber flame.'] }], context().lastModified);
+    apply([{ type: 'illustrationLocks', pageId, regionId: 'image-2', image: 'neighbor.png', locks: ['Keep the empty frame.'] }], context().lastModified);
     apply.mockClear();
     transport.invoke.mockResolvedValueOnce(continuityPlan())
       .mockResolvedValueOnce({ filename: candidateB, scene: originalScene }).mockRejectedValueOnce('REVIEW_UNAVAILABLE');
@@ -854,13 +952,16 @@ describe('image-only manual adoption of rendered attempts', () => {
       { id: regionId, source: candidateB, scene }, { id: 'image-2', source: 'neighbor.png', scene: 'Neighboring composition.' },
     ]);
     expect(getProject().languages).toEqual(previousScript);
-    expect(getProject().storyboard?.illustration_continuity).toBeUndefined();
+    expect(getProject().storyboard?.illustration_continuity?.[pageId]).toEqual({
+      [regionId]: { image: candidateB, requirements: [], locked_requirements: ['Keep the amber flame.'] },
+      'image-2': { image: 'neighbor.png', requirements: [], locked_requirements: ['Keep the empty frame.'] },
+    });
     expect(render().jobs[0]).toMatchObject({ manualAdoptedAttempt: 1, continuity: { draft },
       autoProgress: { attempts: [{ attempt: 1, status: 'interrupted' }] } });
     expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
   });
 
-  it('does not borrow the reviewed result’s scene or requirements when two attempts share a file', async () => {
+  it('keeps the earlier identical render and lets the duplicate be adopted as an image only', async () => {
     const { render, pageId, apply, getProject } = setup();
     const checks = [keptDetail, { id: 'check-2', dimension: 'style', required: true, requirement: 'Use a matte finish.' }];
     const reviewedScene = 'A lantern with a blue flame is suspended over the middle of a river.';
@@ -870,16 +971,20 @@ describe('image-only manual adoption of rendered attempts', () => {
     });
     transport.invoke.mockResolvedValueOnce({ checks, continuityPlan: { scene: originalScene, baselinePassedIds: [] } })
       .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockResolvedValueOnce(verdict('fix'))
-      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockResolvedValueOnce(verdict('pass'));
+      .mockResolvedValueOnce({ filename: candidateA, scene: originalScene }).mockResolvedValueOnce({
+        ...verdict('pass'), comparison: { verdict: 'better', reason: 'Unexpected comparison for an identical render.' },
+      });
     expect(render().refine(pageId, 'Use matte colors.')).toBe(true);
     const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
     const job = ready.jobs[0];
-    expect(job).toMatchObject({ proposedScene: reviewedScene, autoProgress: { best: { attempt: 2, candidate: candidateA } } });
-    await expect(ready.acceptRenderedAttempt(job.id, 2, candidateA)).resolves.toBe(false);
+    expect(job).toMatchObject({ proposedScene: reviewedScene, autoProgress: { reason: 'limit', best: { attempt: 1, candidate: candidateA },
+      attempts: [{ decision: 'eligible' }, { decision: 'not-better' }] } });
+    expect(transport.invoke.mock.calls[4][1].request).not.toHaveProperty('comparisonImage');
+    await expect(ready.acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(false);
     transport.invoke.mockResolvedValueOnce(candidateA);
-    await expect(ready.acceptRenderedAttempt(job.id, 1, candidateA)).resolves.toBe(true);
+    await expect(ready.acceptRenderedAttempt(job.id, 2, candidateA)).resolves.toBe(true);
     expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidateA }], expect.any(String));
-    expect(render().jobs[0]).toMatchObject({ status: 'applied', manualAdoptedAttempt: 1, autoProgress: { best: { attempt: 2 } } });
+    expect(render().jobs[0]).toMatchObject({ status: 'applied', manualAdoptedAttempt: 2, autoProgress: { best: { attempt: 1 } } });
     expect(getProject().storyboard?.scenes[pageId]).toBe(originalScene);
     expect(getProject().storyboard?.illustration_continuity).toBeUndefined();
   });

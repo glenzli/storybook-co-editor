@@ -13,8 +13,39 @@ import {
 } from '../../storyboard/contract';
 import { readStudioUsage, type StudioTokenUsage } from './studioUsage';
 
-export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & { proposedScene?: string; preparedSceneIsDraft?: boolean;
+export interface IllustrationUserInput {
+  explicitUserInstructions?: string;
+  explicitUserClarification?: string;
+}
+
+export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }> & IllustrationUserInput & {
+  proposedScene?: string; preparedSceneIsDraft?: boolean;
   attachments?: string[]; originRequestId?: string };
+
+export function boundedExplicitUserInstructions(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 16_000 || !value.trim() || value.includes('\0') || /\p{Surrogate}/u.test(value)) return;
+  return value;
+}
+
+export type StudioComposerSource = { kind: 'prefilled'; text: string }
+  | { kind: 'user' | 'user-after-prefill' | 'unverified-after-prefill' };
+
+export function updateStudioComposerSource(source: StudioComposerSource, value: string,
+  input?: Pick<InputEvent, 'data' | 'inputType'>): StudioComposerSource {
+  if (source.kind === 'user') return source;
+  const restored = input?.inputType === 'historyUndo' || input?.inputType === 'historyRedo';
+  if (!value || (!restored && input?.data === value)) return { kind: 'user-after-prefill' };
+  if (restored || (source.kind === 'prefilled' && !value.startsWith(source.text))) return { kind: 'unverified-after-prefill' };
+  return source;
+}
+
+export function studioComposerUserInstructions(message: string, source: StudioComposerSource): string | undefined {
+  if (source.kind === 'unverified-after-prefill') return;
+  if (source.kind === 'prefilled') {
+    return message.startsWith(source.text) ? boundedExplicitUserInstructions(message.slice(source.text.length)) : undefined;
+  }
+  return boundedExplicitUserInstructions(message);
+}
 
 export function hasTurnStyleReferences(restyle: IllustrationRestyle, attachments: string[] | undefined) {
   return restyle.styleSource === 'project' || Boolean(isStudioAttachments(attachments)

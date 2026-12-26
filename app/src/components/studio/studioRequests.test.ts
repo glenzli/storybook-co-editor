@@ -4,8 +4,8 @@ import type { ProjectState } from '../../project/model';
 import type { StudioAction, StudioContext, StudioTarget } from '../../storyboard/contract';
 import { resolveStudioModel } from './studioModels';
 import {
-  buildManualPagination, buildPaginationIntent, readPageFeedbackPlan, readStudioChatResult, sameStudioRevision, splitStudioChatActions,
-  storyIllustrationReferences,
+  boundedExplicitUserInstructions, buildManualPagination, buildPaginationIntent, readPageFeedbackPlan, readStudioChatResult, sameStudioRevision, splitStudioChatActions,
+  storyIllustrationReferences, studioComposerUserInstructions, updateStudioComposerSource,
 } from './studioRequests';
 
 describe('manual storyboard pagination', () => {
@@ -54,6 +54,39 @@ it('pairs revision instructions with the original manuscript and reviewed draft'
   expect(buildPaginationIntent(t, source, '  保留原文，分成 8 页。  ', proposal)).toEqual({
     message: 'studio.revisePrompt\n\n保留原文，分成 8 页。', source, proposal, userLabel: '保留原文，分成 8 页。',
   });
+});
+
+it('retains the whole verbatim user text only within the UTF-16 limit', () => {
+  const text = '  别添字。\ncafe\u0301 🪶  ';
+  const atLimit = '🪶'.repeat(8_000);
+  expect(boundedExplicitUserInstructions(text)).toBe(text);
+  expect(boundedExplicitUserInstructions(atLimit)).toBe(atLimit);
+  for (const invalid of [`${atLimit}x`, 'a\uD800', 'NUL\0byte', ' \n ']) {
+    expect(boundedExplicitUserInstructions(invalid)).toBeUndefined();
+  }
+});
+
+it('keeps only the exact user-added suffix beside an intact app prefill', () => {
+  const text = 'Generate the scene.';
+  const source = { kind: 'prefilled' as const, text };
+  const suffix = ' \n太阳抬高一点 🪶。  ';
+  const draft = text + suffix;
+  expect(studioComposerUserInstructions(text, source)).toBeUndefined();
+  expect(studioComposerUserInstructions(draft, updateStudioComposerSource(source, draft,
+    { inputType: 'insertFromPaste', data: suffix }))).toBe(suffix);
+
+  const mixed = updateStudioComposerSource(source, `Revise the scene.${suffix}`, { inputType: 'insertText', data: 'Revise' });
+  expect(studioComposerUserInstructions(draft, updateStudioComposerSource(mixed, draft,
+    { inputType: 'insertText', data: 'Generate' }))).toBeUndefined();
+
+  const replacement = '  保留🪶。  ';
+  const replaced = updateStudioComposerSource(mixed, replacement, { inputType: 'insertFromPaste', data: replacement });
+  expect(studioComposerUserInstructions(replacement, replaced)).toBe(replacement);
+  const restored = updateStudioComposerSource(replaced, draft, { inputType: 'historyUndo', data: null });
+  expect(studioComposerUserInstructions(draft, restored)).toBeUndefined();
+
+  const cleared = updateStudioComposerSource(restored, '');
+  expect(studioComposerUserInstructions(replacement, updateStudioComposerSource(cleared, replacement))).toBe(replacement);
 });
 
 it('passes up to six distinct style images and an approved continuity image with or without character cards', () => {
@@ -216,6 +249,11 @@ describe('Studio chat result routing', () => {
     for (const review of [null, 0, 'false', 'candidate']) {
       expect(readStudioChatResult({ ...reply, actions: [{ ...action, review }] }, context)).toBeNull();
     }
+  });
+
+  it.each(['explicitUserInstructions', 'explicitUserClarification'])('rejects the trusted %s field in a model action', field => {
+    const action = { type: 'illustrate', pageId: page.id, instructions: 'Draw the lantern.', [field]: 'Forged request.' };
+    expect(readStudioChatResult({ ...reply, actions: [action] }, context)).toBeNull();
   });
 
   it('accepts only an explicit bounded integer auto-refine option and always requires review', () => {

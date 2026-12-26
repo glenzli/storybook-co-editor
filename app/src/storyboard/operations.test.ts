@@ -32,7 +32,7 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
-  it('stores and undoes the approved legacy image, full scene and visual locks together and keeps curated references on preset detach', () => {
+  it('stores and undoes the approved legacy image, full scene and advisory hints together and keeps curated references on preset detach', () => {
     const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
     const pageId = start.storyboard!.page_ids[2];
     const sample = `style-ref-${'b'.repeat(64)}.png`;
@@ -52,6 +52,48 @@ describe('story studio action admission', () => {
     expect(detached.storyboard?.preset_style_sample).toBeUndefined();
     const replaced = applyStudioBatch(detached, 'en-US', [{ type: 'artwork', pageId, filename: 'replacement.png' }]).state;
     expect(replaced.storyboard?.illustration_continuity).toBeUndefined();
+  });
+
+  it('updates only the targeted image locks and retains old advisory hints through round-trip, undo, and image-only replacement', () => {
+    const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const [cover, , pageId] = start.storyboard!.page_ids;
+    const hints = Array.from({ length: 12 }, (_, index) => `Prior hint ${index + 1}`);
+    const withArt = applyStudioBatch(start, 'en-US', [
+      { type: 'artwork', pageId: cover, filename: 'cover.png' },
+      { type: 'layout', pageId, preset: 'columns' },
+      { type: 'regionArtwork', pageId, regionId: 'image-1', filename: 'first.png', continuityRequirements: hints },
+      { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'second.png' },
+    ]).state;
+    const change = { type: 'illustrationLocks', pageId, regionId: 'image-1', image: 'first.png',
+      locks: ['  Keep the amber glass.  '] } as const;
+    const history = new ProjectHistory<ProjectState>(structuredClone, 5, sameProjectContent);
+    history.reset(withArt);
+    expect(() => parseStudioActions([change])).toThrow('STUDIO_LOCAL_ACTION_ONLY');
+    expect(() => parseLocalStudioActions([change, { type: 'select', pageId }])).toThrow('STUDIO_INVALID_BATCH');
+    expect(() => parseLocalStudioActions([{ ...change, locks: [' Keep this. ', 'Keep this.'] }])).toThrow('STUDIO_INVALID_ACTION');
+    const added = applyStudioBatch(withArt, 'en-US', parseLocalStudioActions([change])).state;
+    history.push(added);
+    expect(history.undo()).toEqual(withArt);
+    expect(added.storyboard?.illustration_continuity?.[pageId]?.['image-1']).toEqual({
+      image: 'first.png', requirements: hints, locked_requirements: ['Keep the amber glass.'],
+    });
+    const reopened = migrateProjectState(JSON.parse(JSON.stringify(added)));
+    expect(reopened.storyboard?.illustration_continuity).toEqual(added.storyboard?.illustration_continuity);
+    expect(reopened.storyboard?.illustration_continuity?.[pageId]?.['image-2']).toBeUndefined();
+    const partiallyValid = JSON.parse(JSON.stringify(added));
+    partiallyValid.storyboard.illustration_continuity[pageId]['image-1'].locked_requirements = [
+      ' Keep the amber glass. ', 'Keep the amber glass.', null, ' ', 'x'.repeat(501), '🌙',
+    ];
+    expect(migrateProjectState(partiallyValid).storyboard?.illustration_continuity?.[pageId]?.['image-1']?.locked_requirements)
+      .toEqual(['Keep the amber glass.', '🌙']);
+    const next = applyStudioBatch(reopened, 'en-US', [{ type: 'regionArtwork', pageId, regionId: 'image-1', filename: 'next.png' }]).state;
+    expect(next.storyboard?.scenes).toEqual(added.storyboard?.scenes);
+    expect(next.storyboard?.illustration_continuity?.[pageId]?.['image-1']).toEqual({
+      image: 'next.png', requirements: [], locked_requirements: ['Keep the amber glass.'],
+    });
+    expect(() => applyStudioBatch(next, 'en-US', parseLocalStudioActions([change]))).toThrow('STALE_PROJECT_STATE');
+    const cleared = applyStudioBatch(next, 'en-US', parseLocalStudioActions([{ ...change, image: 'next.png', locks: [] }])).state;
+    expect(cleared.storyboard?.illustration_continuity).toBeUndefined();
   });
 
   it('admits a single-layout survivor through the typed batch and rejects stale generation to retired regions', () => {

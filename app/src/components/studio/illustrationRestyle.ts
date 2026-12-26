@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isProjectRecord } from '../../project/history';
 import { isStudioGeneratedImageFilename, isStudioSceneText, type IllustrationRestyle } from '../../storyboard/contract';
 import {
-  INVALID_ILLUSTRATION_CHECK_REPLY, readBaselinePassedIds, readIllustrationChecklist, readIllustrationReview,
+  INVALID_ILLUSTRATION_CHECK_REPLY, readBaselinePassedIds, readIllustrationChecklist, readIllustrationReview, readSupersededIllustrationLocks,
   type IllustrationCheck, type IllustrationVariant, type ReviewRequest,
 } from './illustrationRefinement';
 
@@ -23,7 +23,7 @@ type RestyleReviewRequest = Omit<ReviewRequest, 'style' | 'draftImage' | 'origin
   restyle: IllustrationRestyle;
 };
 
-type RestyleDrawingRequest = Omit<RestyleReviewRequest, 'scene' | 'instructions'> & {
+type RestyleDrawingRequest = Omit<RestyleReviewRequest, 'scene' | 'instructions' | 'explicitUserInstructions' | 'explicitUserClarification'> & {
   width: number;
   height: number;
   textRegions?: { layer: string; x: number; y: number; width: number; height: number }[];
@@ -39,7 +39,9 @@ export async function planIllustrationRestyle(request: RestyleReviewRequest) {
     assetDigest: plan.assetDigest };
   const checklist = readIllustrationChecklist(result, 'restyle');
   const baseline = isProjectRecord(result) ? result.baselinePassedIds : undefined;
-  return { checklist, restylePlan, ...(baseline != null && { baselinePassedIds: readBaselinePassedIds(baseline, checklist) }) };
+  const supersededLocks = readSupersededIllustrationLocks(result, checklist, request);
+  return { checklist, restylePlan, ...(baseline != null && { baselinePassedIds: readBaselinePassedIds(baseline, checklist) }),
+    ...(supersededLocks.length && { supersededLocks }) };
 }
 
 export async function drawIllustrationRestyle(request: RestyleDrawingRequest, restylePlan: IllustrationRestylePlan,
@@ -52,9 +54,9 @@ export async function drawIllustrationRestyle(request: RestyleDrawingRequest, re
 }
 
 export async function reviewIllustrationRestyle(request: RestyleReviewRequest, checklist: IllustrationCheck[],
-  candidateImage: string, restylePlan: IllustrationRestylePlan) {
+  candidateImage: string, restylePlan: IllustrationRestylePlan, comparisonImage?: string) {
   const result = await invoke<unknown>('storyboard_check_illustration', { request: {
-    ...request, mode: 'review', checklist, candidateImage, restylePlan,
+    ...request, mode: 'review', checklist, candidateImage, restylePlan, ...(comparisonImage && { comparisonImage }),
   } });
   return readIllustrationReview(result, checklist, 'restyle');
 }

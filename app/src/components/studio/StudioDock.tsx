@@ -27,7 +27,7 @@ import { StudioHistory, StudioManuscriptPanel, StudioPaginationPanel, StudioRece
   StudioStoryboardPanel, StudioStylePanel, type StudioDirectionDraft, type StudioDirectionDraftControl, type StudioResultAction } from './StudioPanels';
 import { StudioTargetPicker } from './StudioTargetPicker';
 import { buildPaginationIntent, canPaginateStudio, describeStudioPage, MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH, sameStudioRevision,
-  type StudioClarificationChoice } from './studioRequests';
+  studioComposerUserInstructions, updateStudioComposerSource, type StudioClarificationChoice, type StudioComposerSource } from './studioRequests';
 import { filterStudioTargets, readStudioTargetMention, studioTargetKey, studioTargetOptions,
   type StudioTargetMention, type StudioTargetOption } from './studioTargetOptions';
 import { illustrationJobForResult, renderedIllustrationAttemptCount, useIllustrationQueue, type IllustrationJob } from './useIllustrationQueue';
@@ -96,6 +96,7 @@ function StudioSession(props: StudioSessionProps) {
   const handledNotification = useRef<number | null>(null);
   const pendingCaret = useRef<number | null>(null);
   const composing = useRef(false);
+  const composerSource = useRef<StudioComposerSource>({ kind: 'user' });
   const drawerNavigation = useRef(0);
   const historyScroll = useRef({ top: 0, follow: true, visible: false });
   const handledRequests = useRef({ focus: 0, manuscript: 0, script: 0 });
@@ -109,6 +110,10 @@ function StudioSession(props: StudioSessionProps) {
   const [manuscriptFocus, setManuscriptFocus] = useState<ManuscriptFocus | null>(null);
   const [attachmentMenu, setAttachmentMenu] = useEditorMenuFlag('studio');
   const [message, setMessage] = useState('');
+  const clearMessage = useCallback(() => {
+    composerSource.current = updateStudioComposerSource(composerSource.current, '');
+    setMessage('');
+  }, []);
   const [polishOverride, setPolishOverride] = useState<StudioModelSelection | null>(null);
   const [target, setTarget] = useState<SelectedTarget | null>(null);
   const [picker, setPicker] = useEditorMenu<Picker>('studio');
@@ -668,6 +673,7 @@ function StudioSession(props: StudioSessionProps) {
     setTarget(value && label ? { target: value, label, pagination } : null);
     if (!message.trim()) {
       pendingCaret.current = prompt.length;
+      composerSource.current = { kind: 'prefilled', text: prompt };
       setMessage(prompt);
     }
     setPicker(null);
@@ -721,9 +727,10 @@ function StudioSession(props: StudioSessionProps) {
     draftScene,
     maxAttempts,
     ...(base?.candidate && { candidateId: base.id, candidateImage: base.candidate, isCandidateCurrent: () => queue.isReviewCandidate(base) }),
-    stageIllustration: (scene, pageId, references, instructionOverride, originRequestId, imageSelection) => queue.refine(pageId, instructionOverride ?? instruction,
+    stageIllustration: (scene, pageId, references, instructionOverride, originRequestId, imageSelection, userInput) => queue.refine(pageId, instructionOverride ?? instruction,
         base?.page.id === pageId ? base : undefined, scene ?? draftScene?.text, references ?? attachments,
         { originRequestId, regionId, selection: imageSelection, capturedDraft: draftScene,
+          explicitUserInstructions: userInput?.explicitUserInstructions, explicitUserClarification: userInput?.explicitUserClarification,
           ...(maxAttempts !== undefined && { autoRefine: { maxAttempts } }) }),
   });
 
@@ -772,9 +779,11 @@ function StudioSession(props: StudioSessionProps) {
         target: target?.target, attachments, restyleDraft: captureRestyleDraft,
         pageFeedback: pageFeedbackHint(instruction, feedback ? pinnedPageId : undefined, baseJob, attachments,
           feedback ? pinnedRegionId : undefined, feedback?.draftScene, feedback?.maxAttempts) };
+    const explicitUserInstructions = studioComposerUserInstructions(message, composerSource.current);
+    if (explicitUserInstructions !== undefined) intent.illustrationUserInput = { explicitUserInstructions };
     void runChat(intent, undefined, () => {
       if (attachments) materials.consumeAttachments(attachments);
-      setMessage('');
+      clearMessage();
       setPolishOverride(null);
       setTarget(null);
       setPicker(null);
@@ -794,7 +803,9 @@ function StudioSession(props: StudioSessionProps) {
     const mention = picker?.mention;
     if (mention) {
       pendingCaret.current = mention.start;
-      setMessage(current => current.slice(0, mention.start) + current.slice(mention.end));
+      const nextMessage = message.slice(0, mention.start) + message.slice(mention.end);
+      composerSource.current = updateStudioComposerSource(composerSource.current, nextMessage);
+      setMessage(nextMessage);
     }
     setPolishOverride(null);
     setTarget({ target: option.target, label: option.label });
@@ -915,7 +926,7 @@ function StudioSession(props: StudioSessionProps) {
     if (previous) {
       historyScroll.current = { top: 0, follow: true, visible: true };
       openDrawer('history');
-      setMessage('');
+      clearMessage();
       setPolishOverride(null);
       setTarget(null);
       setPicker(null);
@@ -927,7 +938,7 @@ function StudioSession(props: StudioSessionProps) {
       for (const job of queue.jobs) queue.dismiss(job);
       setError('');
     }
-  }, [conversationId, materials, openDrawer, queue, setPicker]);
+  }, [clearMessage, conversationId, materials, openDrawer, queue, setPicker]);
 
   const newConversation = () => {
     if (canNewConversation && confirmDraftChange()) void chat.newConversation();
@@ -1159,7 +1170,10 @@ function StudioSession(props: StudioSessionProps) {
               </div>}
               <div className="studio-composer-main">
                 <textarea ref={textarea} rows={1} value={message} onChange={event => {
-                  setMessage(event.currentTarget.value);
+                  const value = event.currentTarget.value;
+                  const input = event.nativeEvent;
+                  composerSource.current = updateStudioComposerSource(composerSource.current, value, input instanceof InputEvent ? input : undefined);
+                  setMessage(value);
                   if (!composing.current) syncMention(event.currentTarget);
                 }} onKeyDown={onComposerKeyDown} onPointerDown={() => { if (picker?.mention) setPicker(null); }}
                   onCompositionStart={() => { composing.current = true; setPicker(null); }}

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { planIllustrationReview, readIllustrationReview, reviewIllustrationVariant, runIllustrationRefinement, type IllustrationCheck, type RefinementProgress } from './illustrationRefinement';
+import { confirmedSupersededLocks, planIllustrationReview, readIllustrationReview, reviewIllustrationVariant, runIllustrationRefinement,
+  type IllustrationCheck, type RefinementProgress } from './illustrationRefinement';
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => transport);
@@ -21,18 +22,52 @@ const request = {
 it('sends a frozen review plan and presents the exact new image and explicit visual reference to the reviewer', async () => {
   transport.invoke.mockReset();
   transport.invoke.mockResolvedValueOnce({ checks: checklist }).mockResolvedValueOnce(review('pass', 'fix', 'Move the lamp.'));
-  const planned = await planIllustrationReview(request);
+  const { checklist: planned } = await planIllustrationReview(request, ['visual-ref.png']);
   await expect(reviewIllustrationVariant({ ...request, requestId: 'review' }, planned, 'new.png', ['visual-ref.png']))
     .resolves.toMatchObject({ repairPrompt: 'Move the lamp.' });
   expect(transport.invoke.mock.calls).toEqual([
-    ['storyboard_check_illustration', { request: { ...request, mode: 'plan' } }],
+    ['storyboard_check_illustration', { request: { ...request, mode: 'plan', referenceImages: ['visual-ref.png'] } }],
     ['storyboard_check_illustration', { request: { ...request, requestId: 'review', mode: 'review', checklist, candidateImage: 'new.png', referenceImages: ['visual-ref.png'] } }],
   ]);
+  const comparison = { verdict: 'worse', reason: 'The lettering and scarf edges are less clear.' };
+  transport.invoke.mockResolvedValueOnce({ ...review('pass', 'pass'), comparison });
+  await expect(reviewIllustrationVariant(request, planned, 'second.png', ['visual-ref.png'], 'new.png')).resolves.toMatchObject({ comparison });
+  expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: { ...request, mode: 'review',
+    checklist, candidateImage: 'second.png', comparisonImage: 'new.png', referenceImages: ['visual-ref.png'] } });
   transport.invoke.mockResolvedValueOnce({ checks: [review('pass', 'fix').checks[0], review('fix', 'pass').checks[0]] });
   await expect(reviewIllustrationVariant(request, planned, 'new.png')).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
 });
 
-it('keeps a separate bounded standalone scene only with positive required observations', () => {
+it('retains exact current quotes and admits supersession only with a grounded required replacement', async () => {
+  const quote = 'keep the black cat';
+  const origin = { ...request, explicitUserInstructions: '  Keep the bridge and ', explicitUserClarification: `${quote}.  ` };
+  const checks: IllustrationCheck[] = [
+    { ...checklist[0], requirement: 'The cat is black.', source: 'request', quote },
+    { ...checklist[1], required: false, source: 'scene' },
+  ];
+  const superseded = { lock: 'Keep the white cat.', quote };
+  transport.invoke.mockReset().mockResolvedValueOnce({ checks: [checks[0], { ...checks[1], quote: 'Imagined attribution' }],
+    supersededLocks: [superseded, { ...superseded, lock: 'Bridge silhouette', quote: `and ${quote}` },
+      { ...superseded, lock: 'Generated hint', quote: 'Keep the existing cat.' }, superseded] });
+  await expect(planIllustrationReview(origin)).resolves.toEqual({ checklist: checks, supersededLocks: [superseded] });
+  expect(transport.invoke).toHaveBeenCalledWith('storyboard_check_illustration', { request: { ...origin, mode: 'plan' } });
+});
+
+it('never retires a lock on the strength of a passing sibling with the same compound quote', async () => {
+  const quote = 'Stand up and clean the window.';
+  const checks = checklist.map((item, index) => ({
+    ...item, source: 'request' as const, quote, requirement: index ? 'Clean the window' : 'Stand up',
+  }));
+  const supersededLocks = [{ lock: 'Stay seated.', quote }];
+  const observations = readIllustrationReview(review('fix', 'pass'), checks);
+  transport.invoke.mockReset().mockResolvedValueOnce({ checks, supersededLocks });
+  await expect(planIllustrationReview({ ...request, explicitUserInstructions: quote })).resolves.toEqual({ checklist: checks });
+  expect(confirmedSupersededLocks({
+    phase: 'finished', attempt: 1, checklist: checks, supersededLocks, best: { candidate: 'new.png', attempt: 1, review: observations },
+  })).toEqual([]);
+});
+
+it('keeps a bounded standalone scene with positive structural evidence and passing hard structural checks', () => {
   const scene = 'A fox in a green scarf waits at the left edge of a bridge beneath a crescent moon.';
   const delta = 'Use the previous picture as the base and make the moon thinner.';
   const positive = { ...review('pass', 'pass'), revisedScene: delta };
@@ -44,19 +79,126 @@ it('keeps a separate bounded standalone scene only with positive required observ
   expect(readIllustrationReview({ ...review('pass', 'fix'), adoptableScene: scene }, checklist).adoptableScene).toBeUndefined();
   expect(() => readIllustrationReview({ checks: [{ ...positive.checks[0], observation: ' ' }, positive.checks[1]], adoptableScene: scene },
     checklist)).toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+  const advisoryChecks = checklist.map(item => ({ ...item, required: false }));
+  expect(readIllustrationReview({ ...review('pass', 'fix'), adoptableScene: scene }, advisoryChecks).adoptableScene).toBe(scene);
+  expect(readIllustrationReview({ ...review('fix', 'fix'), adoptableScene: scene }, advisoryChecks).adoptableScene).toBeUndefined();
+});
+
+it('accepts old review responses and discards an invalid comparison without losing checklist observations', () => {
+  const report = review('pass', 'fix');
+  for (const comparison of [undefined, null, 'better', { verdict: 'unrecognized', reason: 'Still clear.' },
+    { verdict: 'better', reason: ' ' }, { verdict: 'better', reason: '🌙'.repeat(251) }, { verdict: 'worse', reason: 'x\0y' }]) {
+    const parsed = readIllustrationReview({ ...report, comparison }, checklist);
+    expect(parsed.checks).toEqual(report.checks);
+    expect(parsed.comparison).toBeUndefined();
+  }
+  expect(readIllustrationReview({ ...report, comparison: { verdict: 'better', reason: ' Clearer edges. ' } }, checklist).comparison)
+    .toEqual({ verdict: 'better', reason: 'Clearer edges.' });
 });
 
 describe('bounded automatic refinement', () => {
   it('stops after the first image when every required check passes', async () => {
     const phases: [string, number][] = [];
     const draw = vi.fn().mockResolvedValue({ candidate: 'first.png', generationScene: 'Draft' });
+    const verify = vi.fn().mockResolvedValue(review('pass', 'pass'));
     const result = await runIllustrationRefinement({ maxAttempts: 5, scene: 'Draft', plan: async () => checklist, draw,
-      review: async () => review('pass', 'pass'), stopped: () => undefined,
+      review: verify, stopped: () => undefined,
       publish: value => { phases.push([value.phase, value.attempt]); } });
     expect(phases).toEqual([['planning', 0], ['drawing', 1], ['reviewing', 1], ['reviewing', 1]]);
     expect(draw).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledExactlyOnceWith(checklist, 'first.png', undefined);
     expect(result.progress).toMatchObject({ phase: 'finished', reason: 'passed', attempt: 1, best: { candidate: 'first.png' } });
     expect(result.progress.attempts).toMatchObject([{ attempt: 1, candidate: 'first.png', status: 'reviewed', decision: 'eligible' }]);
+  });
+
+  it('adopts a review with all-advisory checks without using the suggested repair', async () => {
+    const advisory = checklist.map(item => ({ ...item, required: false, source: 'inferred' as const }));
+    const draw = vi.fn().mockResolvedValue({ candidate: 'first.png' });
+    const verify = vi.fn().mockResolvedValue(review('fix', 'fix', 'Change both details.'));
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 5, scene: 'Draft', plan: async () => advisory,
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(progress).toMatchObject({ reason: 'passed', best: { candidate: 'first.png' }, latest: { regressed: [] } });
+  });
+
+  it('keeps a hard-uncertain result available for manual choice and skips an advisory repair', async () => {
+    const checks = [{ ...checklist[0], source: 'locked' as const }, { ...checklist[1], required: false, source: 'reference' as const }];
+    const assessment = review('pass', 'fix', 'Move the lamp and unfold the scarf.');
+    const draw = vi.fn().mockResolvedValue({ candidate: 'first.png' });
+    const verify = vi.fn().mockResolvedValue({ ...assessment,
+      checks: [{ ...assessment.checks[0], status: 'uncertain', observation: 'The scarf is partly obscured.' }, assessment.checks[1]] });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 5, scene: 'Draft',
+      plan: async () => ({ checklist: checks, baselinePassedIds: [checks[0].id] }), draw, review: verify,
+      stopped: () => undefined, publish: vi.fn() });
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(progress.best).toBeUndefined();
+    expect(progress).toMatchObject({ reason: 'blocked', preferred: { candidate: 'first.png' }, latest: { regressed: [] },
+      attempts: [{ decision: 'unconfirmed', regressed: [] }] });
+  });
+
+  it('repairs a failed deliberate lock without recommending the candidate or alleging a proven baseline loss', async () => {
+    const checks = [{ ...checklist[0], source: 'locked' as const }, { ...checklist[1], source: 'request' as const }];
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'first.png' }).mockResolvedValueOnce({ candidate: 'second.png' });
+    const fix = review('fix', 'pass', 'Restore the striped scarf.');
+    const verify = vi.fn().mockResolvedValueOnce(fix).mockResolvedValueOnce({
+      ...review('pass', 'pass'), comparison: { verdict: 'similar', reason: 'Comparable linework and framing.' },
+    });
+    const publish = vi.fn<(value: RefinementProgress) => void>();
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', continuityInstructions: 'Move the lamp.',
+      plan: async () => ({ checklist: checks, baselinePassedIds: [] }), draw, review: verify, publish, stopped: () => undefined });
+    expect(publish.mock.calls.find(([value]) => value.latest?.attempt === 1)?.[0]).toMatchObject({
+      preferred: { candidate: 'first.png' }, latest: { regressed: [] }, attempts: [{ decision: 'not-better' }],
+    });
+    expect(draw.mock.calls[1][0]).toMatchObject({ feedback: expect.stringContaining('Restore the striped scarf.') });
+    expect(progress).toMatchObject({ reason: 'passed', best: { candidate: 'second.png' } });
+  });
+
+  it('builds mandatory repair details from exact request quotes even when a checklist paraphrase adds specifics', async () => {
+    const checks = [
+      { ...checklist[0], source: 'request' as const, quote: 'Keep the scarf', requirement: 'Keep the wide wool scarf' },
+      { ...checklist[1], source: 'request' as const, quote: 'Move the lamp left', requirement: 'Put the tall blue lamp on the left' },
+    ];
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'first.png' }).mockResolvedValueOnce({ candidate: 'second.png' });
+    const verify = vi.fn().mockResolvedValueOnce(review('pass', 'fix', 'Adjust the lamp position.')).mockResolvedValueOnce({
+      ...review('pass', 'pass'), comparison: { verdict: 'better', reason: 'The lamp is now in its intended position.' },
+    });
+    await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', plan: async () => checks,
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(draw.mock.calls[1][0].feedback).toContain('Unmet requirements:\n- Move the lamp left');
+    expect(draw.mock.calls[1][0].feedback).toContain('Keep these requirements satisfied:\n- Keep the scarf');
+    expect(draw.mock.calls[1][0].feedback).not.toMatch(/wide wool|tall blue/);
+  });
+
+  it.each([
+    { verdict: 'worse', reason: 'The subject is flattened and the scarf looks muddy.' },
+    { verdict: 'uncertain', reason: 'The lettering is too small to compare reliably.' },
+    undefined,
+  ])('keeps the first image when an all-pass later review has comparison %j', async comparison => {
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'first.png' }).mockResolvedValueOnce({ candidate: 'second.png' });
+    const verify = vi.fn().mockResolvedValueOnce(review('pass', 'fix', 'Move the lamp.'))
+      .mockResolvedValueOnce({ ...review('pass', 'pass'), comparison });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', plan: async () => checklist,
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(verify.mock.calls).toEqual([[checklist, 'first.png', undefined], [checklist, 'second.png', 'first.png']]);
+    expect(progress).toMatchObject({ reason: 'limit', best: { candidate: 'first.png' }, attempts: [
+      { attempt: 1, decision: 'eligible' }, { attempt: 2, decision: 'not-better' },
+    ] });
+  });
+
+  it.each([
+    ['similar', 'first.png'],
+    ['better', 'second.png'],
+  ] as const)('retains optional-only gains only when the whole render is %s', async (verdict, candidate) => {
+    const optional = { id: 'check-3', requirement: 'Show one spark.', required: false };
+    const checks = [...checklist, optional];
+    const first = review('pass', 'fix', 'Move the lamp.');
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'first.png' }).mockResolvedValueOnce({ candidate: 'second.png' });
+    const verify = vi.fn().mockResolvedValueOnce({ ...first, checks: [...first.checks, { id: optional.id, status: 'fix', observation: 'No spark.' }] })
+      .mockResolvedValueOnce({ ...first, checks: [...first.checks, { id: optional.id, status: 'pass', observation: 'One spark.' }],
+        comparison: { verdict, reason: verdict === 'better' ? 'The linework is more legible.' : 'The linework and framing match.' } });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', plan: async () => checks,
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(progress.best?.candidate).toBe(candidate);
   });
 
   it('keeps earlier hard passes and starts a later attempt from the highest-quality retained image', async () => {
@@ -64,12 +206,15 @@ describe('bounded automatic refinement', () => {
       .mockResolvedValueOnce({ candidate: 'regression.png', generationScene: 'Regressed draft' })
       .mockResolvedValueOnce({ candidate: 'best.png', generationScene: 'Improved draft' });
     const verify = vi.fn().mockResolvedValueOnce(review('pass', 'fix', 'Move the lamp.'))
-      .mockResolvedValueOnce(review('fix', 'pass', 'Replace the scarf.'))
-      .mockResolvedValueOnce(review('pass', 'pass'));
+      .mockResolvedValueOnce({ ...review('fix', 'pass', 'Replace the scarf.'), comparison: { verdict: 'better', reason: 'The colors are richer.' } })
+      .mockResolvedValueOnce({ ...review('pass', 'pass'), comparison: { verdict: 'similar', reason: 'The color and composition match.' } });
     const progress = vi.fn<(value: RefinementProgress) => void>();
     const result = await runIllustrationRefinement({ maxAttempts: 3, scene: 'Draft', plan: async () => checklist,
       draw, review: verify, stopped: () => undefined, publish: progress });
     expect(draw.mock.calls.map(([repair]) => repair?.candidateImage)).toEqual([undefined, 'first.png', 'first.png']);
+    expect(verify.mock.calls.map(([, candidate, retained]) => [candidate, retained])).toEqual([
+      ['first.png', undefined], ['regression.png', 'first.png'], ['best.png', 'first.png'],
+    ]);
     expect(draw.mock.calls[2][0].feedback).toContain('Move the lamp.');
     expect(draw.mock.calls[2][0].feedback).toContain('Keep the striped scarf');
     expect(draw.mock.calls[2][0].feedback).not.toContain('Replace the scarf.');
@@ -81,6 +226,21 @@ describe('bounded automatic refinement', () => {
         review: { checks: [{ status: 'fix' }, { status: 'pass' }] } },
       { attempt: 3, candidate: 'best.png', decision: 'eligible' },
     ]);
+  });
+
+  it('uses the eligible image and its repair plan after a visually worse all-pass trial', async () => {
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'first.png' }).mockResolvedValueOnce({ candidate: 'worse.png' })
+      .mockResolvedValueOnce({ candidate: 'best.png' });
+    const reason = 'The stronger shadows made the face difficult to read.';
+    const verify = vi.fn().mockResolvedValueOnce(review('pass', 'fix', 'Move the lamp.'))
+      .mockResolvedValueOnce({ ...review('pass', 'pass'), comparison: { verdict: 'worse', reason } })
+      .mockResolvedValueOnce({ ...review('pass', 'pass'), comparison: { verdict: 'better', reason: 'The face and lamp are both clearer.' } });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 3, scene: 'Draft', plan: async () => checklist,
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(draw.mock.calls[2][0]).toMatchObject({ candidateImage: 'first.png', feedback: expect.stringContaining(reason) });
+    expect(draw.mock.calls[2][0].feedback).toContain('Move the lamp.');
+    expect(verify.mock.calls[2]).toEqual([checklist, 'best.png', 'first.png']);
+    expect(progress).toMatchObject({ reason: 'passed', best: { candidate: 'best.png' } });
   });
 
   it('retains concrete work when the repair and checklist exceed the native feedback limit', async () => {
@@ -133,9 +293,10 @@ describe('bounded automatic refinement', () => {
     const check = (id: typeof checks[number], status: 'pass' | 'fix' | 'uncertain', observation = '') => ({ id: id.id, dimension: id.dimension, status, observation });
     const verify = vi.fn().mockResolvedValueOnce({ checks: [check(keep, 'pass'), check(expression, 'pass'), check(lighting, 'fix')],
       repairPrompt: 'Restore the warm light inside the frame.', editRect: narrowed })
-      .mockResolvedValueOnce({ checks: [check(keep, 'uncertain', 'The hand floats over the shoulder with a visible gap.'),
+      .mockResolvedValueOnce({ checks: [check(keep, 'fix', 'The hand floats over the shoulder with a visible gap.'),
         check(expression, 'pass'), check(lighting, 'pass')], repairPrompt: 'Hide the original hand.' })
-      .mockResolvedValueOnce({ checks: [check(keep, 'pass'), check(expression, 'pass'), check(lighting, 'pass')] });
+      .mockResolvedValueOnce({ checks: [check(keep, 'pass'), check(expression, 'pass'), check(lighting, 'pass')],
+        comparison: { verdict: 'better', reason: 'The quilt lighting is natural and the touch is clear.' } });
     const update = vi.fn<(value: RefinementProgress) => void>();
     const completed = await runIllustrationRefinement({ maxAttempts: 3, scene: 'Initial scene', draw, review: verify,
       plan: async () => ({ checklist: checks, scene: normalized, baselinePassedIds: [keep.id], editRect: local }),
@@ -178,7 +339,7 @@ describe('bounded automatic refinement', () => {
     const publish = vi.fn<(value: RefinementProgress) => void>();
     const draw = vi.fn().mockResolvedValueOnce({ candidate: 'rejected-first.png' }).mockResolvedValueOnce({ candidate: 'rejected-second.png' });
     const firstReview = review('fix', 'pass', 'Restore the striped scarf.');
-    const secondReview = review('fix', 'fix');
+    const secondReview = { ...review('fix', 'fix'), comparison: { verdict: 'worse' as const, reason: 'The scarf and lamp are both less legible.' } };
     const result = await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', draw, publish,
       plan: async () => ({ checklist, baselinePassedIds: [checklist[0].id] }),
       review: async (_, attempt) => {
@@ -193,6 +354,25 @@ describe('bounded automatic refinement', () => {
       { attempt: 2, candidate: 'rejected-second.png', status: 'reviewed', decision: 'regressed', review: secondReview },
     ] });
     expect(result.progress.best).toBeUndefined();
+    expect(result.progress.preferred).toMatchObject({ attempt: 1, candidate: 'rejected-first.png' });
     expect(draw).toHaveBeenCalledTimes(2);
+  });
+
+  it('compares against a rejected render without using its pixels or its incidental passed checks for the next repair', async () => {
+    const newRequirement = { id: 'check-3', requirement: 'Give the lantern a blue flame', required: true };
+    const checks = [...checklist, newRequirement];
+    const first = review('fix', 'pass', 'Restore the scarf.');
+    const second = review('pass', 'fix');
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'rejected.png' }).mockResolvedValueOnce({ candidate: 'eligible.png' });
+    const verify = vi.fn().mockResolvedValueOnce({ ...first, checks: [...first.checks, { id: newRequirement.id, status: 'fix', observation: 'White flame.' }] })
+      .mockResolvedValueOnce({ ...second, checks: [...second.checks, { id: newRequirement.id, status: 'pass', observation: 'Visible blue flame.' }],
+        comparison: { verdict: 'similar', reason: 'The visual finish is comparable despite different details.' } });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 2, scene: 'Draft', continuityInstructions: 'Change the flame.',
+      plan: async () => ({ checklist: checks, baselinePassedIds: [checklist[0].id], editRect: { x: .1, y: .1, width: .2, height: .2 } }),
+      draw, review: verify, stopped: () => undefined, publish: vi.fn() });
+    expect(draw.mock.calls[1][0].candidateImage).toBeUndefined();
+    expect(draw.mock.calls[1][0].feedback).not.toContain(checklist[1].requirement);
+    expect(verify.mock.calls[1]).toEqual([checks, 'eligible.png', 'rejected.png']);
+    expect(progress.best).toMatchObject({ attempt: 2, candidate: 'eligible.png' });
   });
 });

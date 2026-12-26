@@ -5,13 +5,13 @@ import { zhCN } from '../../i18n/locales/zh-CN';
 import { createWorkspaceAssets } from '../../project/instance';
 import type { StudioContext, StudioImageRegionContext, StudioPageContext } from '../../storyboard/contract';
 import { ArtworkPreview, ArtworkPreviewDialog, AutoRefinementControl, AutoRefinementFeedback, IllustrationProcessDialog, PageIllustrations } from './IllustrationPanel';
-import type { IllustrationAttempt } from './illustrationRefinement';
+import type { IllustrationAttempt, IllustrationCheck } from './illustrationRefinement';
 import { DirectionField, StudioStoryboardPanel } from './StudioPanels';
 import type { IllustrationJob, useIllustrationQueue } from './useIllustrationQueue';
 
 const language = vi.hoisted(() => ({ selected: 'en-US' }));
 vi.mock('../../i18n', () => ({ default: { t: (key: string) => key }, localizeAppError: String }));
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts?: { count?: number; scale?: number; image?: string; number?: number }) => {
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts?: { count?: number; scale?: number; image?: string; number?: number; detail?: string }) => {
   const locale = language.selected === 'en-US' ? enUS : zhCN;
   const studio = locale.studio;
   const labels = studio.autoRefine;
@@ -21,6 +21,10 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts
   }
   const field = key.slice(key.lastIndexOf('.') + 1);
   if (key.startsWith('studio.autoRefine.check.')) return labels.check[field as keyof typeof labels.check] ?? key;
+  if (key.startsWith('studio.autoRefine.source.')) return labels.source[field as keyof typeof labels.source] ?? key;
+  if (key.startsWith('studio.illustrationLocks.')) {
+    return studio.illustrationLocks[field as keyof typeof studio.illustrationLocks]?.replace('{{detail}}', opts?.detail ?? '') ?? key;
+  }
   if (key.startsWith('studio.restyle.dimension.')) return studio.restyle.dimension[field as keyof typeof studio.restyle.dimension] ?? key;
   if (key.startsWith('studio.restyle.source.')) return studio.restyle.source[field as keyof typeof studio.restyle.source] ?? key;
   if (key === 'studio.continuous.budgetShort') return studio.continuous.budgetShort.replace('{{count}}', String(opts?.count));
@@ -35,6 +39,9 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts
   if (key === 'studio.illustrationAttempts.manualAdopt') return studio.illustrationAttempts.manualAdopt;
   if (key === 'studio.illustrationAttempts.manualHint') return studio.illustrationAttempts.manualHint;
   if (key === 'studio.illustrationAttempts.status.manuallyAdopted') return studio.illustrationAttempts.status.manuallyAdopted;
+  if (key.startsWith('studio.illustrationAttempts.comparison.')) {
+    return studio.illustrationAttempts.comparison[field as keyof typeof studio.illustrationAttempts.comparison] ?? key;
+  }
   if (key === 'studio.enlargeImage') return studio.enlargeImage.replace('{{image}}', opts?.image ?? '');
   if (key === 'editor.fitWindow') return locale.editor.fitWindow;
   if (key.startsWith('studio.artworkPreview.')) {
@@ -155,6 +162,30 @@ describe('working illustration order', () => {
     expect(markup).toContain(draft.text);
     expect(markup.indexOf('data-studio-continuous-phase="reviewing"')).toBeLessThan(markup.indexOf(draft.text));
   });
+
+  it.each(['en-US', 'zh-CN'] as const)('shows only current-image locks behind the local disclosure in %s', lang => {
+    language.selected = lang;
+    const labels = (lang === 'en-US' ? enUS : zhCN).studio.illustrationLocks;
+    const region: StudioImageRegionContext = { kind: 'image', id: 'image-2', name: 'Frame', fit: 'contain',
+      rect: { x: 0, y: 0, width: .5, height: 1 }, scene: page.scene, hasImage: true, source: 'approved.png' };
+    type Queue = ReturnType<typeof useIllustrationQueue>;
+    const lockedDetails: Queue['lockedDetails'] = { [page.id]: {
+      'image-1': { image: 'sibling.png', requirements: [], locked_requirements: ['Sibling lock'] },
+      'image-2': { image: 'approved.png', requirements: ['Old model hint'], locked_requirements: ['Keep the amber glow'] },
+    } };
+    const queue: Pick<Queue, 'notice' | 'lockedDetails' | 'setIllustrationLocks'> = { notice: '', lockedDetails, setIllustrationLocks: vi.fn() };
+    const render = (artwork?: string) => renderToStaticMarkup(<PageIllustrations page={page} region={region} assets={assets} artwork={artwork}
+      jobs={[]} queue={queue as Queue} ready={false} busy={false} focusFeedback={vi.fn()} draw={vi.fn()} />);
+    const markup = render(region.source);
+    expect(markup).toContain(`<details><summary>${labels.label}</summary>`);
+    expect(markup).toContain(`aria-label="${labels.detail}"`);
+    expect(markup).toContain(labels.add);
+    expect(markup).toContain(labels.remove.replace('{{detail}}', 'Keep the amber glow'));
+    expect(markup).not.toContain('Old model hint');
+    expect(markup).not.toContain('Sibling lock');
+    expect(render('replacement.png')).not.toContain('Keep the amber glow');
+    expect(render()).not.toContain('data-studio-illustration-locks');
+  });
 });
 
 describe('rendered illustration attempts', () => {
@@ -164,7 +195,7 @@ describe('rendered illustration attempts', () => {
   const page: StudioPageContext = { id: 'page-3', index: 3, role: 'body', scene: 'The lantern is centered beneath the arch.',
     text: 'Caption', number: 3, hasImage: true, isBackCover: false, printOnly: false, editable: true,
     imageAdjustments: {} as StudioPageContext['imageAdjustments'] };
-  const rejected = (attempt: number): IllustrationAttempt => ({ candidate: `attempt-${attempt}.png`, attempt, status: 'reviewed',
+  const rejected = (attempt: number): Extract<IllustrationAttempt, { status: 'reviewed' }> => ({ candidate: `attempt-${attempt}.png`, attempt, status: 'reviewed',
     decision: 'regressed', regressed: [requirement.requirement], review: { checks: [
       { id: requirement.id, dimension: requirement.dimension, status: 'fix', observation: observed },
     ] } });
@@ -179,9 +210,9 @@ describe('rendered illustration attempts', () => {
     language.selected = 'zh-CN';
     const card = renderCard([job]);
     expect(card).toContain('data-studio-rendered-attempts="2"');
-    expect(card).toContain('data-studio-illustration-attempt-preview="2"');
-    expect(card).toContain(assets.generated('attempt-2.png'));
-    expect(card).toMatch(/data-studio-open-artwork-preview="true"[^>]*><img src="[^"]+\/generated-images\/attempt-2\.png"/);
+    expect(card).toContain('data-studio-illustration-attempt-preview="1"');
+    expect(card).toContain(assets.generated('attempt-1.png'));
+    expect(card).toMatch(/data-studio-open-artwork-preview="true"[^>]*><img src="[^"]+\/generated-images\/attempt-1\.png"/);
     const process = zhCN.studio.illustrationAttempts.process;
     expect(card).toContain(`class="studio-icon-button" data-studio-view-illustration-process="true" title="${process}" aria-label="${process}"`);
     expect(card).toContain('lucide-workflow');
@@ -223,19 +254,34 @@ describe('rendered illustration attempts', () => {
   it.each(['en-US', 'zh-CN'] as const)('offers a local image-only choice and exact modal action in %s', lang => {
     language.selected = lang;
     const labels = (lang === 'en-US' ? enUS : zhCN).studio.illustrationAttempts;
-    const actionable = { ...job, manualAdoptionAvailable: true };
+    const first = rejected(1);
+    const second = rejected(2);
+    const reason = 'The composition is less balanced and the lantern edges are blurry.';
+    const actionable = { ...job, manualAdoptionAvailable: true, autoProgress: { ...job.autoProgress!, preferred: first,
+      attempts: [first, { ...second, review: { ...second.review, comparison: { verdict: 'worse' as const, reason } } }] } };
     const card = renderCard([actionable], false);
-    expect(card).toContain('data-studio-adopt-attempt="2" disabled="" aria-describedby=');
+    expect(card).toContain('data-studio-adopt-attempt="1" disabled="" aria-describedby=');
     expect(card).toContain(`title="${labels.manualHint}">${labels.manualAdopt}</button>`);
+    expect(card).toMatch(/<option value="2">/);
     expect(card).not.toContain('data-studio-adopt-image');
     expect(renderCard([job])).not.toContain('data-studio-adopt-attempt');
-    const latest = { ...job, id: 'job-2', variant: 2, manualAdoptionAvailable: true };
+    const latest = { ...actionable, id: 'job-2', variant: 2 };
     const comparison = renderToStaticMarkup(<IllustrationProcessDialog assets={assets} job={actionable} runs={[actionable, latest]}
-      initialAttempt={1} close={vi.fn()} adoptAttempt={vi.fn()} />);
-    expect(comparison).toContain('data-studio-adopt-attempt="1"');
-    expect(comparison).not.toContain('data-studio-adopt-attempt="2"');
+      initialAttempt={2} close={vi.fn()} adoptAttempt={vi.fn()} />);
+    expect(comparison).toContain('data-studio-adopt-attempt="2"');
+    expect(comparison).not.toContain('data-studio-adopt-attempt="1"');
     expect(comparison).toContain('data-studio-illustration-run');
-    expect(comparison).toContain(assets.generated('attempt-1.png'));
+    expect(comparison).toContain(assets.generated('attempt-2.png'));
+    expect(comparison).toContain(`data-studio-illustration-comparison="worse">${labels.comparison.worse} · ${reason}`);
+  });
+
+  it('opens the retained preview when it differs from the first or last render', () => {
+    const preferred = rejected(2);
+    const run = { ...job, autoProgress: { ...job.autoProgress!, attempt: 3, preferred, attempts: [rejected(1), preferred, rejected(3)] } };
+    expect(renderCard([run])).toContain('data-studio-illustration-attempt-preview="2"');
+    const comparison = renderToStaticMarkup(<IllustrationProcessDialog assets={assets} job={run} runs={[run]}
+      initialAttempt={0} close={vi.fn()} />);
+    expect(comparison).toContain('data-studio-illustration-attempt-choice="2" aria-pressed="true"');
   });
 
   it('marks only the manually adopted ordinal when two rendered rounds share an image', () => {
@@ -282,6 +328,49 @@ describe('rendered illustration attempts', () => {
     expect(comparison).toContain('data-studio-illustration-attempt-verdict="applied"');
     expect(comparison).toContain(assets.image('attempt-1.png'));
   });
+
+  it.each(['en-US', 'zh-CN'] as const)('uses a neutral completion and differences for an advisory-only review in %s', lang => {
+    language.selected = lang;
+    const labels = (lang === 'en-US' ? enUS : zhCN).studio.autoRefine;
+    const reviewed = rejected(1);
+    const checklist = [{ ...requirement, required: false, source: 'reference' as const }];
+    const run = { ...job, autoProgress: { ...job.autoProgress!, reason: 'passed' as const, checklist, attempts: [reviewed] } };
+    const markup = renderToStaticMarkup(<IllustrationProcessDialog assets={assets} job={run} runs={[run]}
+      initialAttempt={1} close={vi.fn()} />);
+    expect(markup).toContain(labels.finished);
+    expect(markup).toContain(labels.difference);
+    expect(markup).toContain(`${labels.source.reference} · ${labels.advisory}`);
+    expect(markup).not.toContain(labels.passed);
+    expect(markup).not.toContain(labels.check.fix);
+  });
+});
+
+it.each(['en-US', 'zh-CN'] as const)('explains a grounded hard check and an advisory difference in review details in %s', lang => {
+  language.selected = lang;
+  const labels = (lang === 'en-US' ? enUS : zhCN).studio.autoRefine;
+  const quote = 'Keep the lantern round.';
+  const checklist: IllustrationCheck[] = [
+    { id: 'check-1', source: 'request', requirement: 'Round lantern frame', required: true, quote },
+    { id: 'check-2', source: 'previous', requirement: 'Amber scarf', required: false },
+  ];
+  const job: IllustrationJob = {
+    id: 'job-provenance', workspaceId: 'book', language: lang, variant: 1, status: 'review', instructions: '',
+    page: { id: 'page-1', index: 1, role: 'body', scene: '', text: '', number: 1, hasImage: true, isBackCover: false,
+      printOnly: false, editable: true, imageAdjustments: {} as IllustrationJob['page']['imageAdjustments'] },
+    autoProgress: { phase: 'finished', attempt: 1, reason: 'blocked', checklist, latest: { attempt: 1, regressed: [], checks: [
+      { id: 'check-1', status: 'uncertain', observation: 'The frame is hidden.' },
+      { id: 'check-2', status: 'fix', observation: 'The scarf is red.' },
+    ] } },
+  };
+  const markup = renderToStaticMarkup(<AutoRefinementFeedback job={job} />);
+  expect(markup).toContain(`<details><summary>${labels.feedback}</summary>`);
+  expect(markup).toContain(`data-studio-check-source="request" data-studio-check-priority="required">${labels.source.request} · ${labels.required}`);
+  expect(markup).toContain(`data-studio-check-quote="true">${quote}</q>`);
+  expect(markup).toContain(labels.check.uncertain);
+  expect(markup).toContain(`data-studio-check-source="previous" data-studio-check-priority="advisory">${labels.source.previous} · ${labels.advisory}`);
+  expect(markup).toContain(labels.difference);
+  expect(markup).not.toContain('data-studio-continuous-rollback');
+  expect(markup).not.toContain(labels.check.fix);
 });
 
 it.each(['en-US', 'zh-CN'] as const)('shows independent verdicts for the retained restyle candidate in %s', lang => {

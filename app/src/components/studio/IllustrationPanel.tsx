@@ -5,11 +5,12 @@ import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { MAX_ILLUSTRATION_ATTEMPTS, type IllustrationAutoRefine, type StudioImageRegionContext, type StudioPageContext } from '../../storyboard/contract';
 import type { WorkspaceAssets } from '../../project/instance';
+import { isIllustrationLockedRequirements, MAX_ILLUSTRATION_REQUIREMENT_LENGTH } from '../../project/storyboard';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { IllustrationDirectionField, type StudioDirectionDraft, type StudioDirectionDraftControl } from './StudioPanels';
 import { describeStudioPage } from './studioRequests';
 import { canAdoptReviewedAttempt, renderedIllustrationAttemptCount, sceneForIllustrationAdoption, type IllustrationJob, type useIllustrationQueue } from './useIllustrationQueue';
-import { DEFAULT_AUTO_REFINEMENT_ATTEMPTS, type IllustrationAttempt, type RestyleDimension } from './illustrationRefinement';
+import { DEFAULT_AUTO_REFINEMENT_ATTEMPTS, type IllustrationAttempt, type RefinementProgress, type RestyleDimension } from './illustrationRefinement';
 import { retireMatchingIllustrationDraft } from './illustrationRestyle';
 import type { IllustrationNotificationPreview } from './illustrationNotifications';
 
@@ -201,11 +202,15 @@ export function ArtworkPreview({ src, label, showLabel = false, onLoad, onError,
   );
 }
 
+function refinementCompletion(progress?: RefinementProgress) {
+  return progress?.reason === 'passed' && progress.checklist?.every(check => !check.required) ? 'finished' : progress?.reason;
+}
+
 function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boolean }) {
   const { t } = useTranslation();
   const inProgress = job.status === 'drawing' || job.status === 'applying';
   const auto = (job.autoRefine || job.restyle || job.continuity) && job.autoProgress;
-  const autoLabel = auto && job.status !== 'applying' && (auto.stopping ? 'stopping' : auto.reason ?? auto.phase);
+  const autoLabel = auto && job.status !== 'applying' && (auto.stopping ? 'stopping' : refinementCompletion(auto) ?? auto.phase);
   const rendered = !inProgress && renderedIllustrationAttemptCount(job);
   const label = job.stale ? t('studio.staleVersion') : rendered ? t('studio.illustrationAttempts.rendered', { count: rendered })
     : autoLabel ? t(job.restyle && autoLabel === 'planning' ? 'studio.restyle.planning'
@@ -238,19 +243,33 @@ export function AutoRefinementFeedback({ job, attempt, showChecklist = false }: 
   const best = progress.best;
   const checks = attempt ? attempt.status === 'reviewed' ? attempt.review.checks : undefined
     : progress.phase === 'finished' ? best?.review?.checks ?? progress.latest?.checks : progress.latest?.checks;
-  const missing = checks && checklist.filter((check, index) => check.required && checks[index].status !== 'pass');
+  const missing = checks && checklist.filter((check, index) => check.required && checks[index].status === 'fix');
   const regression = attempt ? attempt.status === 'reviewed' ? attempt.regressed[0] : undefined : progress.latest?.regressed[0];
+  const comparison = attempt?.status === 'reviewed' ? attempt.review.comparison : undefined;
   const editScope = attempt ? attempt.editRect ? 'local' : 'full'
     : progress.phase === 'finished' && best ? (best.editRect ? 'local' : 'full') : progress.editScope;
   const dimensionStatus = (dimension: RestyleDimension) => {
-    const verdicts = checks && checklist.flatMap((check, index) => check.required && check.dimension === dimension ? [checks[index].status] : []);
-    return !verdicts?.length ? 'pending' : verdicts.includes('fix') ? 'fix' : verdicts.includes('uncertain') ? 'uncertain' : 'pass';
+    if (!checks) return 'pending';
+    const verdicts = checklist.flatMap((check, index) => check.required && check.dimension === dimension ? [checks[index].status] : []);
+    return !verdicts.length ? 'reviewed' : verdicts.includes('fix') ? 'fix' : verdicts.includes('uncertain') ? 'uncertain' : 'pass';
   };
   const checkList = checks && <>
     {job.restyle && <p className="studio-help">{t(`studio.restyle.source.${job.restyle.styleSource}`)}</p>}
+    {comparison && <p className="studio-help" data-studio-illustration-comparison={comparison.verdict}>
+      {t(`studio.illustrationAttempts.comparison.${comparison.verdict}`)} · {comparison.reason}
+    </p>}
     <ul>{checklist.map((check, index) => <li key={check.id}>
-      <span className="studio-auto-refine-check" data-check-status={checks[index].status}>{t(`studio.autoRefine.check.${checks[index].status}`)}</span>
-      <span>{check.requirement}{checks[index].observation && <span className="studio-help"> {checks[index].observation}</span>}</span>
+      <span className="studio-auto-refine-check" data-check-status={checks[index].status}>
+        {t(!check.required && checks[index].status === 'fix' ? 'studio.autoRefine.difference' : `studio.autoRefine.check.${checks[index].status}`)}
+      </span>
+      <div className="min-w-0">
+        <span>{check.requirement}</span>
+        <small className="studio-help block" data-studio-check-source={check.source} data-studio-check-priority={check.required ? 'required' : 'advisory'}>
+          {check.source && <>{t(`studio.autoRefine.source.${check.source}`)} · </>}{t(check.required ? 'studio.autoRefine.required' : 'studio.autoRefine.advisory')}
+        </small>
+        {check.source === 'request' && check.quote && <q className="studio-help block whitespace-pre-wrap" data-studio-check-quote>{check.quote}</q>}
+        {checks[index].observation && <span className="studio-help block">{checks[index].observation}</span>}
+      </div>
     </li>)}</ul>
   </>;
   return <div className="studio-auto-refine-feedback" data-studio-auto-refine-feedback>
@@ -263,7 +282,7 @@ export function AutoRefinementFeedback({ job, attempt, showChecklist = false }: 
         return <div className="flex items-center justify-between gap-2" key={dimension} data-studio-restyle-dimension={dimension}>
           <span>{t(`studio.restyle.dimension.${dimension}`)}</span>
           <span className="studio-auto-refine-check" data-check-status={status}>
-            {t(status === 'pending' ? 'studio.restyle.notReviewed' : `studio.autoRefine.check.${status}`)}
+            {t(status === 'pending' ? 'studio.restyle.notReviewed' : status === 'reviewed' ? 'studio.restyle.reviewed' : `studio.autoRefine.check.${status}`)}
           </span>
         </div>;
       })}
@@ -300,6 +319,13 @@ function attemptImage(assets: WorkspaceAssets, job: IllustrationJob, attempt: Il
 function wasAdoptedAttempt(job: IllustrationJob, attempt: IllustrationAttempt) {
   return job.status === 'applied' && job.candidate === attempt.candidate
     && (job.manualAdoptedAttempt ?? job.autoProgress?.best?.attempt) === attempt.attempt;
+}
+
+function defaultIllustrationAttempt(job: IllustrationJob, attempts: IllustrationAttempt[]) {
+  const preferred = job.autoProgress?.best ?? job.autoProgress?.preferred;
+  return attempts.find(item => wasAdoptedAttempt(job, item))
+    ?? attempts.find(item => item.attempt === preferred?.attempt)
+    ?? attempts.find(item => item.status === 'reviewed') ?? attempts[0];
 }
 
 interface AttemptActions {
@@ -367,12 +393,12 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
   const [loaded, setLoaded] = useState<string | null>(null);
   const selectedJob = runs.find(run => run.id === selection.jobId) ?? job;
   const attempts = selectedJob.autoProgress?.attempts ?? [];
-  const attempt = attempts.find(item => item.attempt === selection.attempt) ?? attempts[attempts.length - 1];
+  const attempt = attempts.find(item => item.attempt === selection.attempt) ?? defaultIllustrationAttempt(selectedJob, attempts);
   const startingDraft = !selectedJob.original && selectedJob.refinement?.candidateImage;
   const before = selectedJob.original ? assets.image(selectedJob.original) : startingDraft ? assets.generated(startingDraft) : undefined;
   const image = attempt && attemptImage(assets, selectedJob, attempt);
   const title = t('studio.illustrationAttempts.process');
-  const finished = selectedJob.autoProgress?.reason;
+  const finished = refinementCompletion(selectedJob.autoProgress);
   useLayoutEffect(() => {
     if (dialog.current && !dialog.current.open) dialog.current.showModal();
   }, []);
@@ -445,8 +471,7 @@ function IllustrationAttemptsCard({ assets, job, runs, queue, ready, busy, focus
   const [loaded, setLoaded] = useState<{ image: string; ready: boolean } | null>(null);
   const attempts = job.autoProgress?.attempts ?? [];
   const notified = notificationPreview && attempts.find(attempt => attempt.candidate === notificationPreview.image);
-  const preferred = attempts.find(item => canAdoptReviewedAttempt(job, item) || wasAdoptedAttempt(job, item));
-  const attempt = notified ?? attempts.find(item => item.attempt === selected) ?? preferred ?? attempts[attempts.length - 1];
+  const attempt = notified ?? attempts.find(item => item.attempt === selected) ?? defaultIllustrationAttempt(job, attempts);
   if (!attempt) return null;
   const image = attemptImage(assets, job, attempt);
   const imageReady = loaded?.image === image && loaded.ready;
@@ -588,6 +613,33 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
   );
 }
 
+function IllustrationLocks({ locks, disabled, save }: { locks: string[]; disabled: boolean; save: (locks: string[]) => boolean }) {
+  const { t } = useTranslation();
+  const [text, setText] = useState('');
+  const next = [...locks, text.trim()];
+  const canAdd = !disabled && isIllustrationLockedRequirements(next);
+  return <div className="studio-auto-refine-feedback" data-studio-illustration-locks>
+    <details>
+      <summary>{t('studio.illustrationLocks.label')}</summary>
+      {locks.length > 0 && <ul>{locks.map(detail => <li key={detail}>
+        <span className="min-w-0">{detail}</span>
+        <button type="button" className="studio-icon-button" disabled={disabled} data-studio-remove-lock
+          title={t('studio.illustrationLocks.remove', { detail })} aria-label={t('studio.illustrationLocks.remove', { detail })}
+          onClick={() => save(locks.filter(item => item !== detail))}><X size={12} aria-hidden="true" /></button>
+      </li>)}</ul>}
+      <form className="studio-field mt-1 grid-cols-[minmax(0,1fr)_auto] items-center" onSubmit={event => {
+        event.preventDefault();
+        if (canAdd && save(next)) setText('');
+      }}>
+        <input value={text} onChange={event => setText(event.currentTarget.value)} disabled={disabled}
+          aria-label={t('studio.illustrationLocks.detail')} placeholder={t('studio.illustrationLocks.detail')}
+          maxLength={MAX_ILLUSTRATION_REQUIREMENT_LENGTH} data-studio-lock-detail />
+        <button type="submit" className="studio-button" disabled={!canAdd} data-studio-add-lock>{t('studio.illustrationLocks.add')}</button>
+      </form>
+    </details>
+  </div>;
+}
+
 export function PageIllustrations({ assets, page, region, artwork, jobs, queue, ready, busy, selectedBaseId, focusFeedback, draw, saveScene,
   selectRegion, copyArtwork, clearArtwork, sceneDraftControl, notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
   assets: WorkspaceAssets;
@@ -641,6 +693,8 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
       onFinishNotificationPreview={onFinishNotificationPreview} />;
   };
   const name = region ? regionLabel(region, t) : undefined;
+  const currentDetails = queue.lockedDetails?.[page.id]?.[region?.id ?? '@page'];
+  const locks = currentDetails?.image === artwork ? currentDetails?.locked_requirements ?? [] : [];
   const artworkFirst = Boolean(artwork || previous.length || outstanding.some(job => job.continuity || job.restyle || job.status === 'review'
     || renderedIllustrationAttemptCount(job) > 0));
   const direction = region && <IllustrationDirectionField key="image-direction" regionId={region.id} value={region.scene}
@@ -682,6 +736,8 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
           </div>
         </div>
       </div>
+      {artwork && <IllustrationLocks key={artwork} locks={locks} disabled={busy}
+        save={next => queue.setIllustrationLocks(page.id, region?.id, artwork, next)} />}
       {queue.notice && <p className={queue.noticeSuccess ? 'studio-help' : 'studio-error-text'}
         role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
       {outstanding.length > 0 && <ol className="studio-queue-list">

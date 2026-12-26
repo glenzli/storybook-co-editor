@@ -145,7 +145,7 @@ fn normalize_image_effort(effort: Option<String>) -> Result<String, String> {
     }
 }
 
-fn is_generated_filename(filename: &str) -> bool {
+pub(crate) fn is_generated_filename(filename: &str) -> bool {
     filename
         .strip_prefix("codex-")
         .and_then(|value| value.strip_suffix(".png"))
@@ -1370,6 +1370,36 @@ pub(crate) fn prepare_illustration_review_images(
     Ok(attachments)
 }
 
+pub(crate) fn append_illustration_comparison_image(
+    workspace: &Path,
+    attachments: &mut Vec<Value>,
+    target: IllustrationCandidateTarget<'_>,
+    candidate: &str,
+    retained: &str,
+    restyle_plan: Option<&RestylePlan>,
+) -> Result<bool, String> {
+    if let Some(plan) = restyle_plan {
+        require_restyle_candidate_scope(workspace, retained, target, plan)?;
+    } else {
+        require_illustration_candidate_scope(workspace, retained, target)?;
+    }
+    // Generated filenames are the verified PNG content digests.
+    if retained == candidate {
+        return Ok(false);
+    }
+    let bytes = read_storyboard_candidate_bytes(workspace, retained)?;
+    let image = decode_image_bytes(&bytes, "CODEX_IMAGE_VARIANT_INVALID")?.thumbnail(
+        STORYBOARD_REFERENCE_DIMENSION,
+        STORYBOARD_REFERENCE_DIMENSION,
+    );
+    push_storyboard_attachment(
+        attachments,
+        "Earlier retained render for visual comparison",
+        &image,
+    )?;
+    Ok(true)
+}
+
 pub(crate) fn require_illustration_candidate_scope(
     workspace: &Path,
     filename: &str,
@@ -1433,24 +1463,20 @@ pub(crate) fn append_illustration_review_references(
     style_files: &[String],
     explicit: &[String],
 ) -> Result<(), String> {
+    storyboard_assets::validate_attachment_names(explicit)?;
     let mut references = Vec::new();
-    if let Some(first) = style_files.first() {
-        add_storyboard_reference(
-            &mut references,
-            first,
-            true,
-            STORYBOARD_STYLE_REFERENCE_LABEL.into(),
-        );
-    }
     for (index, name) in explicit.iter().enumerate() {
         add_storyboard_reference(
             &mut references,
             name,
             true,
-            format!("Editor-supplied visual reference {}", index + 1),
+            format!(
+                "Editor-supplied visual reference {}. {USER_REFERENCE_LABEL}",
+                index + 1
+            ),
         );
     }
-    for name in style_files.iter().skip(1) {
+    for name in style_files {
         add_storyboard_reference(
             &mut references,
             name,
@@ -4745,6 +4771,187 @@ mod tests {
         )
         .is_err());
         assert!(!path.join(candidate).exists());
+    }
+
+    #[test]
+    fn illustration_comparison_validates_scope_and_leaves_room_for_references() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let png = |color| super::encode_png(&storyboard_test_image(color)).unwrap();
+        let generated = |color| super::persist_candidate(path, png(color)).unwrap().0;
+        let current = generated([128, 0, 0, 255]);
+        let earlier = generated([0, 128, 0, 255]);
+        let draft = generated([0, 0, 128, 255]);
+        super::fs::write(path.join("approved.png"), png([128, 128, 0, 255])).unwrap();
+        let directory = super::candidate_directory(path).unwrap();
+        let target = super::IllustrationCandidateTarget {
+            page_id: "body",
+            region_id: Some("left"),
+            language: "zh-CN",
+        };
+        super::write_candidate_asset(&target.receipt(&directory, &current), b"1").unwrap();
+        let mut input = super::prepare_illustration_review_images(
+            path,
+            target,
+            Some("approved.png"),
+            Some(&draft),
+            Some(&current),
+            &[],
+        )
+        .unwrap();
+
+        for different_slot in [
+            super::IllustrationCandidateTarget {
+                page_id: "cover",
+                ..target
+            },
+            super::IllustrationCandidateTarget {
+                region_id: Some("right"),
+                ..target
+            },
+            super::IllustrationCandidateTarget {
+                language: "en-US",
+                ..target
+            },
+        ] {
+            super::write_candidate_asset(&different_slot.receipt(&directory, &earlier), b"1")
+                .unwrap();
+            assert_eq!(
+                super::append_illustration_comparison_image(
+                    path, &mut input, target, &current, &earlier, None
+                )
+                .unwrap_err(),
+                "ILLUSTRATION_REVIEW_CANDIDATE_INVALID"
+            );
+        }
+        assert!(!super::append_illustration_comparison_image(
+            path, &mut input, target, &current, &current, None
+        )
+        .unwrap());
+        assert_eq!(input.len(), 6);
+
+        super::write_candidate_asset(&target.receipt(&directory, &earlier), b"1").unwrap();
+        let another_workspace = super::TaskDirectory::create().unwrap();
+        assert!(super::append_illustration_comparison_image(
+            another_workspace.path(),
+            &mut input,
+            target,
+            &current,
+            &earlier,
+            None,
+        )
+        .is_err());
+        let invalid_digest = format!("codex-{}.png", "c".repeat(64));
+        super::write_candidate_asset(&target.receipt(&directory, &invalid_digest), b"1").unwrap();
+        super::fs::write(directory.join(&invalid_digest), png([255, 0, 0, 255])).unwrap();
+        assert_eq!(
+            super::append_illustration_comparison_image(
+                path,
+                &mut input,
+                target,
+                &current,
+                &invalid_digest,
+                None
+            )
+            .unwrap_err(),
+            "CODEX_IMAGE_VARIANT_INVALID"
+        );
+
+        let plan = super::RestylePlan::new(
+            "Lantern on a bridge.".into(),
+            "Matte chalk.".into(),
+            "frozen",
+        )
+        .unwrap();
+        assert_eq!(
+            super::append_illustration_comparison_image(
+                path,
+                &mut input,
+                target,
+                &current,
+                &earlier,
+                Some(&plan)
+            )
+            .unwrap_err(),
+            "ILLUSTRATION_RESTYLE_PLAN_CHANGED"
+        );
+        let earlier_restyle_receipt =
+            super::restyle_candidate_receipt(path, &earlier, target, &plan).unwrap();
+        super::write_candidate_asset(&earlier_restyle_receipt, b"1").unwrap();
+        assert!(super::append_illustration_comparison_image(
+            path,
+            &mut input,
+            target,
+            &current,
+            &earlier,
+            Some(&plan)
+        )
+        .unwrap());
+        assert_eq!(
+            input[6]["text"],
+            "Earlier retained render for visual comparison"
+        );
+        assert_ne!(input[5]["url"], input[7]["url"]);
+
+        let references = [[255, 255, 0, 255], [255, 0, 255, 255]].map(|color| {
+            super::storyboard_assets::persist_reference(
+                path,
+                super::prepare_image(png(color)).unwrap(),
+            )
+            .unwrap()
+        });
+        let mut restyle_input = input.clone();
+        let mut full_review_input = input.clone();
+        super::append_restyle_style_images(path, &mut restyle_input, &references).unwrap();
+        super::append_illustration_review_references(
+            path,
+            &mut input,
+            &references[..1],
+            &references[1..],
+        )
+        .unwrap();
+        for items in [&input, &restyle_input] {
+            assert_eq!(
+                items.iter().filter(|item| item["type"] == "image").count(),
+                super::MAX_STORYBOARD_ATTACHMENTS
+            );
+            let labels = items[8]["text"].as_str().unwrap();
+            assert!(labels.starts_with("Contact sheet of additional visual references"));
+            assert!(labels.contains("Row 1, column 2:"));
+        }
+
+        let explicit: Vec<_> = (0..super::storyboard_assets::MAX_CHAT_ATTACHMENTS)
+            .map(|index| write_test_reference(path, [index as u8 + 1, 62, 97, 255]))
+            .collect();
+        super::append_illustration_review_references(
+            path,
+            &mut full_review_input,
+            &references,
+            &explicit,
+        )
+        .unwrap();
+        assert_eq!(
+            full_review_input
+                .iter()
+                .filter(|item| item["type"] == "image")
+                .count(),
+            super::MAX_STORYBOARD_ATTACHMENTS
+        );
+        let key = full_review_input[8]["text"].as_str().unwrap();
+        for index in 1..=explicit.len() {
+            assert!(key.contains(&format!("Editor-supplied visual reference {index}.")));
+        }
+        assert_eq!(
+            key.matches(super::STORYBOARD_STYLE_REFERENCE_LABEL).count(),
+            2
+        );
+        let mut over_limit = explicit;
+        over_limit.push(references[0].clone());
+        assert_eq!(
+            super::append_illustration_review_references(path, &mut Vec::new(), &[], &over_limit)
+                .unwrap_err(),
+            "STORYBOARD_REFERENCE_LIMIT"
+        );
     }
 
     #[test]

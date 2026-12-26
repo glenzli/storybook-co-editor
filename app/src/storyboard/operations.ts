@@ -4,11 +4,11 @@ import type { ImageAdjustments, PageTextOverride, ProjectLanguage, ProjectState,
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionTextStyle,
   requiresPageComposition, setPageLayout } from '../project/pageComposition';
 import { canRepaginatePlaceholder, isBackCoverPage, isPagePrintOnly, isPageTextHidden, setPageTextHidden } from '../project/pageSettings';
-import { getStoryboard, newStoryPageId, storyPlaceholder, withIllustrationContinuity } from '../project/storyboard';
+import { getIllustrationContinuity, getStoryboard, newStoryPageId, storyPlaceholder, withIllustrationContinuity } from '../project/storyboard';
 import { getStoryPageRole, hasStoryTitle, parseStoryScript, replaceStoryAuthorText, replaceStoryPageText } from '../story/script';
 import { effectsFromLegacyMode, effectsFromMode, normalizeEffects, normalizeTextReadabilityStrength, resolveTextReadabilityMode } from '../text-design/effects';
 import { getStudioFontOptions, type StudioFontOption } from '../utils/fonts';
-import { isStudioFontEditAllowed, isStudioPageEditScopeAllowed, parseStudioActions, type StudioAction, type StudioPageEdit } from './contract';
+import { isStudioFontEditAllowed, isStudioPageEditScopeAllowed, parseLocalStudioActions, parseStudioActions, type StudioAction, type StudioPageEdit } from './contract';
 
 type PageEdit = StudioPageEdit;
 export type IllustrationRequest = Extract<StudioAction, { type: 'illustrate' }>;
@@ -250,7 +250,9 @@ export function applyStudioBatch(
   allowRepagination = false,
   systemFonts?: readonly string[],
 ) {
-  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes')) throw new Error('STUDIO_INVALID_BATCH');
+  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks')) {
+    throw new Error('STUDIO_INVALID_BATCH');
+  }
   let state = project;
   const fontOptions = getStudioFontOptions(project, systemFonts);
   let selectedPageId: string | undefined;
@@ -328,13 +330,28 @@ export function applyStudioBatch(
           if (edit.clear_artwork) clearedRegions.add(`${action.pageId}/${edit.id}`);
         }
       }
-      else if (action.type === 'artwork') {
-        if (requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
-        state = { ...state, ...replacePageArtwork(state, index, action.filename) };
-        if (action.continuityRequirements) state = withIllustrationContinuity(state, action.pageId, undefined, action.filename, action.continuityRequirements);
-      } else if (action.type === 'regionArtwork') {
-        state = { ...state, ...adoptPageRegionArtwork(state, action.pageId, action.regionId, action.filename, action.scene) };
-        if (action.continuityRequirements) state = withIllustrationContinuity(state, action.pageId, action.regionId, action.filename, action.continuityRequirements);
+      else if (action.type === 'artwork' || action.type === 'regionArtwork') {
+        const regionId = action.type === 'regionArtwork' ? action.regionId : undefined;
+        const previous = getIllustrationContinuity(board, action.pageId, regionId);
+        if (action.type === 'artwork' && requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
+        const artwork = action.type === 'regionArtwork'
+          ? adoptPageRegionArtwork(state, action.pageId, action.regionId, action.filename, action.scene)
+          : replacePageArtwork(state, index, action.filename);
+        state = { ...state, ...artwork };
+        const locks = previous?.locked_requirements?.filter(lock => !action.supersededLocks?.includes(lock));
+        if (action.continuityRequirements || previous?.locked_requirements?.length) {
+          const requirements = action.continuityRequirements ?? (previous?.image === action.filename ? previous.requirements : []);
+          state = withIllustrationContinuity(state, action.pageId, regionId, action.filename, requirements, locks);
+        }
+      } else if (action.type === 'illustrationLocks') {
+        parseLocalStudioActions([action]);
+        if (!action.regionId && requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
+        const image = action.regionId
+          ? getPageComposition(state, action.pageId, language)?.image_regions.find(region => region.id === action.regionId)?.source
+          : state.visible_images[index];
+        if (image !== action.image) throw new Error('STALE_PROJECT_STATE');
+        const previous = getIllustrationContinuity(board, action.pageId, action.regionId);
+        state = withIllustrationContinuity(state, action.pageId, action.regionId, image, previous?.requirements ?? [], action.locks);
       } else if (action.type === 'illustrate') {
         const key = `${action.pageId}/${action.regionId ?? ''}`;
         if (queuedIds.has(key)) throw new Error(`STUDIO_DUPLICATE_ILLUSTRATION: ${key}`);

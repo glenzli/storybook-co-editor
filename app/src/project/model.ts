@@ -227,6 +227,7 @@ export interface StoryCharacter {
 export interface IllustrationContinuity {
   image: string;
   requirements: string[];
+  locked_requirements?: string[];
 }
 
 export interface Storyboard {

@@ -64,6 +64,23 @@ export function isIllustrationContinuityRequirements(value: unknown): value is s
     && new Set(value.map(text => text.trim())).size === value.length;
 }
 
+export function isIllustrationLockedRequirements(value: unknown): value is string[] {
+  return Array.isArray(value) && (!value.length || (isIllustrationContinuityRequirements(value)
+    && value.every(text => !/[\uD800-\uDFFF]/u.test(text))));
+}
+
+function readIllustrationLocks(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const locks = new Set<string>();
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const text = raw.trim();
+    if (isIllustrationLockedRequirements([text])) locks.add(text);
+    if (locks.size === MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS) break;
+  }
+  return [...locks];
+}
+
 function readContinuity(state: StoredStoryboardState, pageIds: string[]): Storyboard['illustration_continuity'] {
   const stored = state.storyboard?.illustration_continuity;
   if (!isProjectRecord(stored)) return undefined;
@@ -79,8 +96,10 @@ function readContinuity(state: StoredStoryboardState, pageIds: string[]): Storyb
     for (const [target, image] of sources) {
       const entry = targets[target];
       if ((target === '@page' || isStoryboardPageId(target)) && typeof image === 'string' && image && !image.startsWith('blank://')
-          && isProjectRecord(entry) && entry.image === image && isIllustrationContinuityRequirements(entry.requirements)) {
-        active[target] = { image, requirements: entry.requirements.map(text => text.trim()) };
+          && isProjectRecord(entry) && entry.image === image) {
+        const requirements = isIllustrationContinuityRequirements(entry.requirements) ? entry.requirements.map(text => text.trim()) : [];
+        const locks = readIllustrationLocks(entry.locked_requirements);
+        if (requirements.length || locks.length) active[target] = { image, requirements, ...(locks.length && { locked_requirements: locks }) };
       }
     }
     if (Object.keys(active).length > 0) pages[pageId] = active;
@@ -92,11 +111,16 @@ export function storyboardStyleReferences(board: Pick<Storyboard, 'preset_style_
   return [...new Set(board.preset_style_sample ? [board.preset_style_sample, ...board.references] : board.references)];
 }
 
+export function getIllustrationContinuity(board: Pick<Storyboard, 'illustration_continuity'>, pageId: string, regionId?: string) {
+  return board.illustration_continuity?.[pageId]?.[regionId ?? '@page'];
+}
+
 export function withIllustrationContinuity(state: ProjectState, pageId: string, regionId: string | undefined,
-  image: string, requirements: string[]): ProjectState {
+  image: string, requirements: string[], lockedRequirements?: string[]): ProjectState {
   const board = getStoryboard(state);
   const existing = board.illustration_continuity ?? {};
-  const continuity = { ...existing, [pageId]: { ...existing[pageId], [regionId ?? '@page']: { image, requirements } } };
+  const details = { image, requirements, locked_requirements: lockedRequirements };
+  const continuity = { ...existing, [pageId]: { ...existing[pageId], [regionId ?? '@page']: details } };
   return { ...state, storyboard: getStoryboard({ ...state, storyboard: { ...board, illustration_continuity: continuity } }) };
 }
 

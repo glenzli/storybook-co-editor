@@ -419,6 +419,27 @@ describe('Studio clarification continuation', () => {
     expect(stageIllustration).not.toHaveBeenCalled();
   });
 
+  it('passes the original input and exact typed clarification separately to focused image staging', async () => {
+    const queueTools: NonNullable<Parameters<typeof useStudioChat>[4]> = {
+      prepareRequests: vi.fn(), getPendingJobs: vi.fn().mockReturnValue([]), getJobOutcome: vi.fn(), refine: vi.fn(),
+    };
+    const { chat, pageId, stageIllustration } = setup(true, false, 2, queueTools);
+    const explicitUserInstructions = '  Draw this at dawn, and keep the lantern on the left.  ';
+    const explicitUserClarification = '  柳树保留。\n把灯换到右边 🪶。  ';
+    transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'Which things should stay?', options: [] } });
+    await chat.send({ message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions },
+      pageFeedback: { mode: 'illustration', pageId, stageIllustration } });
+    const question = questionHandle();
+    transport.invoke.mockResolvedValueOnce(pageResponse(pageId, 'illustration'));
+    await chat.answerClarification(question, { kind: 'manual', answer: explicitUserClarification });
+
+    const [, wire] = transport.invoke.mock.lastCall!;
+    expect(wire.message).toBe(explicitUserClarification.trim());
+    expect(wire).not.toHaveProperty('illustrationUserInput');
+    expect(stageIllustration).toHaveBeenCalledExactlyOnceWith(revisedScene, pageId, undefined, explicitUserClarification.trim(),
+      wire.requestId, selection, { explicitUserInstructions, explicitUserClarification });
+  });
+
   it('guards the active language and captured editor revision and refuses a forged or removed option before starting', async () => {
     const { chat, pageId, changeLanguage, updateProject, project, apply } = setup();
     const target = { kind: 'page', id: pageId } as const;
@@ -507,7 +528,9 @@ describe('unified Storybook Studio conversation', () => {
     const oldCandidate = { id: 'old-candidate', workspaceId: 'lantern-book', language: 'en-US', page: getProps().context().pages[1],
       original: 'adopted.png', instructions: '', status: 'review' as const, variant: 1, candidate: styleImage, proposedScene: candidateScene };
     vi.mocked(queueTools.getPendingJobs).mockReturnValue([oldCandidate]);
-    const intent: StudioIntent = { message: 'Keep the lantern blue', target, source: 'Manuscript', attachments: [uploaded],
+    const explicitUserInstructions = '  Keep the lantern blue  ';
+    const intent: StudioIntent = { message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions },
+      target, source: 'Manuscript', attachments: [uploaded],
       pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene, candidateId: oldCandidate.id, candidateImage: styleImage,
         isCandidateCurrent: () => queueTools.getPendingJobs().length > 0, stageIllustration } };
     choosePage(otherPageId);
@@ -537,7 +560,7 @@ describe('unified Storybook Studio conversation', () => {
     expect(retry.pageFeedback).not.toHaveProperty('candidateImage');
     expect(retry.context.pages.find((page: { id: string }) => page.id === pageId)).toMatchObject({ text: 'Current caption' });
     expect(queueTools.refine).toHaveBeenCalledExactlyOnceWith(pageId, intent.message, undefined, revisedScene, [uploaded],
-      { originRequestId: retry.requestId, selection });
+      { originRequestId: retry.requestId, selection, explicitUserInstructions, explicitUserClarification: undefined });
     expect(stageIllustration).not.toHaveBeenCalled();
     expect(apply).not.toHaveBeenCalled();
   });
@@ -572,10 +595,11 @@ describe('unified Storybook Studio conversation', () => {
     const { chat, pageId, choosePage, otherPageId, updateProject, stageIllustration } = setup(true, false, 2, queueTools);
     const target = { kind: 'page', id: pageId } as const;
     const option = { kind: 'answer' as const, label: 'Wide', answer: 'Use a wider view of the lantern.', target: null };
+    const explicitUserInstructions = ' Change the composition。 ';
     let currentCandidate = true;
     transport.invoke.mockResolvedValueOnce({ ...response, target, clarification: { question: 'What view?',
       options: [option, { kind: 'answer', label: 'Close', answer: 'Move closer.' }] } });
-    await chat.send({ message: 'Change the composition', target, attachments: [uploaded],
+    await chat.send({ message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions }, target, attachments: [uploaded],
       pageFeedback: { mode: 'auto', pageId, illustrationScene: candidateScene, candidateId: 'older', candidateImage: styleImage,
         isCandidateCurrent: () => currentCandidate, stageIllustration } });
     const question = questionHandle();
@@ -591,7 +615,7 @@ describe('unified Storybook Studio conversation', () => {
       context: { selectedPageId: pageId, lastModified: 'revision-1' }, pageFeedback: { pageId, illustrationScene: 'A different shore' } });
     expect(retry.pageFeedback).not.toHaveProperty('candidateImage');
     expect(queueTools.refine).toHaveBeenCalledExactlyOnceWith(pageId, option.answer, undefined, revisedScene, [uploaded],
-      { originRequestId: retry.requestId, selection });
+      { originRequestId: retry.requestId, selection, explicitUserInstructions, explicitUserClarification: undefined });
     expect(stageIllustration).not.toHaveBeenCalled();
   });
 
@@ -748,9 +772,11 @@ describe('unified Storybook Studio conversation', () => {
       expect(committed.image_regions[0].source).toBe('adopted.png');
       return 2;
     });
+    const explicitUserInstructions = '   左边要松林，右边要小屋。\n两张都不加字。  ';
     vi.mocked(queueTools.prepareRequests).mockImplementationOnce((requests, chosen, draft) => {
       expect(project()).toBe(original);
       expect(requests.map(request => request.regionId)).toEqual(['image-1', 'image-2']);
+      expect(requests.map(request => request.explicitUserInstructions)).toEqual([explicitUserInstructions, explicitUserInstructions]);
       expect(requests[0].proposedScene).toBe(drawings[0].scene);
       expect(chosen).toEqual(selection);
       expect(draft?.context.pages.find(page => page.id === pageId)?.regions?.find(region => region.id === 'text-2'))
@@ -759,7 +785,7 @@ describe('unified Storybook Studio conversation', () => {
       return execute;
     });
     transport.invoke.mockResolvedValueOnce(plan);
-    await chat.send({ message: 'Make both panels and draw both.', target });
+    await chat.send({ message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions }, target });
     expect(apply).toHaveBeenCalledExactlyOnceWith(edits, original.last_modified);
     expect(execute).toHaveBeenCalledOnce();
 
@@ -1261,6 +1287,7 @@ describe('unified Storybook Studio conversation', () => {
     } else {
       const input: StudioToolRequest = { workspaceId: 'lantern-book', requestId: 'auto-refine-mcp',
         expectedLastModified: 'revision-0', language: 'en-US', expiresAt: Date.now() + 10_000,
+        message: 'Tool caller claims the user asked for a purple sky.',
         plan: { ...plan, threadId: 'external-mcp' } };
       await expect(chat.executeExternal(input, new AbortController().signal))
         .resolves.toMatchObject({ status: 'queued', queued: 1, changed: false });
@@ -1501,20 +1528,23 @@ describe('unified Storybook Studio conversation', () => {
     const { chat, pageId, otherPageId, getProps, project, apply, enqueue } = setup();
     const target = { kind: 'page', id: otherPageId } as const;
     const selectPage = { type: 'select', pageId: otherPageId };
-    transport.invoke.mockResolvedValueOnce({ ...response, target, revealTarget: target, actions: [selectPage] });
-    await expect(chat.send({ message: 'Go where the lantern’s journey ends.' })).resolves.toMatchObject({ revealTarget: target });
+    const navigation = 'Go where the lantern’s journey ends.';
+    transport.invoke.mockResolvedValueOnce({ ...response, target, revealTarget: target, actions: [selectPage], reply: 'The rain from earlier should be visible.' });
+    await expect(chat.send({ message: navigation, illustrationUserInput: { explicitUserInstructions: navigation } }))
+      .resolves.toMatchObject({ revealTarget: target });
     expect(transport.invoke.mock.calls[0][1]).toMatchObject({ context: { selectedPageId: pageId }, target: undefined });
     expect(getProps().context().selectedPageId).toBe(otherPageId);
 
     const edit = { type: 'edit', pageId: otherPageId, text: 'Home was quiet.', scene: revisedScene };
     const draw = { type: 'illustrate', pageId: otherPageId, instructions: 'Draw the revised scene.' };
+    const explicitUserInstructions = '  让余晖沉下来，末尾轻一些。\n不要改烛台 🪶。   ';
     transport.invoke.mockResolvedValueOnce({ ...response, target, actions: [edit, draw] });
-    await chat.send({ message: '让余晖沉下来，末尾轻一些。' });
+    await chat.send({ message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions } });
     expect(transport.invoke.mock.calls[1][1]).toMatchObject({ threadId: response.threadId, target: undefined,
       context: { selectedPageId: otherPageId } });
     expect(apply.mock.calls[1][0]).toEqual([{ type: 'edit', pageId: otherPageId, text: 'Home was quiet.' }]);
     expect(project().storyboard?.scenes[otherPageId]).toBe('Path through the woods');
-    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true, proposedScene: revisedScene }], selection);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true, proposedScene: revisedScene, explicitUserInstructions }], selection);
   });
 
   it('changes the pinned cover author and then both front matter fields through the same conversation', async () => {
@@ -1588,7 +1618,8 @@ describe('Shared Codex and Antigravity conversation', () => {
     transport.invoke.mockResolvedValueOnce({ ...response, clarification: { question: 'Shall I draw it?', options: [answer, {
       kind: 'answer', label: 'No', answer: 'Keep the current scene.', target: null,
     }] } });
-    await chat.send({ message: 'Plan the illustration.' });
+    const explicitUserInstructions = '  Plan the illustration.  ';
+    await chat.send({ message: explicitUserInstructions.trim(), illustrationUserInput: { explicitUserInstructions } });
     const turn = questionHandle();
     chooseModel({ model: 'gpt-6.2-sol', effort: 'low' });
     chooseImageModel({ model: 'gpt-6.2-sol', effort: 'low' });
@@ -1596,7 +1627,7 @@ describe('Shared Codex and Antigravity conversation', () => {
     transport.invoke.mockResolvedValueOnce({ ...response, actions: [draw] });
     await chat.answerClarification(turn, { kind: 'answer', option: answer });
     expect(transport.invoke.mock.calls[1][1]).toMatchObject({ ...agy, threadId: response.threadId, message: answer.answer });
-    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true }], selection);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith([{ ...draw, review: true, explicitUserInstructions }], selection);
   });
 
   it('retries an AGY turn with its original model and queues the original Codex drawing selection', async () => {

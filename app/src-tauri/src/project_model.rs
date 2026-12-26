@@ -352,7 +352,36 @@ pub(crate) const MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS: usize = 12;
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct IllustrationContinuity {
     pub image: String,
+    #[serde(default)]
     pub requirements: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_illustration_locks",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub locked_requirements: Vec<String>,
+}
+
+fn deserialize_illustration_locks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut seen = HashSet::new();
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| {
+            !text.is_empty()
+                && !text.contains('\0')
+                && text.encode_utf16().count() <= 500
+                && seen.insert(*text)
+        })
+        .take(MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS)
+        .map(str::to_owned)
+        .collect())
 }
 
 impl Storyboard {
@@ -367,20 +396,16 @@ impl Storyboard {
             .collect()
     }
 
-    pub(crate) fn illustration_requirements(
+    pub(crate) fn illustration_continuity_for_image(
         &self,
         page_id: &str,
         region_id: Option<&str>,
         active_image: &str,
-    ) -> &[String] {
+    ) -> Option<&IllustrationContinuity> {
         self.illustration_continuity
             .get(page_id)
             .and_then(|page| page.get(region_id.unwrap_or(LEGACY_ILLUSTRATION_SLOT)))
-            .filter(|entry| {
-                entry.image == active_image
-                    && entry.requirements.len() <= MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS
-            })
-            .map_or(&[], |entry| entry.requirements.as_slice())
+            .filter(|entry| entry.image == active_image)
     }
 }
 
@@ -1183,31 +1208,39 @@ mod tests {
             "page_ids":["p1"], "preset_style_sample":"sample.png",
             "illustration_continuity":{"p1":{
                 "@page":{"image":"whole.png","requirements":["The kettle is red."]},
-                "image-2":{"image":"second.png","requirements":["The fox faces left."]}
+                "image-2":{"image":"second.png","requirements":["The fox faces left."],
+                    "locked_requirements":[" Two yellow buttons. ", null, "Two yellow buttons.", " "]}
             }}
         }))
         .unwrap();
-        assert_eq!(
-            board.illustration_requirements("p1", None, "whole.png"),
-            ["The kettle is red."]
-        );
-        assert_eq!(
-            board.illustration_requirements("p1", Some("image-2"), "second.png"),
-            ["The fox faces left."]
-        );
+        let whole = board
+            .illustration_continuity_for_image("p1", None, "whole.png")
+            .unwrap();
+        assert_eq!(whole.requirements, ["The kettle is red."]);
+        assert!(whole.locked_requirements.is_empty());
+        let second = board
+            .illustration_continuity_for_image("p1", Some("image-2"), "second.png")
+            .unwrap();
+        assert_eq!(second.requirements, ["The fox faces left."]);
+        assert_eq!(second.locked_requirements, ["Two yellow buttons."]);
         assert!(board
-            .illustration_requirements("p1", Some("image-1"), "second.png")
-            .is_empty());
+            .illustration_continuity_for_image("p1", Some("image-1"), "second.png")
+            .is_none());
         assert!(board
-            .illustration_requirements("p2", None, "whole.png")
-            .is_empty());
+            .illustration_continuity_for_image("p2", None, "whole.png")
+            .is_none());
         assert!(board
-            .illustration_requirements("p1", Some("image-2"), "whole.png")
-            .is_empty());
+            .illustration_continuity_for_image("p1", Some("image-2"), "whole.png")
+            .is_none());
         assert_eq!(
             serde_json::from_value::<super::Storyboard>(serde_json::to_value(&board).unwrap())
                 .unwrap(),
             board
         );
+        let malformed: super::IllustrationContinuity = serde_json::from_value(serde_json::json!({
+            "image":"whole.png","locked_requirements":"a malformed scalar"
+        }))
+        .unwrap();
+        assert!(malformed.locked_requirements.is_empty());
     }
 }
