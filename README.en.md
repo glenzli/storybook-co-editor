@@ -10,9 +10,15 @@ Today's generative AI can already produce complete picture books for many straig
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.11.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.11.0) · [Run the development build](#local-development)
+[Download v1.12.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.12.0) · [Run the development build](#local-development)
 
-## Style Fitting and Page-by-Page Refinement in 1.11.0
+## Pinned References and Prepress in 1.12.0
+
+- **Pin a reference for revisions.** Set the current illustration or a candidate as the reference in the page panel. It is saved with the book and stays available for checking composition, expressions, gestures, and style after adoption or a new conversation. Suitable edits can patch distant areas separately and then review the combined result.
+- **Recover an illustration candidate.** Use **Reload preview** to retrieve the same image without a new generation request. If the candidate file is missing, **Redraw from current page** starts with the current approved artwork.
+- **Choose a trim direction in Prepress.** Two-up perfect binding supports trimming at the spine to preserve the paper’s outer edges. Batch export captures each sheet side’s artwork, captions, and crop marks while reducing repeated document cloning.
+
+## Style Fitting and Page-by-Page Refinement
 
 - **Fit and reuse an art style.** In **Style → Fit style**, iterate through sample illustrations and reviews using your references. Save the prompt and a generated sample from any round you like to your local style library. Applying a preset provides its sample and prompt to subsequent illustration requests. Exchange presets as `.scstyle` packages or import and export Markdown style descriptions.
 - **Inspect and choose individual attempts.** Restyle a page while preserving its composition and action, or make a local correction. Review runs within a configurable render limit. Click a thumbnail to zoom in, or open the process to compare rounds and read their reviews. Regular adoption can also save a reviewed standalone storyboard. Choose **Use anyway** on a returned attempt to replace the image and keep the existing storyboard direction.
@@ -181,7 +187,7 @@ Use `+` in the input to attach or paste images for a single turn, or attach artw
 
 ### Edit from Codex Desktop
 
-To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, active content language, and stable page and region IDs, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request an illustration for a legacy single-picture page. It can also design character and style references. Additional tools include `set_page_layout` for layout presets, `edit_page_regions` to create and modify independent regions, and `generate_region` to create or refine artwork using exact page and region IDs. A conversation can arrange a page, edit its regions, and request separate illustrations for the regions chosen by the user. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.5.0 supports the editor tools in app version 1.11.0. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
+To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, active content language, and stable page and region IDs, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request an illustration for a legacy single-picture page. It can also design character and style references. Additional tools include `set_page_layout` for layout presets, `edit_page_regions` to create and modify independent regions, and `generate_region` to create or refine artwork using exact page and region IDs. A conversation can arrange a page, edit its regions, and request separate illustrations for the regions chosen by the user. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.5.0 supports the editor tools in app version 1.11.0 or later. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
 
 **Install to Codex** registers `storybook` MCP in the Codex user configuration for use outside the editor. Copy a configuration for other local clients in the same settings panel. Editor windows share the fixed endpoint and its external token. A surviving instance can take over the endpoint when its current owner closes. If an older version or another local application occupies the port, settings reports MCP as unavailable while in-editor AI remains usable. External clients need the new configuration after a token rotation.
 

@@ -134,19 +134,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 新增画风拟合与本地画风库。参考图可用于多轮提示词拟合和样图复核。可保存喜欢的任一轮，预设包含画风提示词与生成样图，支持 .scstyle 和 Markdown 导入导出。应用带样图的预设后，后续出图会自动引用样图。
-- 单页和独立图框支持换画风、持续精修和局部修补。换画风时从原图提取构图与动作，再按目标画风生成。视觉复核分别检查画面内容与画风，可限制出图次数，并保留各轮试画及复核记录。
-- 点击候选缩略图可直接缩放查看，流程图标可打开多轮对照。常规采用使用该张候选经复核的独立分镜。可手动选择「仍然采用」来使用被退回的试画，只替换对应插画，并可一键撤销。
-- 主剧本的页码标签决定页数与顺序。带标签的原稿可打开为剧本草稿，应用前可检查将移除的页面和各语言配文。图片操作仍可针对整页或独立图框。
-- 可在设置中开启后台出图通知，从通知直接打开对应绘本的页面、图框与结果。配套 Codex 插件更新为 0.5.0。
+- 可将当前插图或任一候选设为基准。基准图和已确认的细节随绘本保存，采用新图或开启新会话后仍可供精修复核。
+- 局部精修可分别处理相隔较远的区域，再对合成整图进行复核。后续尝试出现退步时，可保留上一张更合适的候选或当前插画。
+- 候选预览读取失败时可重新加载同一张图。候选文件丢失时，可从当前已确认的插画重新出图。选页时缩略图会跟随定位，可从「本页」直接打开对应配文的编辑工具。
+- 胶装双页拼版支持书脊侧裁切，保留纸张原边。印刷 PDF 导出逐面捕获图文和裁切线，减少对其他印刷面内容的重复处理。
 
 ### What's New
 
-- Fit an art style from reference images through repeated rendering and visual review. Save any useful round's prompt and generated sample to the local style library, exchange .scstyle packages or Markdown descriptions, and use the active preset's sample as a drawing reference.
-- Restyle or refine individual pages and image regions, with local edits when applicable. Restyling extracts composition and action from the original before generating in the target style. Visual review checks scene and style separately, runs within a configurable render limit, and keeps the images and observations from each attempt.
-- Click a thumbnail to zoom in, or open the illustration process to compare rounds. Regular adoption can save the selected image's reviewed standalone storyboard. Use **Use anyway** to choose a returned attempt and replace only that illustration, with one-step undo.
-- Numbered tags in the primary script control page count and order. Open tagged manuscripts as script drafts and review affected pages and translations before applying. Image operations still target a page or a specific image region.
-- Optional background illustration notifications open the result in the correct book, page, and frame. The companion Codex plugin is now 0.5.0.
+- Set the current illustration or a candidate as a pinned reference. The reference and confirmed details stay with the book for review after you adopt a new version or start another conversation.
+- Local refinement can patch distant areas separately and then review the combined artwork. When a later attempt regresses, the review can keep a stronger earlier candidate or the current illustration.
+- Reload the same candidate if its preview fails. If its file is missing, redraw from the current approved artwork. Thumbnails follow page selection, and the page panel can open the text tool for the corresponding caption.
+- Trim at the spine in two-up perfect binding to preserve the paper's outer edges. Print PDF export captures artwork, captions, and crop marks one sheet side at a time with less repeated work.
 
 ### 下载内容 / Downloads
 
