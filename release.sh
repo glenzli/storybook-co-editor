@@ -134,17 +134,15 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 可将当前插图或任一候选设为基准。基准图和已确认的细节随绘本保存，采用新图或开启新会话后仍可供精修复核。
-- 局部精修可分别处理相隔较远的区域，再对合成整图进行复核。后续尝试出现退步时，可保留上一张更合适的候选或当前插画。
-- 候选预览读取失败时可重新加载同一张图。候选文件丢失时，可从当前已确认的插画重新出图。选页时缩略图会跟随定位，可从「本页」直接打开对应配文的编辑工具。
-- 胶装双页拼版支持书脊侧裁切，保留纸张原边。印刷 PDF 导出逐面捕获图文和裁切线，减少对其他印刷面内容的重复处理。
+- 修改已有插图默认整图重绘。首张候选和后续复修都以原画为参考，重新绘制完整画面。
+- 可在「本页」为单个图框开启「保护未改区域」。局部精修只改动定位到的区域，其余像素与起始图完全一致。
+- 开启保护后如果无法定位，这轮会暂停出图。可以补充修改说明，或选择「试整图候选」，看过结果后再决定是否采用。
 
 ### What's New
 
-- Set the current illustration or a candidate as a pinned reference. The reference and confirmed details stay with the book for review after you adopt a new version or start another conversation.
-- Local refinement can patch distant areas separately and then review the combined artwork. When a later attempt regresses, the review can keep a stronger earlier candidate or the current illustration.
-- Reload the same candidate if its preview fails. If its file is missing, redraw from the current approved artwork. Thumbnails follow page selection, and the page panel can open the text tool for the corresponding caption.
-- Trim at the spine in two-up perfect binding to preserve the paper's outer edges. Print PDF export captures artwork, captions, and crop marks one sheet side at a time with less repeated work.
+- Illustration revisions redraw the full image by default. The first candidate and later attempts use the source artwork as a visual reference for a newly drawn frame.
+- Turn on **Protect unchanged areas** for an individual image region under **This page**. A localized edit preserves every pixel outside the located area.
+- If a protected edit cannot be located, the editor pauses that attempt. Clarify the requested change or select **Try full-frame preview** and decide whether to adopt the result after reviewing it.
 
 ### 下载内容 / Downloads
 

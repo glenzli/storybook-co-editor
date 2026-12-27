@@ -35,7 +35,7 @@ describe('selected-page inspector identity', () => {
     const page = context.pages[1];
     type Queue = ReturnType<typeof useIllustrationQueue>;
     const baselineFor: Queue['baselineFor'] = () => undefined;
-    const queue = { notice: '', baselineFor, baselinePending: () => false } as unknown as Queue;
+    const queue = { notice: '', baselineFor, baselinePending: () => false, protectsUnchangedAreas: () => false } as unknown as Queue;
     const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
       showPageSelector={false} selectPage={vi.fn()} onEditCaption={vi.fn()} saveScene={vi.fn()}
       sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>

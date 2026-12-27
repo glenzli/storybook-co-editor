@@ -9,7 +9,8 @@ import { isIllustrationLockedRequirements, MAX_ILLUSTRATION_REQUIREMENT_LENGTH }
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { IllustrationDirectionField, type StudioDirectionDraft, type StudioDirectionDraftControl } from './StudioPanels';
 import { describeStudioPage } from './studioRequests';
-import { canAdoptReviewedAttempt, renderedIllustrationAttemptCount, sceneForIllustrationAdoption, type IllustrationJob, type useIllustrationQueue } from './useIllustrationQueue';
+import { canAdoptReviewedAttempt, canTryFullFrameIllustrationPreview, illustrationScopeHeld, renderedIllustrationAttemptCount,
+  sceneForIllustrationAdoption, type IllustrationJob, type useIllustrationQueue } from './useIllustrationQueue';
 import { DEFAULT_AUTO_REFINEMENT_ATTEMPTS, type IllustrationAttempt, type RefinementProgress, type RestyleDimension } from './illustrationRefinement';
 import { retireMatchingIllustrationDraft } from './illustrationRestyle';
 import type { IllustrationNotificationPreview } from './illustrationNotifications';
@@ -246,6 +247,27 @@ function IllustrationStopButton({ job, stop }: { job: IllustrationJob; stop: (id
     data-studio-stop-illustration={job.id} onClick={() => stop(job.id)}>
     <Square size={12} aria-hidden="true" />{t('studio.stopIllustration')}
   </button>;
+}
+
+function IllustrationHoldRecovery({ job, ready, canDraw, tryPreview, clarify }: {
+  job: IllustrationJob; ready: boolean; canDraw: boolean; tryPreview: () => void; clarify: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!illustrationScopeHeld(job)) return null;
+  const canPreview = canTryFullFrameIllustrationPreview(job);
+  return <div className="studio-auto-refine-feedback" data-studio-illustration-scope-hold>
+    <p className="studio-help">{t('studio.continuous.holdRecovery.notDrawn')}{' '}
+      {job.continuity?.protectUnchangedAreas && !job.continuity.fullFramePreview
+        && <>{t('studio.continuous.holdRecovery.protectedArea')}{' '}</>}
+      {job.continuity?.fullFramePreview ? t('studio.continuous.holdRecovery.stillHeld')
+        : canPreview ? t('studio.continuous.holdRecovery.previewHint') : null}</p>
+    <div className="studio-actions">
+      {canPreview && <button type="button" className="studio-button" disabled={!canDraw} data-studio-try-full-frame-preview
+        onClick={tryPreview}>{t('studio.continuous.holdRecovery.preview')}</button>}
+      <button type="button" className="studio-rail-button" disabled={!ready} data-studio-clarify-illustration-edit
+        onClick={clarify}>{t('studio.continuous.holdRecovery.clarify')}</button>
+    </div>
+  </div>;
 }
 
 export function AutoRefinementFeedback({ job, attempt, showChecklist = false }: {
@@ -764,6 +786,7 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
 }) {
   const { t } = useTranslation();
   const sceneDraft = useRef<(() => StudioDirectionDraft | null) | null>(null);
+  const protectionHintId = useId();
   const [autoRefine, setAutoRefine] = useState(false);
   const [limit, setLimit] = useState(DEFAULT_AUTO_REFINEMENT_ATTEMPTS);
   const regionId = region?.id;
@@ -862,6 +885,14 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
       </div>}
       {artwork && <IllustrationLocks key={artwork} locks={locks} disabled={busy}
         save={next => queue.setIllustrationLocks(page.id, region?.id, artwork, next)} />}
+      {(artwork || outstanding.some(job => job.status === 'review' && job.candidate)) &&
+        <label className="studio-auto-refine-label studio-help" title={t('studio.continuous.protectHint')}>
+          <input type="checkbox" role="switch" data-studio-protect-unchanged-areas aria-describedby={protectionHintId}
+            checked={queue.protectsUnchangedAreas(page.id, regionId)}
+            onChange={event => queue.setProtectUnchangedAreas(page.id, regionId, event.currentTarget.checked)} />
+          {t('studio.continuous.protectUnchangedAreas')}
+          <span hidden id={protectionHintId}>{t('studio.continuous.protectHint')}</span>
+        </label>}
       {outstanding.length > 0 && <ol className="studio-queue-list">
         {outstanding.map(job => renderedIllustrationAttemptCount(job) > 0 ? attemptCard(job) : job.status === 'review' && job.candidate ? (
           <IllustrationCandidate key={`${job.id}/${job.candidate}`} assets={assets} job={job} image={job.candidate} artwork={artwork}
@@ -880,7 +911,7 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
               <strong>{t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant })}</strong>
               <JobStatus job={job} />
               <IllustrationStopButton job={job} stop={queue.stopJob} />
-              {job.status === 'failed' && (!job.autoRefine || job.stopState === 'stopped') && <button type="button" className="studio-button" disabled={!canDraw}
+              {job.status === 'failed' && !illustrationScopeHeld(job) && (!job.autoRefine || job.stopState === 'stopped') && <button type="button" className="studio-button" disabled={!canDraw}
                 data-studio-retry-current-page
                 onClick={() => queue.retry(job)}><RefreshCw size={14} />{t('studio.retry')}</button>}
               {(job.status === 'queued' || job.status === 'failed') && <button type="button" className="studio-icon-button"
@@ -891,6 +922,11 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
             {job.error && <p className="studio-error-text" role="status">{job.error}</p>}
             <BaselineHoldNotice job={job} />
             <AutoRefinementFeedback job={job} />
+            <IllustrationHoldRecovery job={job} ready={ready} canDraw={canDraw} tryPreview={() => queue.tryFullFramePreview(job)}
+              clarify={() => {
+                const id = job.refinement?.candidateId;
+                requestFeedback(id ? queue.getReviewCandidate(page.id, id, regionId) : undefined);
+              }} />
           </li>
         ))}
       </ol>}

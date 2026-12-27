@@ -86,6 +86,8 @@ export interface ReviewRequest extends IllustrationReviewBasis {
   effort?: string | null;
 }
 
+type ContinuityReviewRequest = ReviewRequest & { protectUnchangedAreas?: boolean; continuityPreview?: 'fullFrame' };
+
 type StopReason = 'stopped' | 'disconnected';
 export type RefinementOutcome = StopReason | 'passed' | 'limit' | 'blocked' | 'error';
 export interface RefinementProgress {
@@ -126,12 +128,21 @@ export async function planIllustrationReview(request: ReviewRequest, referenceIm
 }
 
 export function readIllustrationEditRect(value: unknown): RegionRect | undefined {
+  const rect = readIllustrationEditRectGeometry(value);
+  return rect && withinIllustrationEditArea(rect) ? rect : undefined;
+}
+
+function readIllustrationEditRectGeometry(value: unknown): RegionRect | undefined {
   if (!record(value)) return undefined;
   const { x, y, width, height } = value;
   if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number'
       || ![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width < .015 || height < .015
-      || width > .60 || height > .60 || x + width > 1 || y + height > 1 || width * height > .25) return undefined;
+      || x + width > 1 || y + height > 1) return undefined;
   return { x, y, width, height };
+}
+
+function withinIllustrationEditArea({ width, height }: RegionRect) {
+  return width * height <= .25;
 }
 
 function normalizedEdgesOverlap(start: number, end: number): boolean {
@@ -139,12 +150,12 @@ function normalizedEdgesOverlap(start: number, end: number): boolean {
   return end - start > end * Number.EPSILON;
 }
 
-function readIllustrationLocalEdits(value: unknown): IllustrationLocalEdit[] {
+function readIllustrationLocalEditLayout(value: unknown): IllustrationLocalEdit[] {
   if (!Array.isArray(value) || value.length < 2 || value.length > 4) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   const edits: IllustrationLocalEdit[] = [];
   for (const item of value) {
     if (!record(item) || !boundedText(item.instruction, 500) || !item.instruction.trim()) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
-    const rect = readIllustrationEditRect(item.rect);
+    const rect = readIllustrationEditRectGeometry(item.rect);
     if (!rect || edits.some(({ rect: other }) => (
       normalizedEdgesOverlap(Math.max(rect.x, other.x), Math.min(rect.x + rect.width, other.x + other.width))
       && normalizedEdgesOverlap(Math.max(rect.y, other.y), Math.min(rect.y + rect.height, other.y + other.height))
@@ -154,9 +165,9 @@ function readIllustrationLocalEdits(value: unknown): IllustrationLocalEdit[] {
   return edits;
 }
 
-function withinEditRect(rect: RegionRect, container?: RegionRect) {
-  return !container || (rect.x >= container.x && rect.y >= container.y
-    && rect.x + rect.width <= container.x + container.width && rect.y + rect.height <= container.y + container.height);
+function withinEditRect(rect: RegionRect, container: RegionRect) {
+  return rect.x >= container.x && rect.y >= container.y
+    && rect.x + rect.width <= container.x + container.width && rect.y + rect.height <= container.y + container.height;
 }
 
 export function readIllustrationChecklist(result: unknown, mode: IllustrationCheckMode = 'ordinary'): IllustrationCheck[] {
@@ -269,7 +280,7 @@ export function readIllustrationReview(result: unknown, checklist: IllustrationC
     ...(comparison && { comparison }), ...(baselineAssessment && { baselineAssessment }) };
 }
 
-export async function planIllustrationContinuity(request: ReviewRequest, referenceImages?: string[]): Promise<IllustrationPlan & { scene: string }> {
+export async function planIllustrationContinuity(request: ContinuityReviewRequest, referenceImages?: string[]): Promise<IllustrationPlan & { scene: string }> {
   const result = await invoke<unknown>('storyboard_check_illustration', { request: { ...request, mode: 'plan', continuity: true,
     ...(referenceImages?.length && { referenceImages }) } });
   const checklist = readIllustrationChecklist(result, 'continuity');
@@ -278,20 +289,32 @@ export async function planIllustrationContinuity(request: ReviewRequest, referen
     throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   }
   const baselinePassedIds = readBaselinePassedIds(plan.baselinePassedIds, checklist);
-  const editRect = readIllustrationEditRect(plan.editRect);
-  const localEdits = plan.localEdits == null ? undefined : readIllustrationLocalEdits(plan.localEdits);
+  const editRect = readIllustrationEditRectGeometry(plan.editRect);
+  const localEdits = plan.localEdits == null ? undefined : readIllustrationLocalEditLayout(plan.localEdits);
   const editStrategy = plan.editStrategy ?? undefined;
+  const hasBasis = Boolean(request.draftImage || request.originalImage);
+  const protectedEdit = request.protectUnchangedAreas && hasBasis;
+  const areaExceeded = Boolean(editRect && !withinIllustrationEditArea(editRect))
+    || localEdits?.some(({ rect }) => !withinIllustrationEditArea(rect));
   if (plan.editRect != null && !editRect) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   if (editStrategy !== undefined && editStrategy !== 'local' && editStrategy !== 'full' && editStrategy !== 'hold'
       || localEdits && (editRect || editStrategy !== 'local')
-      || editStrategy === 'local' && (!(editRect || localEdits) || !(request.draftImage || request.originalImage))
+      || editStrategy === 'local' && !(editRect || localEdits)
+      || (editRect || localEdits) && !hasBasis
       || (editStrategy === 'full' || editStrategy === 'hold') && editRect) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+  if (editStrategy === 'hold' || protectedEdit && (areaExceeded || editStrategy !== 'local')
+    || request.continuityPreview && !checklist.some(check => {
+      const { quote } = check;
+      return check.required && check.source === 'request' && check.intent === 'change' && !baselinePassedIds.includes(check.id)
+        && quote && [request.explicitUserInstructions, request.explicitUserClarification].some(text => text?.includes(quote));
+    })) return { checklist, scene: plan.scene, baselinePassedIds, editStrategy: 'hold' };
   const supersededLocks = readSupersededIllustrationLocks(result, checklist, request);
-  return { checklist, scene: plan.scene, baselinePassedIds, editRect, ...(editStrategy && { editStrategy }), ...(localEdits && { localEdits }),
-    ...(supersededLocks.length && { supersededLocks }) };
+  const basis = { checklist, scene: plan.scene, baselinePassedIds, ...(supersededLocks.length && { supersededLocks }) };
+  return protectedEdit ? { ...basis, editStrategy: 'local', ...(editRect && { editRect }), ...(localEdits && { localEdits }) }
+    : { ...basis, editStrategy: 'full' };
 }
 
-export async function reviewIllustrationContinuity(request: ReviewRequest, checklist: IllustrationCheck[], candidateImage: string,
+export async function reviewIllustrationContinuity(request: ContinuityReviewRequest, checklist: IllustrationCheck[], candidateImage: string,
   referenceImages?: string[], comparisonImage?: string) {
   const result = await invoke<unknown>('storyboard_check_illustration', { request: { ...request, mode: 'review', continuity: true, checklist, candidateImage,
     ...(referenceImages?.length && { referenceImages }), ...(comparisonImage && { comparisonImage }) } });
@@ -399,7 +422,7 @@ function nextRepair(checklist: IllustrationCheck[], review: IllustrationReview, 
   return { ...(candidateImage && { candidateImage }), feedback, ...(scene.trim() && { scene }) };
 }
 
-export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw, review, publish, stopped, continuityInstructions, pinnedBaseline }: {
+export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw, review, publish, stopped, continuityInstructions, pinnedBaseline, fullFramePreview }: {
   maxAttempts: number;
   scene: string;
   plan: () => Promise<IllustrationCheck[] | IllustrationPlan>;
@@ -409,6 +432,7 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
   stopped: () => StopReason | undefined;
   continuityInstructions?: string;
   pinnedBaseline?: boolean;
+  fullFramePreview?: boolean;
 }): Promise<{ progress: RefinementProgress; error?: unknown }> {
   let progress: RefinementProgress = { phase: 'planning', attempt: 0, attempts: [] };
   const update = (patch: Partial<RefinementProgress>) => {
@@ -505,7 +529,8 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
         || (visual?.verdict === 'similar' && accepted.some(check => !priorPassed.includes(check)));
       const qualifies = progress.best !== undefined || accepted.length > baseline.length || accepted.length === goal
         || (continuityInstructions === undefined && baseline.length === 0);
-      const eligible = prefersRender && !regressed.length && !unconfirmed && !failedLock && qualifies;
+      const eligible = prefersRender && !regressed.length && !unconfirmed && !failedLock && qualifies
+        && (!fullFramePreview || accepted.length === goal);
       const best = eligible ? reviewed : progress.best;
       const keepPreview = !prior || (prefersRender && !regressed.length && !unconfirmed && !failedLock);
       const preferred = best ? undefined : keepPreview ? reviewed : progress.preferred;
@@ -518,7 +543,7 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
       const repairFrom = best?.review ?? result;
       if (!regressed.length && !needsRepair(repairFrom)) return finish('blocked');
       if (attempt === limit) return finish('limit');
-      if (editStrategy !== 'full' && eligible && result.editRect && withinEditRect(result.editRect, initialRect)) editRect = result.editRect;
+      if (initialRect && eligible && result.editRect && withinEditRect(result.editRect, initialRect)) editRect = result.editRect;
       const repairChecks = best?.review ? passed(checklist, best.review) : baseline;
       const repairedScene = continuityInstructions === undefined ? repairFrom.revisedScene ?? best?.generationScene ?? planScene : planScene;
       if (regressions.length) {
@@ -533,7 +558,7 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
     return finish('limit');
   } catch (error) {
     const reason = stopped();
-    if (!reason && pinnedBaseline) progress = { ...progress, baselineHold: { reason: 'missing' } };
+    if (!reason && pinnedBaseline && progress.attempts?.length) progress = { ...progress, baselineHold: { reason: 'missing' } };
     return reason ? finish(reason) : { ...finish('error'), error };
   }
 }

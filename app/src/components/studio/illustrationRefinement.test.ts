@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { acceptedBaselineRequestQuotes, confirmedSupersededLocks, hasPassedIllustrationBaseline, ILLUSTRATION_BASELINE_ASPECTS,
-  planIllustrationContinuity, planIllustrationReview, readIllustrationBaselineAssessment, readIllustrationReview, reviewIllustrationVariant, runIllustrationRefinement,
+  planIllustrationContinuity, planIllustrationReview, readIllustrationBaselineAssessment, readIllustrationEditRect, readIllustrationReview,
+  reviewIllustrationVariant, runIllustrationRefinement,
   type IllustrationCheck, type RefinementProgress } from './illustrationRefinement';
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -117,10 +118,56 @@ describe('disjoint illustration edits', () => {
   const checks = checklist.map((check, index) => ({ ...check, dimension: 'structure' as const, source: 'request' as const,
     quote: localEdits[index].instruction, intent: 'change' as const }));
   const prepared = { checks, continuityPlan: { scene: request.scene, baselinePassedIds: [], editStrategy: 'local', localEdits } };
+  const protectedRequest = { ...request, protectUnchangedAreas: true };
+
+  it('accepts and returns exact long narrow crop and edge-to-edge geometry within the 25% budget', async () => {
+    const tall = { x: .14, y: .04, width: .22, height: .9 };
+    const toBottom = { x: .25, y: 0, width: .25, height: 1 };
+    const toRight = { x: 0, y: .25, width: 1, height: .25 };
+    const reply = (editRect: typeof tall) => ({ ...prepared, continuityPlan: { ...prepared.continuityPlan, localEdits: undefined, editRect } });
+    for (const rect of [tall, toBottom, toRight]) {
+      transport.invoke.mockReset().mockResolvedValueOnce(reply(rect));
+      await expect(planIllustrationContinuity(protectedRequest)).resolves.toMatchObject({ editStrategy: 'local', editRect: rect });
+      expect(readIllustrationEditRect(rect)).toEqual(rect);
+    }
+    expect(readIllustrationEditRect({ ...tall, width: .4 })).toBeUndefined();
+  });
+
+  it('pauses an otherwise valid protected layout over the area budget and still rejects malformed geometry', async () => {
+    const overBudget = { x: .14, y: .04, width: .4, height: .9 };
+    const single = { ...prepared.continuityPlan, localEdits: undefined, editRect: overBudget };
+    const split = [{ ...localEdits[0], rect: overBudget }, localEdits[1]];
+    transport.invoke.mockReset().mockResolvedValueOnce({ ...prepared, continuityPlan: single });
+    const draw = vi.fn();
+    const verify = vi.fn();
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 3, scene: request.scene, continuityInstructions: request.instructions,
+      plan: () => planIllustrationContinuity(protectedRequest), draw, review: verify, publish: vi.fn(), stopped: () => undefined });
+    expect(progress).toMatchObject({ reason: 'blocked', attempt: 0, editScope: 'hold', attempts: [] });
+    expect(draw).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+
+    transport.invoke.mockResolvedValueOnce({ ...prepared, continuityPlan: { ...prepared.continuityPlan, localEdits: split } });
+    await expect(planIllustrationContinuity(protectedRequest)).resolves.toMatchObject({ editStrategy: 'hold' });
+    for (const continuityPlan of [
+      { ...single, editRect: { ...overBudget, y: .2 } },
+      { ...prepared.continuityPlan, localEdits: [split[0], { ...split[1], rect: { ...split[1].rect, x: .5 } }] },
+    ]) {
+      transport.invoke.mockResolvedValueOnce({ ...prepared, continuityPlan }).mockResolvedValueOnce({ ...prepared, continuityPlan });
+      await expect(planIllustrationContinuity(protectedRequest)).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+      await expect(planIllustrationContinuity(request)).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+    }
+    for (const continuityPlan of [single, { ...prepared.continuityPlan, localEdits: split }]) {
+      transport.invoke.mockResolvedValueOnce({ ...prepared, continuityPlan });
+      const redraw = await planIllustrationContinuity(request);
+      expect(redraw.editStrategy).toBe('full');
+      expect(redraw).not.toHaveProperty('editRect');
+      expect(redraw).not.toHaveProperty('localEdits');
+    }
+  });
 
   it('accepts the exact ordered patches and preserves intent only on quoted request checks', async () => {
     transport.invoke.mockReset().mockResolvedValueOnce({ ...prepared, checks: [checks[0], { ...checks[1], source: 'scene' }] });
-    const plan = await planIllustrationContinuity(request);
+    const plan = await planIllustrationContinuity(protectedRequest);
     expect(plan).toMatchObject({ editStrategy: 'local', localEdits });
     expect(plan.checklist).toEqual([checks[0], { ...checklist[1], dimension: 'structure', source: 'scene' }]);
   });
@@ -132,8 +179,8 @@ describe('disjoint illustration edits', () => {
     ];
     const reply = (localEdits: typeof adjacent) => ({ ...prepared, continuityPlan: { ...prepared.continuityPlan, localEdits } });
     transport.invoke.mockReset().mockResolvedValueOnce(reply(adjacent)).mockResolvedValueOnce(reply([...adjacent].reverse()));
-    await expect(planIllustrationContinuity(request)).resolves.toMatchObject({ localEdits: adjacent });
-    await expect(planIllustrationContinuity(request)).resolves.toMatchObject({ localEdits: [...adjacent].reverse() });
+    await expect(planIllustrationContinuity(protectedRequest)).resolves.toMatchObject({ localEdits: adjacent });
+    await expect(planIllustrationContinuity(protectedRequest)).resolves.toMatchObject({ localEdits: [...adjacent].reverse() });
 
     const overlapping = [adjacent[0], { ...adjacent[1], rect: { ...adjacent[1].rect, [axis]: .2999 } }];
     transport.invoke.mockResolvedValueOnce(reply(overlapping));

@@ -10,11 +10,16 @@ Today's generative AI can already produce complete picture books for many straig
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.12.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.12.0) · [Run the development build](#local-development)
+[Download v1.12.1](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.12.1) · [Run the development build](#local-development)
+
+## Full-Image Redraw and Local Protection in 1.12.1
+
+- **Redraw the full image by default.** When revising an illustration, the first candidate and later attempts use the source artwork as a reference and redraw the entire frame. This works for changes to composition, gestures, perspective, or elements that need to fit together.
+- **Enable local protection for an image region.** Under **This page**, turn on **Protect unchanged areas** to keep pixels outside the edit identical to the source. If the edit cannot be located with protection enabled, clarify the request or select **Try full-frame preview** and review the result before adopting it.
 
 ## Pinned References and Prepress in 1.12.0
 
-- **Pin a reference for revisions.** Set the current illustration or a candidate as the reference in the page panel. It is saved with the book and stays available for checking composition, expressions, gestures, and style after adoption or a new conversation. Suitable edits can patch distant areas separately and then review the combined result.
+- **Pin a reference for revisions.** Set the current illustration or a candidate as the reference in the page panel. It is saved with the book and stays available for checking composition, expressions, gestures, and style after adoption or a new conversation. With local protection enabled, suitable edits can patch distant areas separately and then review the combined result.
 - **Recover an illustration candidate.** Use **Reload preview** to retrieve the same image without a new generation request. If the candidate file is missing, **Redraw from current page** starts with the current approved artwork.
 - **Choose a trim direction in Prepress.** Two-up perfect binding supports trimming at the spine to preserve the paper’s outer edges. Batch export captures each sheet side’s artwork, captions, and crop marks while reducing repeated document cloning.
 

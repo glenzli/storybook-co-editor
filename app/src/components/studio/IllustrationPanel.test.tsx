@@ -37,6 +37,9 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts
   if (key === 'studio.continuous.budgetShort') return studio.continuous.budgetShort.replace('{{count}}', String(opts?.count));
   if (key === 'studio.continuous.budgetLabel') return studio.continuous.budgetLabel;
   if (key === 'studio.continuous.budgetHint') return studio.continuous.budgetHint;
+  if (key === 'studio.continuous.protectUnchangedAreas') return studio.continuous.protectUnchangedAreas;
+  if (key === 'studio.continuous.protectHint') return studio.continuous.protectHint;
+  if (key.startsWith('studio.continuous.holdRecovery.')) return studio.continuous.holdRecovery[field as keyof typeof studio.continuous.holdRecovery] ?? key;
   if (key.startsWith('studio.continuous.scope.')) return studio.continuous.scope[field as keyof typeof studio.continuous.scope] ?? key;
   if (key.startsWith('studio.continuous.splitReview.')) return studio.continuous.splitReview[field as keyof typeof studio.continuous.splitReview] ?? key;
   if (key === 'studio.illustrationAttempts.rendered') {
@@ -71,7 +74,7 @@ function renderControl(enabled = false) {
 
 type Queue = ReturnType<typeof useIllustrationQueue>;
 const baselineFor: Queue['baselineFor'] = () => undefined;
-const emptyQueue = { notice: '', baselineFor, baselinePending: () => false } as unknown as Queue;
+const emptyQueue = { notice: '', baselineFor, baselinePending: () => false, protectsUnchangedAreas: () => false } as unknown as Queue;
 
 describe('auto-refine controls', () => {
   it.each(['en-US', 'zh-CN'] as const)('links the opt-in to a real localized cost tooltip in %s', lang => {
@@ -274,9 +277,33 @@ describe('rendered illustration attempts', () => {
     language.selected = lang;
     const studio = (lang === 'en-US' ? enUS : zhCN).studio;
     const run: IllustrationJob = { ...job, restyle: undefined, continuity: { maxAttempts: 4, revision: 'revision' },
+      explicitUserInstructions: 'Redraw the winding path.',
       autoProgress: { phase: 'finished', attempt: 0, reason: 'blocked', checklist: [requirement], editScope: 'hold', attempts: [] } };
     const held = renderToStaticMarkup(<AutoRefinementFeedback job={run} />);
     expect(held).toContain(`data-studio-continuous-scope="hold">${studio.continuous.scope.hold}`);
+    const card = renderCard([run]);
+    expect(card).toContain(studio.continuous.holdRecovery.notDrawn);
+    expect(card).not.toContain(studio.continuous.holdRecovery.preview);
+    expect(card).not.toContain(studio.continuous.holdRecovery.protectedArea);
+    expect(card).not.toContain('data-studio-try-full-frame-preview');
+    expect(card).toContain('data-studio-clarify-illustration-edit');
+    expect(card).not.toContain('data-studio-retry-current-page');
+    expect(card).toContain(studio.continuous.protectUnchangedAreas);
+    const protectSwitch = card.match(/<input[^>]*data-studio-protect-unchanged-areas[^>]*>/)?.[0];
+    expect(protectSwitch).toContain('role="switch"');
+    expect(protectSwitch).not.toContain('checked');
+    const protectedRun = { ...run, continuity: { ...run.continuity!, protectUnchangedAreas: true } };
+    const protectedCard = renderCard([protectedRun]);
+    expect(protectedCard).toContain(studio.continuous.holdRecovery.protectedArea);
+    expect(protectedCard).toContain(studio.continuous.holdRecovery.preview);
+    expect(protectedCard).toContain('data-studio-try-full-frame-preview');
+    const stillHeld = renderCard([{ ...protectedRun, continuity: { ...protectedRun.continuity, maxAttempts: 1, fullFramePreview: true } }]);
+    expect(stillHeld).toContain(studio.continuous.holdRecovery.stillHeld);
+    expect(stillHeld).not.toContain(studio.continuous.holdRecovery.protectedArea);
+    expect(stillHeld).not.toContain('data-studio-try-full-frame-preview');
+    const missingOutput = renderCard([{ ...run, autoProgress: { ...run.autoProgress!, reason: 'error', editScope: 'full' } }]);
+    expect(missingOutput).toContain('data-studio-retry-current-page');
+    expect(missingOutput).not.toContain('data-studio-illustration-scope-hold');
     const attempt = rejected(1);
     attempt.editRects = [{ x: .12, y: .12, width: .15, height: .15 }, { x: .7, y: .7, width: .15, height: .15 }];
     attempt.review.comparison = { verdict: 'uncertain', reason: 'One seam is difficult to see.' };

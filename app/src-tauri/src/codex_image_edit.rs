@@ -2748,6 +2748,8 @@ pub struct StoryboardPageRefinementRequest {
     edit_rect: Option<RegionRect>,
     local_edits: Option<Vec<LocalIllustrationPatch>>,
     #[serde(default)]
+    protect_unchanged_areas: bool,
+    #[serde(default)]
     references: Vec<String>,
     #[serde(default)]
     characters: Vec<StoryboardCharacter>,
@@ -2839,6 +2841,9 @@ impl StoryboardPageRefinementRequest {
             })
         {
             return Err("STORYBOARD_REQUEST_INVALID".into());
+        }
+        if self.protect_unchanged_areas && self.edit_rect.is_none() && self.local_edits.is_none() {
+            return Err("ILLUSTRATION_LOCAL_EDIT_INVALID".into());
         }
         if (self.edit_rect.is_some() || self.local_edits.is_some())
             && (self.expected_last_modified.is_none()
@@ -2953,10 +2958,17 @@ fn normalized_edges_overlap(start: f64, end: f64) -> bool {
 }
 
 pub(crate) fn valid_local_illustration_patches(edits: &[LocalIllustrationPatch]) -> bool {
+    valid_local_illustration_patch_layout(edits)
+        && edits
+            .iter()
+            .all(|edit| within_illustration_edit_area(edit.rect))
+}
+
+pub(crate) fn valid_local_illustration_patch_layout(edits: &[LocalIllustrationPatch]) -> bool {
     (2..=4).contains(&edits.len())
         && edits.iter().enumerate().all(|(index, edit)| {
             let rect = edit.rect;
-            valid_illustration_edit_rect(rect)
+            valid_illustration_edit_rect_geometry(rect)
                 && !edit.instruction.trim().is_empty()
                 && valid_direction(&edit.instruction, MAX_LOCAL_PATCH_INSTRUCTION_UNITS)
                 && !edits[..index].iter().any(|other| {
@@ -2973,16 +2985,23 @@ pub(crate) fn valid_local_illustration_patches(edits: &[LocalIllustrationPatch])
 }
 
 pub(crate) fn valid_illustration_edit_rect(rect: RegionRect) -> bool {
+    valid_illustration_edit_rect_geometry(rect) && within_illustration_edit_area(rect)
+}
+
+pub(crate) fn valid_illustration_edit_rect_geometry(rect: RegionRect) -> bool {
     [rect.x, rect.y, rect.width, rect.height]
         .into_iter()
         .all(f64::is_finite)
         && rect.x >= 0.0
         && rect.y >= 0.0
-        && (0.015..=0.60).contains(&rect.width)
-        && (0.015..=0.60).contains(&rect.height)
+        && rect.width >= 0.015
+        && rect.height >= 0.015
         && rect.x + rect.width <= 1.0
         && rect.y + rect.height <= 1.0
-        && rect.width * rect.height <= 0.25
+}
+
+fn within_illustration_edit_area(rect: RegionRect) -> bool {
+    rect.width * rect.height <= 0.25
 }
 
 pub(crate) fn illustration_edit_rect_contains(outer: RegionRect, inner: RegionRect) -> bool {
@@ -3219,6 +3238,24 @@ fn refined_image_prompt(
     if has_feedback {
         direction["latestVisualFeedback"] = json!(request.feedback);
     }
+    if has_source && has_feedback && request.edit_rect.is_none() {
+        for (field, text) in [
+            (
+                "explicitUserInstructions",
+                &request.explicit_user_instructions,
+            ),
+            (
+                "explicitUserClarification",
+                &request.explicit_user_clarification,
+            ),
+        ] {
+            if let Some(text) = text.as_deref().filter(|text| {
+                !text.trim().is_empty() && valid_direction(text, MAX_EXPLICIT_EDITOR_TEXT_UNITS)
+            }) {
+                direction[field] = json!(text);
+            }
+        }
+    }
     let mut prompt = storyboard_image_prompt(
         &request.language,
         &direction.to_string(),
@@ -3234,14 +3271,23 @@ fn refined_image_prompt(
             "Make the requested repair within this normalized rectangle of the starting artwork, measured from its top left: {}. Return a full image with the original camera, placement, crop and aspect ratio, since only this rectangle will be used. Match the surrounding colors, scale, line treatment and texture smoothly at its edges. Use book style as context for the patch while matching this source frame. Avoid a global restyle or moving the subject. ",
             json!(rect),
         ));
+    } else if has_source && has_feedback {
+        prompt.push_str(concat!(
+            "Render one newly drawn, unified picture across the full frame. Use the existing artwork as visual evidence. ",
+            "Preserve its compatible framing, composition, characters, placement, setting, palette, medium, linework, and texture. ",
+            "Rebuild changed subjects and connected structures together in their final poses and positions, with continuous geometry and natural overlaps. ",
+            "Remove obsolete poses, facial features and geometry completely. Avoid ghosted outlines, doubled anatomy or lines, pasted-looking fragments and visible seams. ",
+            "Use book art direction where compatible with the starting artwork and where the editor explicitly requests it. ",
+            "Follow exact editor instructions for this target, with any clarification taking priority where it revises the original request. Use the scene and other guidance to realize that request. "
+        ));
     } else {
         prompt.push_str("Follow the book's art direction for medium, palette, and treatment. ");
     }
-    prompt.push_str(if has_feedback {
-        "Follow the latest visual feedback when the source illustration or earlier direction conflicts."
-    } else {
-        "Render another interpretation of this scene, preserving its depicted events and character identity."
-    });
+    if !has_feedback {
+        prompt.push_str("Render another interpretation of this scene, preserving its depicted events and character identity.");
+    } else if !has_source || request.edit_rect.is_some() {
+        prompt.push_str("Follow the latest visual feedback when the source illustration or earlier direction conflicts.");
+    }
     append_page_text_guidance(
         &mut prompt,
         &request.text_regions,
@@ -4196,6 +4242,32 @@ mod tests {
     }
 
     #[test]
+    fn protected_refinement_requires_native_patch_geometry_for_the_existing_artwork() {
+        let mut request = refinement_request();
+        request.source_image = Some("approved.png".into());
+        request.page_id = Some("body".into());
+        request.expected_last_modified = Some("revision-1".into());
+        assert!(request.validate().is_ok());
+        request.protect_unchanged_areas = true;
+        assert_eq!(
+            request.validate().err().as_deref(),
+            Some("ILLUSTRATION_LOCAL_EDIT_INVALID")
+        );
+        request.edit_rect = Some(crate::project_model::RegionRect {
+            x: 0.2,
+            y: 0.2,
+            width: 0.3,
+            height: 0.3,
+        });
+        assert!(request.validate().is_ok());
+        request.source_image = None;
+        assert_eq!(
+            request.validate().err().as_deref(),
+            Some("ILLUSTRATION_LOCAL_EDIT_INVALID")
+        );
+    }
+
+    #[test]
     fn pinned_illustration_patch_uses_selected_artwork_pixels_and_keeps_the_pin_immutable() {
         let workspace = super::TaskDirectory::create().unwrap();
         let path = workspace.path();
@@ -4570,6 +4642,56 @@ mod tests {
     }
 
     #[test]
+    fn continuity_long_narrow_patches_preserve_every_outside_pixel_including_at_the_image_edge() {
+        let original = RgbaImage::from_fn(160, 120, |x, y| Rgba([x as u8, y as u8, 55, 201]));
+        let replacement = Rgba([190, 110, 12, 255]);
+        let generated = RgbaImage::from_pixel(original.width(), original.height(), replacement);
+        let tall = RegionRect {
+            x: 0.14,
+            y: 0.04,
+            width: 0.22,
+            height: 0.90,
+        };
+        for rect in [
+            tall,
+            RegionRect {
+                x: 0.25,
+                y: 0.0,
+                width: 0.25,
+                height: 1.0,
+            },
+        ] {
+            let [left, top, right, bottom] =
+                super::local_patch_bounds(rect, original.width(), original.height()).unwrap();
+            let output = super::composite_local_illustration(
+                original.clone().into(),
+                generated.clone().into(),
+                rect,
+            )
+            .unwrap()
+            .into_rgba8();
+            let outside_change_count = output
+                .enumerate_pixels()
+                .filter(|&(x, y, pixel)| {
+                    (x < left || x >= right || y < top || y >= bottom)
+                        && pixel != original.get_pixel(x, y)
+                })
+                .count();
+            assert_eq!(outside_change_count, 0);
+            assert_eq!(
+                output.get_pixel((left + right) / 2, (top + bottom) / 2),
+                &replacement
+            );
+        }
+        let over_budget = RegionRect { width: 0.4, ..tall };
+        assert_eq!(
+            super::local_patch_bounds(over_budget, original.width(), original.height())
+                .unwrap_err(),
+            "ILLUSTRATION_LOCAL_EDIT_INVALID"
+        );
+    }
+
+    #[test]
     fn continuity_local_refinement_requires_active_revision_and_exact_source_scope() {
         let directory = super::TaskDirectory::create().unwrap();
         let workspace = directory.path();
@@ -4801,11 +4923,24 @@ mod tests {
             );
             assert!(prompt.contains("No blank space is required"));
             assert!(prompt.contains(&request.feedback));
+            assert!(prompt.contains("one newly drawn, unified picture across the full frame"));
+            assert!(prompt.contains("Use the existing artwork as visual evidence"));
+            assert!(prompt.contains("continuous geometry and natural overlaps"));
+            assert!(
+                prompt.contains("Remove obsolete poses, facial features and geometry completely")
+            );
+            assert!(prompt.contains("Preserve its compatible framing, composition, characters, placement, setting, palette, medium, linework, and texture."));
+            assert!(!prompt
+                .contains("Follow the book's art direction for medium, palette, and treatment."));
             assert!(!prompt.contains("naturally quieter tonal areas"));
         }
         request.feedback.clear();
         let reroll = super::refined_image_prompt(&request, &request.scene, None);
         assert!(reroll.contains("another interpretation"));
+        assert!(!reroll.contains("Remove obsolete poses"));
+        assert!(
+            reroll.contains("Follow the book's art direction for medium, palette, and treatment.")
+        );
         assert!(reroll.contains("naturally quieter tonal areas"));
     }
 
