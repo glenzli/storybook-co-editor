@@ -115,21 +115,34 @@ describe('rasterizePrintSheets', () => {
     expect(capture).toHaveBeenCalledOnce();
   });
 
-  it('excludes preview content inside slots while retaining the slots and external crop guides', async () => {
-    const main = documentWithCanvases(raster().canvas);
-    const clone = documentWithCanvases(raster().canvas);
-    const first = slot(0, 250, 250);
-    const target = side(main.document, first.element);
-    const elementIn = (isPageSlot: boolean) => ({
-      parentElement: { matches: (selector: string) => isPageSlot && selector === '[data-page-idx]' },
+  it('clones only the selected side layout while keeping all paper shells', async () => {
+    const main = documentWithCanvases(raster().canvas, raster().canvas);
+    const clone = documentWithCanvases(raster().canvas, raster().canvas);
+    const elementIn = (parentElement: Element | null, isPageSlot = false) => ({
+      parentElement,
+      matches: (selector: string) => isPageSlot && selector === '[data-page-idx]',
     }) as unknown as Element;
+    const row = elementIn(null);
+    const front = Object.assign(side(main.document, slot(0, 250, 250).element), elementIn(row));
+    const back = Object.assign(side(main.document, slot(1, 250, 250).element), elementIn(row));
+    const frontCropGuide = elementIn(front);
+    const backCropGuide = elementIn(back);
     const capture: typeof html2canvas = async (target, options) => {
-      expect(options!.ignoreElements!(elementIn(true))).toBe(true);
-      expect(options!.ignoreElements!(elementIn(false))).toBe(false);
+      const ignore = options!.ignoreElements!;
+      const pageLayout = elementIn(target);
+      const pageSlot = elementIn(pageLayout, true);
+      expect(ignore(row)).toBe(false);
+      expect(ignore(front)).toBe(false);
+      expect(ignore(back)).toBe(false);
+      expect(ignore(frontCropGuide)).toBe(target !== front);
+      expect(ignore(backCropGuide)).toBe(target !== back);
+      expect(ignore(pageLayout)).toBe(false);
+      expect(ignore(pageSlot)).toBe(false);
+      expect(ignore(elementIn(pageSlot))).toBe(true);
       await options!.onclone!(clone.document, target);
       return options!.canvas!;
     };
-    for await (const { canvas } of rasterizePrintSheets([target], {
+    for await (const { canvas } of rasterizePrintSheets([front, back], {
       scale: 5, capture, renderPage: async () => raster(1024, 1024).canvas,
     })) {
       expect(canvas.width).toBe(3000);

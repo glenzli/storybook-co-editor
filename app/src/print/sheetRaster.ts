@@ -27,6 +27,7 @@ export async function* rasterizePrintSheets(
   options: SheetRasterOptions,
 ): AsyncGenerator<RasterizedPrintSide> {
   const { capture, renderPage, scale, onProgress } = options;
+  const sheetTargets = new Set<Element>(targets);
   for (const [index, target] of targets.entries()) {
     // Preserve the existing policy of excluding completely blank imposed sides.
     if (target.querySelector(pageSlot)) {
@@ -55,9 +56,14 @@ export async function* rasterizePrintSheets(
             useCORS: true,
             allowTaint: true,
             backgroundColor: '#ffffff',
-            // html2canvas clones the whole document. Keep fixed-size slots for layout,
-            // but omit every slot's live image, text and full-size preview canvas.
-            ignoreElements: element => element.parentElement?.matches(pageSlot) ?? false,
+            // Paper shells preserve flex wrapping and scroll geometry. Only clone the
+            // selected side's layout, and replace its live page previews in onclone.
+            ignoreElements: element => {
+              const parent = element.parentElement;
+              return parent !== null && (
+                (parent !== target && sheetTargets.has(parent)) || parent.matches(pageSlot)
+              );
+            },
             onclone: async (document, side) => {
               clone.frame = document.defaultView?.frameElement ?? null;
               for (const slot of side.querySelectorAll<HTMLElement>(pageSlot)) {
