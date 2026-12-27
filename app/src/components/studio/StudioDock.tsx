@@ -7,8 +7,8 @@ import { captureArtworkTarget, type ArtworkTarget } from '../../editor/artworkTa
 import { useCloseMenuArea, useEditorMenu, useEditorMenuFlag } from '../../editor/editorMenus';
 import { getProjectLanguage, getProjectLanguageTags } from '../../project/languages';
 import { isCompositionShortcutEvent, matchesShortcut, shortcutAria, shortcutTitle } from '../../editor/keyboardShortcuts';
-import type { StoryCharacter } from '../../project/model';
-import { getStoryboard } from '../../project/storyboard';
+import type { IllustrationBaseline, StoryCharacter } from '../../project/model';
+import { getIllustrationBaseline, getStoryboard } from '../../project/storyboard';
 import { getStudioImageRegion, getStudioRegion, MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, studioTargetPageId,
   type IllustrationAutoRefine, type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import { buildStudioContext } from '../../storyboard/preview';
@@ -63,10 +63,10 @@ export function StudioDock(props: StudioSessionProps) {
   return <StudioSession key={props.workspaceId} {...props} />;
 }
 
-function feedbackVersion(page: StudioPageContext, artwork?: string, region?: StudioImageRegionContext) {
+function feedbackVersion(page: StudioPageContext, artwork?: string, region?: StudioImageRegionContext, baseline?: IllustrationBaseline) {
   if (region) return JSON.stringify([region.id, region.source, region.scene, region.rect,
-    page.regions?.flatMap(item => item.kind === 'text' ? [item.text] : [])]);
-  return JSON.stringify([artwork, page.scene, page.text]);
+    page.regions?.flatMap(item => item.kind === 'text' ? [item.text] : []), baseline]);
+  return JSON.stringify([artwork, page.scene, page.text, baseline]);
 }
 
 function StudioSession(props: StudioSessionProps) {
@@ -196,8 +196,11 @@ function StudioSession(props: StudioSessionProps) {
   const priorityRegionId = pinnedPageId === currentPage?.id ? pinnedRegionId ?? visibleArtJob?.region?.id : visibleArtJob?.region?.id;
   const imageRegions = currentPage?.regions?.filter(region => region.kind === 'image');
   if (priorityRegionId) imageRegions?.sort((a, b) => Number(b.id === priorityRegionId) - Number(a.id === priorityRegionId));
+  const currentPageHasBaseline = currentPage && (getIllustrationBaseline(board, currentPage.id)
+    || imageRegions?.some(region => getIllustrationBaseline(board, currentPage.id, region.id)));
+  const feedbackBaseline = pinnedPage && getIllustrationBaseline(board, pinnedPage.id, pinnedRegionId);
   const basisChanged = Boolean(feedback && pinnedPage && (context.language !== feedback.language
-    || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined)));
+    || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined, feedbackBaseline)));
   const revision = target?.pagination === 'revise' ? chat.proposal : null;
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
@@ -622,8 +625,9 @@ function StudioSession(props: StudioSessionProps) {
     }
     if (region) getProps().onSelectRegion?.(item.id, region.id);
     setPolishOverride(null);
-    const version = feedbackVersion(item, project.visible_images[item.index], region);
-    const existing = Boolean(base?.candidate || (region ? region.hasImage : item.hasImage));
+    const baseline = getIllustrationBaseline(board, item.id, region?.id);
+    const version = feedbackVersion(item, project.visible_images[item.index], region, baseline);
+    const existing = Boolean(base?.candidate || baseline || (region ? region.hasImage : item.hasImage));
     setTarget(previous => ({
       target: region ? { kind: 'region', pageId: item.id, id: region.id } : { kind: 'page', id: item.id },
       label: region ? `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` : describeStudioPage(t, item),
@@ -639,7 +643,7 @@ function StudioSession(props: StudioSessionProps) {
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [context.language, getDirectionDraft, getProps, project.visible_images, setPicker, t]);
+  }, [board, context.language, getDirectionDraft, getProps, project.visible_images, setPicker, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -1059,7 +1063,7 @@ function StudioSession(props: StudioSessionProps) {
           </div>
           <div data-studio-page-panel hidden={activeDrawer !== 'story'}>
             <StudioStoryboardPanel context={context} page={currentPage}
-              artworkFirst={Boolean(currentPage?.hasImage || visibleArtJob)}
+              artworkFirst={Boolean(currentPage?.hasImage || currentPageHasBaseline || visibleArtJob)}
               pageSource={currentPage && project.visible_images[currentPage.index]} selectPage={props.selectPage}
               selectRegion={props.onSelectRegion} saveRegion={saveRegion}
               sceneDraftRef={sceneDraft} getDraft={getDirectionDraft}
@@ -1153,7 +1157,8 @@ function StudioSession(props: StudioSessionProps) {
                 </div>
                 {feedback ? <span className="studio-context" id={`${studioId}-composer-context`}>
                   {t('studio.imageFeedbackBase', { version: candidate ? t('studio.candidateVersion', { number: candidate.variant })
-                    : t((pinnedRegion ? pinnedRegion.hasImage : pinnedPage?.hasImage) ? 'studio.before' : 'studio.scene') })}
+                    : t((pinnedRegion ? pinnedRegion.hasImage : pinnedPage?.hasImage) ? 'studio.before'
+                      : feedbackBaseline ? 'studio.illustrationBaseline.label' : 'studio.scene') })}
                 </span> : !target && currentPage && <span className="studio-context" data-studio-selected-page-context
                   id={`${studioId}-composer-context`} title={t('studio.selectedPageContext', { name: describeStudioPage(t, currentPage) })}>
                   <span className="sr-only">{t('studio.selectedPageContext', { name: describeStudioPage(t, currentPage) })}</span>

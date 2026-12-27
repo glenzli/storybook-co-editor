@@ -231,6 +231,12 @@ export interface IllustrationContinuity {
   locked_requirements?: string[];
 }
 
+export interface IllustrationBaseline {
+  reference: string;
+  accepted_changes?: string[];
+  accepted_restyle?: boolean;
+}
+
 export interface Storyboard {
   page_ids: string[];
   scenes: Record<string, string>;
@@ -240,6 +246,7 @@ export interface Storyboard {
   characters?: StoryCharacter[];
   preset_style_sample?: string;
   illustration_continuity?: Record<string, Record<string, IllustrationContinuity>>;
+  illustration_baselines?: Record<string, Record<string, IllustrationBaseline>>;
 }
 
 export interface ProjectState {

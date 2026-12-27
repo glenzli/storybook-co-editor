@@ -32,6 +32,29 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
+  it('admits reference changes locally and atomically rejects adoption against a replaced reference', () => {
+    const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
+    const pageId = start.storyboard!.page_ids[2];
+    const pin = { type: 'illustrationBaseline', pageId, reference: mica.reference } satisfies StudioAction;
+    expect(() => parseStudioActions([pin])).toThrow('STUDIO_LOCAL_ACTION_ONLY');
+    expect(() => parseLocalStudioActions([{ ...pin, reference: 'mutable.png' }])).toThrow('STUDIO_INVALID_ACTION');
+    const pinned = applyStudioBatch(start, 'en-US', parseLocalStudioActions([pin])).state;
+    const actions = parseLocalStudioActions([{ type: 'edit', pageId, scene: 'A verified new scene.' },
+      { type: 'artwork', pageId, filename: 'approved.png', baselineChanges: { reference: mica.reference, quotes: ['Make the coat red.'] } }]);
+    const history = new ProjectHistory<ProjectState>(structuredClone, 10, sameProjectContent);
+    history.reset(pinned);
+    const adopted = applyStudioBatch(pinned, 'en-US', actions).state;
+    history.push(adopted);
+    expect(adopted.visible_images[2]).toBe('approved.png');
+    expect(adopted.storyboard?.scenes[pageId]).toBe('A verified new scene.');
+    expect(adopted.storyboard?.illustration_baselines?.[pageId]?.['@page']).toEqual({ reference: mica.reference, accepted_changes: ['Make the coat red.'] });
+    expect(history.undo()).toEqual(pinned);
+    const replaced = applyStudioBatch(pinned, 'en-US', [{ ...pin, reference: `style-ref-${'b'.repeat(64)}.png` }]).state;
+    expect(() => applyStudioBatch(replaced, 'en-US', actions)).toThrow('STALE_PROJECT_STATE');
+    expect(replaced.storyboard?.scenes[pageId]).toBe(pinned.storyboard?.scenes[pageId]);
+    expect(replaced.visible_images).toEqual(pinned.visible_images);
+  });
+
   it('stores and undoes the approved legacy image, full scene and advisory hints together and keeps curated references on preset detach', () => {
     const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
     const pageId = start.storyboard!.page_ids[2];

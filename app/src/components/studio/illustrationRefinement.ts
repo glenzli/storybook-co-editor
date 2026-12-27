@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { RegionRect } from '../../project/model';
-import { isIllustrationLockedRequirements, MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS,
+import { isIllustrationLockedRequirements, MAX_ILLUSTRATION_BASELINE_CHANGES, MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS,
   MAX_ILLUSTRATION_REQUIREMENT_LENGTH } from '../../project/storyboard';
 import { isStudioSceneText, MAX_ILLUSTRATION_ATTEMPTS } from '../../storyboard/contract';
 
@@ -8,6 +8,9 @@ export const DEFAULT_AUTO_REFINEMENT_ATTEMPTS = 3;
 export const DEFAULT_CONTINUOUS_ATTEMPTS = 2;
 
 export type RestyleDimension = 'structure' | 'style';
+export const ILLUSTRATION_BASELINE_ASPECTS = ['composition', 'story', 'identity', 'hands', 'expression', 'pose', 'interaction', 'style'] as const;
+type BaselineAspect = typeof ILLUSTRATION_BASELINE_ASPECTS[number];
+type CheckStatus = 'pass' | 'fix' | 'uncertain';
 const checkSources = ['request', 'locked', 'scene', 'style', 'reference', 'previous', 'inferred'] as const;
 export interface IllustrationCheck {
   id: string;
@@ -16,9 +19,18 @@ export interface IllustrationCheck {
   dimension?: RestyleDimension;
   source?: typeof checkSources[number];
   quote?: string;
+  intent?: 'change' | 'preserve';
 }
-interface CheckResult { id: string; status: 'pass' | 'fix' | 'uncertain'; observation: string; dimension?: RestyleDimension }
+interface CheckResult { id: string; status: CheckStatus; observation: string; dimension?: RestyleDimension }
 interface IllustrationComparison { verdict: 'better' | 'similar' | 'worse' | 'uncertain'; reason: string }
+interface BaselineAssessment {
+  change: { status: CheckStatus; observation: string };
+  aspects: { aspect: BaselineAspect; status: CheckStatus | 'not_applicable'; observation: string }[];
+}
+export interface IllustrationBaselineHold {
+  reason: 'missing' | 'uncertain' | 'change' | 'aspect' | 'requirement' | 'comparison';
+  aspect?: BaselineAspect;
+}
 interface IllustrationReview {
   checks: CheckResult[];
   repairPrompt?: string;
@@ -26,15 +38,18 @@ interface IllustrationReview {
   adoptableScene?: string;
   editRect?: RegionRect;
   comparison?: IllustrationComparison;
+  baselineAssessment?: BaselineAssessment;
 }
-export interface IllustrationVariant { candidate: string; generationScene?: string; editRect?: RegionRect }
+export interface IllustrationVariant { candidate: string; generationScene?: string; editRect?: RegionRect; editRects?: RegionRect[] }
 interface ReviewedVariant extends IllustrationVariant { attempt: number; review?: IllustrationReview }
 export type IllustrationAttempt = IllustrationVariant & { attempt: number } & (
   { status: 'reviewing' }
   | { status: 'interrupted'; reason: StopReason | 'error' }
-  | { status: 'reviewed'; review: IllustrationReview; decision: 'eligible' | 'regressed' | 'unconfirmed' | 'not-better'; regressed: string[] }
+  | { status: 'reviewed'; review: IllustrationReview; decision: 'eligible' | 'regressed' | 'unconfirmed' | 'not-better' | 'baseline-failed'; regressed: string[] }
 );
 export interface IllustrationRepair { candidateImage?: string; feedback: string; scene?: string }
+export interface IllustrationLocalEdit { rect: RegionRect; instruction: string }
+type EditStrategy = 'local' | 'full' | 'hold';
 interface SupersededLock { lock: string; quote: string }
 
 interface IllustrationPlan {
@@ -43,6 +58,8 @@ interface IllustrationPlan {
   supersededLocks?: SupersededLock[];
   scene?: string;
   editRect?: RegionRect;
+  editStrategy?: EditStrategy;
+  localEdits?: IllustrationLocalEdit[];
 }
 
 type IllustrationCheckMode = 'ordinary' | 'restyle' | 'continuity';
@@ -81,9 +98,11 @@ export interface RefinementProgress {
   preferred?: ReviewedVariant;
   attempts?: IllustrationAttempt[];
   checklist?: IllustrationCheck[];
+  baselinePassedIds?: string[];
   supersededLocks?: SupersededLock[];
-  editScope?: 'local' | 'full';
+  editScope?: EditStrategy | 'split';
   latest?: { attempt: number; checks: CheckResult[]; regressed: string[] };
+  baselineHold?: IllustrationBaselineHold;
 }
 
 export const INVALID_ILLUSTRATION_CHECK_REPLY = 'STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY';
@@ -116,6 +135,19 @@ export function readIllustrationEditRect(value: unknown): RegionRect | undefined
   return { x, y, width, height };
 }
 
+function readIllustrationLocalEdits(value: unknown): IllustrationLocalEdit[] {
+  if (!Array.isArray(value) || value.length < 2 || value.length > 4) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+  const edits: IllustrationLocalEdit[] = [];
+  for (const item of value) {
+    if (!record(item) || !boundedText(item.instruction, 500) || !item.instruction.trim()) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+    const rect = readIllustrationEditRect(item.rect);
+    if (!rect || edits.some(({ rect: other }) => rect.x < other.x + other.width && other.x < rect.x + rect.width
+      && rect.y < other.y + other.height && other.y < rect.y + rect.height)) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+    edits.push({ rect, instruction: item.instruction });
+  }
+  return edits;
+}
+
 function withinEditRect(rect: RegionRect, container?: RegionRect) {
   return !container || (rect.x >= container.x && rect.y >= container.y
     && rect.x + rect.width <= container.x + container.width && rect.y + rect.height <= container.y + container.height);
@@ -135,9 +167,10 @@ export function readIllustrationChecklist(result: unknown, mode: IllustrationChe
     const source = checkSources.find(value => value === item.source);
     const quote = source === 'request' && boundedText(item.quote, MAX_ILLUSTRATION_REQUIREMENT_LENGTH) && item.quote.trim()
       ? item.quote : undefined;
+    const intent = quote && (item.intent === 'change' || item.intent === 'preserve') ? item.intent : undefined;
     ids.add(item.id);
     return { id: item.id, requirement: item.requirement, required: item.required, ...(mode !== 'ordinary' && dimension && { dimension }),
-      ...(source && { source }), ...(quote && { quote }) };
+      ...(source && { source }), ...(quote && { quote }), ...(intent && { intent }) };
   });
   if (mode === 'restyle' && new Set(checks.map(item => item.dimension)).size !== 2) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   return checks;
@@ -185,11 +218,31 @@ function readIllustrationComparison(value: unknown): IllustrationComparison | un
     && boundedText(reason, MAX_COMPARISON_REASON_LENGTH) && reason.trim()) return { verdict, reason: reason.trim() };
 }
 
+function isCheckStatus(value: unknown): value is CheckStatus {
+  return value === 'pass' || value === 'fix' || value === 'uncertain';
+}
+
+export function readIllustrationBaselineAssessment(value: unknown): BaselineAssessment | undefined {
+  if (!record(value) || !record(value.change) || !Array.isArray(value.aspects)
+    || value.aspects.length !== ILLUSTRATION_BASELINE_ASPECTS.length) return;
+  const { status, observation } = value.change;
+  if (!isCheckStatus(status) || !boundedText(observation, 500) || !observation.trim()) return;
+  const aspects = new Map<BaselineAspect, BaselineAssessment['aspects'][number]>();
+  for (const item of value.aspects) {
+    if (!record(item)) return;
+    const aspect = ILLUSTRATION_BASELINE_ASPECTS.find(aspect => aspect === item.aspect);
+    if (!aspect || aspects.has(aspect) || (!isCheckStatus(item.status) && item.status !== 'not_applicable')
+      || !boundedText(item.observation, 500) || !item.observation.trim()) return;
+    aspects.set(aspect, { aspect, status: item.status, observation: item.observation.trim() });
+  }
+  return { change: { status, observation: observation.trim() }, aspects: [...aspects.values()] };
+}
+
 export function readIllustrationReview(result: unknown, checklist: IllustrationCheck[], mode: IllustrationCheckMode = 'ordinary'): IllustrationReview {
   if (!record(result) || !Array.isArray(result.checks) || result.checks.length !== checklist.length) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   const checks = result.checks.map((item: unknown, index): CheckResult => {
     if (!record(item) || item.id !== checklist[index].id || !boundedText(item.observation, 500) || !item.observation.trim()
-      || (item.status !== 'pass' && item.status !== 'fix' && item.status !== 'uncertain')
+      || !isCheckStatus(item.status)
       || (mode !== 'ordinary' && item.dimension !== checklist[index].dimension)) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
     return { id: checklist[index].id, status: item.status, observation: item.observation,
       ...(mode !== 'ordinary' && { dimension: checklist[index].dimension }) };
@@ -205,8 +258,9 @@ export function readIllustrationReview(result: unknown, checklist: IllustrationC
     && !unverifiedRequiredStructure ? result.adoptableScene.trim() : '';
   const editRect = mode === 'continuity' ? readIllustrationEditRect(result.editRect) : undefined;
   const comparison = readIllustrationComparison(result.comparison);
+  const baselineAssessment = readIllustrationBaselineAssessment(result.baselineAssessment);
   return { checks, repairPrompt, revisedScene, ...(adoptableScene && { adoptableScene }), ...(editRect && { editRect }),
-    ...(comparison && { comparison }) };
+    ...(comparison && { comparison }), ...(baselineAssessment && { baselineAssessment }) };
 }
 
 export async function planIllustrationContinuity(request: ReviewRequest, referenceImages?: string[]): Promise<IllustrationPlan & { scene: string }> {
@@ -219,9 +273,16 @@ export async function planIllustrationContinuity(request: ReviewRequest, referen
   }
   const baselinePassedIds = readBaselinePassedIds(plan.baselinePassedIds, checklist);
   const editRect = readIllustrationEditRect(plan.editRect);
+  const localEdits = plan.localEdits == null ? undefined : readIllustrationLocalEdits(plan.localEdits);
+  const editStrategy = plan.editStrategy ?? undefined;
   if (plan.editRect != null && !editRect) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+  if (editStrategy !== undefined && editStrategy !== 'local' && editStrategy !== 'full' && editStrategy !== 'hold'
+      || localEdits && (editRect || editStrategy !== 'local')
+      || editStrategy === 'local' && (!(editRect || localEdits) || !(request.draftImage || request.originalImage))
+      || (editStrategy === 'full' || editStrategy === 'hold') && editRect) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   const supersededLocks = readSupersededIllustrationLocks(result, checklist, request);
-  return { checklist, scene: plan.scene, baselinePassedIds, editRect, ...(supersededLocks.length && { supersededLocks }) };
+  return { checklist, scene: plan.scene, baselinePassedIds, editRect, ...(editStrategy && { editStrategy }), ...(localEdits && { localEdits }),
+    ...(supersededLocks.length && { supersededLocks }) };
 }
 
 export async function reviewIllustrationContinuity(request: ReviewRequest, checklist: IllustrationCheck[], candidateImage: string,
@@ -249,8 +310,58 @@ export function confirmedSupersededLocks(progress?: RefinementProgress) {
   });
 }
 
+function baselineHold(checklist: IllustrationCheck[], review: IllustrationReview, needsComparison: boolean): IllustrationBaselineHold | undefined {
+  const assessment = readIllustrationBaselineAssessment(review.baselineAssessment);
+  const comparison = readIllustrationComparison(review.comparison);
+  if (!assessment || !checklist.length || review.checks.length !== checklist.length
+    || (needsComparison && !comparison)
+    || checklist.some((check, index) => review.checks[index]?.id !== check.id || !isCheckStatus(review.checks[index].status))) {
+    return { reason: 'missing' };
+  }
+  const uncertainAspect = assessment.aspects.find(item => item.status === 'uncertain');
+  if (uncertainAspect) return { reason: 'uncertain', aspect: uncertainAspect.aspect };
+  if (assessment.change.status === 'uncertain' || comparison?.verdict === 'uncertain'
+    || checklist.some((check, index) => check.required && review.checks[index].status === 'uncertain')) return { reason: 'uncertain' };
+  if (comparison?.verdict === 'worse') return { reason: 'comparison' };
+  if (assessment.change.status === 'fix') return { reason: 'change' };
+  const failedAspect = assessment.aspects.find(item => item.status === 'fix');
+  if (failedAspect) return { reason: 'aspect', aspect: failedAspect.aspect };
+  if (checklist.some((check, index) => check.required && review.checks[index].status === 'fix')) return { reason: 'requirement' };
+}
+
+function splitComparisonHold(review: IllustrationReview): IllustrationBaselineHold | undefined {
+  const verdict = readIllustrationComparison(review.comparison)?.verdict;
+  if (verdict !== 'similar') return { reason: verdict === 'worse' ? 'comparison' : verdict === 'uncertain' ? 'uncertain' : 'missing' };
+}
+
+export function hasPassedIllustrationBaseline(progress: RefinementProgress | undefined, candidate: string) {
+  const best = progress?.best;
+  return Boolean(progress?.phase === 'finished' && progress.reason === 'passed' && progress.checklist?.length
+    && best?.candidate === candidate && best.review && !baselineHold(progress.checklist, best.review, best.attempt > 1)
+    && (!(progress.editScope === 'split' || best.editRects) || !splitComparisonHold(best.review)));
+}
+
+export function acceptedBaselineRequestQuotes(progress: RefinementProgress | undefined, candidate: string,
+  input: Pick<IllustrationReviewBasis, 'explicitUserInstructions' | 'explicitUserClarification'>) {
+  if (!progress?.checklist || !hasPassedIllustrationBaseline(progress, candidate)) return [];
+  const evidence = [input.explicitUserInstructions, input.explicitUserClarification];
+  const requestChecks = progress.checklist.filter(check => check.source === 'request' && check.quote);
+  const verifiedChange = (check: IllustrationCheck) => check.intent === 'change' && !progress.baselinePassedIds?.includes(check.id)
+    && progress.best?.review?.checks.find(result => result.id === check.id)?.status === 'pass';
+  const quotes = requestChecks.flatMap(check => {
+    const quote = check.quote;
+    if (!check.required || !verifiedChange(check) || !quote || !isIllustrationLockedRequirements([quote])
+      || requestChecks.some(other => other !== check && other.quote && quote.includes(other.quote)
+        && (quote !== other.quote || !verifiedChange(other)))) return [];
+    const source = evidence.findIndex(text => text?.includes(quote));
+    return source < 0 ? [] : [{ quote: quote.trim(), source, position: evidence[source]!.indexOf(quote) }];
+  });
+  quotes.sort((left, right) => left.source - right.source || left.position - right.position);
+  return [...new Set(quotes.map(entry => entry.quote))].slice(-MAX_ILLUSTRATION_BASELINE_CHANGES);
+}
+
 function passed(checklist: IllustrationCheck[], review: IllustrationReview) {
-  return checklist.filter((check, index) => check.required && review.checks[index].status === 'pass');
+  return checklist.filter((check, index) => check.required && review.checks[index]?.status === 'pass');
 }
 
 function fitText(text: string, limit: number): string {
@@ -282,15 +393,16 @@ function nextRepair(checklist: IllustrationCheck[], review: IllustrationReview, 
   return { ...(candidateImage && { candidateImage }), feedback, ...(scene.trim() && { scene }) };
 }
 
-export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw, review, publish, stopped, continuityInstructions }: {
+export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw, review, publish, stopped, continuityInstructions, pinnedBaseline }: {
   maxAttempts: number;
   scene: string;
   plan: () => Promise<IllustrationCheck[] | IllustrationPlan>;
-  draw: (repair: IllustrationRepair | undefined, scope: { scene: string; editRect?: RegionRect }) => Promise<IllustrationVariant>;
+  draw: (repair: IllustrationRepair | undefined, scope: { scene: string; editRect?: RegionRect; localEdits?: IllustrationLocalEdit[] }) => Promise<IllustrationVariant>;
   review: (checklist: IllustrationCheck[], candidateFile: string, comparisonFile?: string) => Promise<IllustrationReview>;
   publish: (value: RefinementProgress) => void;
   stopped: () => StopReason | undefined;
   continuityInstructions?: string;
+  pinnedBaseline?: boolean;
 }): Promise<{ progress: RefinementProgress; error?: unknown }> {
   let progress: RefinementProgress = { phase: 'planning', attempt: 0, attempts: [] };
   const update = (patch: Partial<RefinementProgress>) => {
@@ -306,29 +418,77 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
     update({ phase: 'planning' });
     const prepared = await plan();
     assertRunning();
-    const { checklist, baselinePassedIds = [], supersededLocks, scene: planScene = scene, editRect: initialRect } =
+    const { checklist, baselinePassedIds = [], supersededLocks, scene: planScene = scene, editRect: initialRect, editStrategy, localEdits } =
       Array.isArray(prepared) ? { checklist: prepared } : prepared;
+    progress = { ...progress, checklist, ...(baselinePassedIds.length && { baselinePassedIds }), ...(supersededLocks?.length && { supersededLocks }),
+      ...(editStrategy === 'hold' && { editScope: 'hold' }) };
+    if (editStrategy === 'hold') return finish('blocked');
     const baseline = checklist.filter(check => baselinePassedIds.includes(check.id));
     const goal = checklist.filter(item => item.required).length;
     const feedback = continuityInstructions?.trim() ? [continuityInstructions.trim()] : [];
     let editRect = initialRect;
     let repair: IllustrationRepair | undefined;
+    const verifiedPinnedChecks = new Set(baseline);
     const limit = Math.min(maxAttempts, MAX_ILLUSTRATION_ATTEMPTS);
     for (let attempt = 1; attempt <= limit; attempt++) {
-      update({ phase: 'drawing', attempt, checklist, ...(supersededLocks?.length && { supersededLocks }),
-        ...(continuityInstructions !== undefined && { editScope: editRect ? 'local' : 'full' }) });
-      const variant: ReviewedVariant = { ...await draw(repair, { scene: planScene, editRect }), attempt };
+      update({ phase: 'drawing', attempt,
+        ...(continuityInstructions !== undefined && { editScope: localEdits ? 'split' : editRect ? 'local' : 'full' }) });
+      const variant: ReviewedVariant = { ...await draw(repair, { scene: planScene, editRect, ...(localEdits && { localEdits }) }), attempt };
       update({ phase: 'reviewing', attempts: [...(progress.attempts ?? []), { ...variant, status: 'reviewing' }] });
       assertRunning();
       const prior = progress.best ?? progress.preferred;
       const comparisonFile = prior?.candidate === variant.candidate ? undefined : prior?.candidate;
       const { comparison, ...reviewDetails } = await review(checklist, variant.candidate, comparisonFile);
       assertRunning();
-      const visual = comparisonFile ? comparison : undefined;
+      const visual = comparisonFile || localEdits ? comparison : undefined;
       const result = { ...reviewDetails, ...(visual && { comparison: visual }) };
       const reviewed = { ...variant, review: result };
       const accepted = passed(checklist, result);
-      const protectedChecks = progress.best?.review ? passed(checklist, progress.best.review) : baseline;
+      if (localEdits) {
+        const hold = (pinnedBaseline ? baselineHold(checklist, result, true) : undefined) ?? splitComparisonHold(result);
+        const verified = goal > 0 && accepted.length === goal && !hold;
+        const incomplete = !goal || hold?.reason === 'uncertain' || hold?.reason === 'missing'
+          || checklist.some((check, index) => check.required && result.checks[index].status === 'uncertain');
+        const regressed = checklist.flatMap((check, index) => baseline.includes(check) && result.checks[index].status === 'fix' ? [check.requirement] : []);
+        const decision = verified ? 'eligible' : incomplete ? 'unconfirmed' : regressed.length ? 'regressed' : pinnedBaseline ? 'baseline-failed' : 'not-better';
+        update({ best: verified ? reviewed : undefined, preferred: verified ? undefined : reviewed, ...(pinnedBaseline && { baselineHold: hold }),
+          latest: { attempt, checks: result.checks, regressed }, attempts: [{ ...reviewed, status: 'reviewed', decision, regressed }] });
+        return finish(verified ? 'passed' : 'blocked');
+      }
+      if (pinnedBaseline) {
+        const hold = baselineHold(checklist, result, Boolean(prior));
+        const retainsVerified = [...verifiedPinnedChecks].every(check => accepted.includes(check));
+        const regressed = checklist.flatMap((check, index) => verifiedPinnedChecks.has(check) && result.checks[index]?.status === 'fix'
+          ? [check.requirement] : []);
+        const decision = !hold ? 'eligible' : hold.reason === 'uncertain' || hold.reason === 'missing' ? 'unconfirmed'
+          : regressed.length ? 'regressed' : 'baseline-failed';
+        const improvesPreview = !prior?.review || (retainsVerified && (visual?.verdict === 'better'
+          || (visual?.verdict === 'similar' && accepted.length > passed(checklist, prior.review).length)));
+        const preferred = hold && improvesPreview ? reviewed : progress.preferred;
+        update({ best: hold ? undefined : reviewed, preferred: hold ? preferred : undefined, baselineHold: hold,
+          latest: { attempt, checks: result.checks, regressed },
+          attempts: progress.attempts?.map(item => item.attempt === attempt ? { ...reviewed, status: 'reviewed', decision, regressed } : item) });
+        if (!hold) return finish('passed');
+        if (hold.reason === 'missing' || hold.reason === 'uncertain') return finish('blocked');
+        if (attempt === limit) return finish('limit');
+        accepted.forEach(check => verifiedPinnedChecks.add(check));
+        const assessment = result.baselineAssessment!;
+        const differences = [
+          ...(assessment.change.status === 'fix' ? [`Requested change: ${assessment.change.observation}`] : []),
+          ...assessment.aspects.flatMap(item => item.status === 'fix' ? [`Preserve ${item.aspect}: ${item.observation}`] : []),
+          ...checklist.flatMap((check, index) => check.required && result.checks[index].status === 'fix'
+            ? [`${repairRequirement(check)}: ${result.checks[index].observation}`] : []),
+          ...(visual?.verdict === 'worse' ? [`Avoid the visual regression: ${visual.reason}`] : []),
+        ];
+        // Use verified differences as repair instructions, and keep the existing artwork as the pixel source.
+        const repairPrompt = differences.join('\n');
+        repair = nextRepair(checklist, { ...result, repairPrompt }, [...verifiedPinnedChecks], planScene, undefined, feedback);
+        if (!repair) return finish('blocked');
+        feedback.push(repairPrompt);
+        continue;
+      }
+      const protectedChecks = progress.best?.review ? passed(checklist, progress.best.review)
+        : [...new Set([...baseline, ...(prior?.review ? passed(checklist, prior.review).filter(check => check.source === 'request') : [])])];
       const regressions = checklist.flatMap((check, index) => protectedChecks.includes(check) && result.checks[index].status === 'fix'
         ? [{ check, observation: result.checks[index].observation }] : []);
       const regressed = regressions.map(({ check }) => check.requirement);
@@ -352,7 +512,7 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
       const repairFrom = best?.review ?? result;
       if (!regressed.length && !needsRepair(repairFrom)) return finish('blocked');
       if (attempt === limit) return finish('limit');
-      if (eligible && result.editRect && withinEditRect(result.editRect, initialRect)) editRect = result.editRect;
+      if (editStrategy !== 'full' && eligible && result.editRect && withinEditRect(result.editRect, initialRect)) editRect = result.editRect;
       const repairChecks = best?.review ? passed(checklist, best.review) : baseline;
       const repairedScene = continuityInstructions === undefined ? repairFrom.revisedScene ?? best?.generationScene ?? planScene : planScene;
       if (regressions.length) {
@@ -367,6 +527,7 @@ export async function runIllustrationRefinement({ maxAttempts, scene, plan, draw
     return finish('limit');
   } catch (error) {
     const reason = stopped();
+    if (!reason && pinnedBaseline) progress = { ...progress, baselineHold: { reason: 'missing' } };
     return reason ? finish(reason) : { ...finish('error'), error };
   }
 }

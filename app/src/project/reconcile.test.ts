@@ -4,7 +4,7 @@ import { createProjectLanguage } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
 import { nextProjectRevision, reconcileExternalProject } from './reconcile';
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionText, setPageLayout } from './pageComposition';
-import { withIllustrationContinuity } from './storyboard';
+import { withIllustrationBaseline, withIllustrationContinuity } from './storyboard';
 
 const base = migrateProjectState({
   schema_version: PROJECT_SCHEMA_VERSION, project_name: 'Book', last_modified: '2026-12-15T00:00:00.000Z',
@@ -153,6 +153,31 @@ describe('external changes during a local debounce', () => {
     const moved = { ...reopened, ...adoptPageRegionArtwork(reopened, first, 'image-1', 'replacement.png') };
     expect(moved.storyboard?.illustration_continuity?.[first]).toBeUndefined();
     expect(moved.storyboard?.illustration_continuity?.[second]['@page'].image).toBe('b.png');
+  });
+
+  it('keeps a pin when an independent native edit materializes its original frame', () => {
+    const page = base.storyboard!.page_ids[1];
+    const reference = `style-ref-${'a'.repeat(64)}.png`;
+    const start = withIllustrationBaseline(base, page, undefined, { reference });
+    const local = withIllustrationBaseline(start, page, undefined, { reference, accepted_restyle: true });
+    const external = { ...start, ...setPageLayout(start, page, 'columns') };
+    const { state, conflict } = reconcileExternalProject(start, local, external);
+    expect(conflict).toBe(false);
+    expect(state.storyboard?.illustration_baselines).toEqual({ [page]: { 'image-1': { reference, accepted_restyle: true } } });
+  });
+
+  it('keeps a replacement pin free of clauses from a concurrently adopted result on the old pin', () => {
+    const page = base.storyboard!.page_ids[1];
+    const original = `style-ref-${'a'.repeat(64)}.png`;
+    const reference = `style-ref-${'b'.repeat(64)}.png`;
+    const start = withIllustrationBaseline(base, page, undefined, { reference: original });
+    const local = withIllustrationBaseline(start, page, undefined, { reference });
+    const external = withIllustrationBaseline(start, page, undefined, {
+      reference: original, accepted_changes: ['Use linocut ink.'], accepted_restyle: true,
+    });
+    const { state, conflict } = reconcileExternalProject(start, local, external);
+    expect(conflict).toBe(true);
+    expect(state.storyboard?.illustration_baselines).toEqual({ [page]: { '@page': { reference } } });
   });
 
   it('advances the revision when edits share a clock tick or a previous revision is ahead', () => {

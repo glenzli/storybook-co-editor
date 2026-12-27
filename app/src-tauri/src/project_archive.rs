@@ -187,8 +187,32 @@ pub fn write(
         legacy_trash_compatibility(workspace_dir, &manifest, &state, &retained)?;
     let normalized_trash =
         serde_json::to_value(&state.trashed_images).map_err(|error| error.to_string())?;
-    let archived_manifest = if manifest["trashed_images"] != normalized_trash {
+    let mut manifest_changed = manifest["trashed_images"] != normalized_trash;
+    if manifest_changed {
         manifest["trashed_images"] = normalized_trash;
+    }
+    let baselines = state
+        .storyboard
+        .as_ref()
+        .map(|board| &board.illustration_baselines)
+        .filter(|baselines| !baselines.is_empty());
+    if let Some(stored_board) = manifest
+        .get_mut("storyboard")
+        .and_then(Value::as_object_mut)
+    {
+        match baselines {
+            Some(baselines) => {
+                let normalized =
+                    serde_json::to_value(baselines).map_err(|error| error.to_string())?;
+                if stored_board.get("illustration_baselines") != Some(&normalized) {
+                    stored_board.insert("illustration_baselines".into(), normalized);
+                    manifest_changed = true;
+                }
+            }
+            None => manifest_changed |= stored_board.remove("illustration_baselines").is_some(),
+        }
+    }
+    let archived_manifest = if manifest_changed {
         serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?
     } else {
         raw
@@ -207,6 +231,18 @@ pub fn write(
         }
     }
     let mut references = HashSet::new();
+    if let Some(baselines) = baselines {
+        for baseline in baselines.values().flat_map(|page| page.values()) {
+            let filename = baseline.reference.as_str();
+            if references.insert(filename) {
+                storyboard_assets::verify_reference_digest(
+                    workspace_dir,
+                    filename,
+                    "STORYBOARD_REFERENCE_INVALID",
+                )?;
+            }
+        }
+    }
     if let Some(storyboard) = state.storyboard.as_ref().or(storyboard) {
         storyboard_assets::validate_characters(&storyboard.characters)?;
         if let Some(sample) = storyboard.preset_style_sample.as_deref() {
@@ -446,6 +482,86 @@ mod tests {
             "STYLE_PROFILE_HASH_MISMATCH"
         );
         assert!(!damaged.exists());
+    }
+
+    #[test]
+    fn illustration_baseline_archive_keeps_exact_bytes_after_original_trash_expiry_and_save_as() {
+        use crate::local_image_import::prepare_clipboard;
+        use crate::project_model::{ProjectState, LEGACY_ILLUSTRATION_SLOT};
+        use crate::project_storage::PROJECT_STATE_FILENAME;
+        use crate::storyboard_assets::{persist_reference, reference_path};
+        use serde_json::{json, Value};
+
+        let root = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = root.path().join("workspace");
+        let reopened = root.path().join("reopened");
+        let copy = root.path().join("saved-as");
+        fs::create_dir(&workspace).unwrap();
+        let pinned = prepare_clipboard(1, 1, &[10, 42, 84, 255]).unwrap();
+        let pinned_bytes = pinned.bytes.clone();
+        let reference = persist_reference(&workspace, pinned).unwrap();
+        let staged_only = persist_reference(
+            &workspace,
+            prepare_clipboard(1, 1, &[20, 1, 0, 255]).unwrap(),
+        )
+        .unwrap();
+        let retired = persist_reference(
+            &workspace,
+            prepare_clipboard(1, 1, &[30, 2, 0, 255]).unwrap(),
+        )
+        .unwrap();
+        fs::write(workspace.join("pinned-original.png"), &pinned_bytes).unwrap();
+        fs::write(workspace.join("current.png"), &pinned_bytes).unwrap();
+        let mut state = ProjectState::default();
+        state.visible_images = vec!["current.png".into()];
+        state.trashed_images = std::iter::once("pinned-original.png".to_owned())
+            .chain((0..30).map(|i| format!("old-{i}.png")))
+            .collect();
+        let mut manifest = serde_json::to_value(state).unwrap();
+        manifest["storyboard"] = json!({
+            "page_ids": ["cover"],
+            "illustration_baselines": {
+                "cover": { "@page": {"reference": reference, "accepted_changes": ["Keep the door green."], "accepted_restyle": true } },
+                "removed": { "@page": {"reference": retired } }
+            }
+        });
+        fs::write(
+            workspace.join(PROJECT_STATE_FILENAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let archive = root.path().join("project.scproj");
+        write(&workspace, archive.to_str().unwrap(), None, |_, _| {}).unwrap();
+        extract(archive.to_str().unwrap(), &reopened).unwrap();
+        let archive_copy = root.path().join("second-name.scproj");
+        write(&reopened, archive_copy.to_str().unwrap(), None, |_, _| {}).unwrap();
+        extract(archive_copy.to_str().unwrap(), &copy).unwrap();
+
+        let archived = fs::read(copy.join(PROJECT_STATE_FILENAME)).unwrap();
+        let actual: Value = serde_json::from_slice(&archived).unwrap();
+        assert!(actual["storyboard"]["illustration_baselines"]
+            .get("removed")
+            .is_none());
+        assert!(actual["storyboard"]["illustration_baselines"]["cover"]
+            .get(LEGACY_ILLUSTRATION_SLOT)
+            .is_some());
+        let opened = crate::project_storage::load_state(&copy).unwrap();
+        let board = opened.storyboard.unwrap();
+        let pin = board.illustration_baseline("cover", None).unwrap();
+        assert_eq!(pin.reference, reference);
+        assert_eq!(pin.accepted_changes, ["Keep the door green."]);
+        assert!(pin.accepted_restyle);
+        assert!(board.effective_style_references().is_empty());
+        assert!(!copy.join("pinned-original.png").exists());
+        let path = reference_path(&copy, &reference).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), pinned_bytes);
+        assert!(reference_path(&copy, &staged_only).is_err());
+        assert!(reference_path(&copy, &retired).is_err());
+
+        fs::write(path, b"corrupted pin").unwrap();
+        let damaged_path = root.path().join("damaged.scproj");
+        assert!(write(&copy, damaged_path.to_str().unwrap(), None, |_, _| {}).is_err());
+        assert!(!damaged_path.exists());
     }
 
     #[test]

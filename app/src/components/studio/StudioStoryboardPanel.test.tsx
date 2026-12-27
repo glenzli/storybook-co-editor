@@ -33,7 +33,9 @@ describe('selected-page inspector identity', () => {
     ]).state;
     const context = buildStudioContext({ workspace_id: 'book', state: project }, 'en-US', pageId);
     const page = context.pages[1];
-    const queue = { notice: '' } as ReturnType<typeof useIllustrationQueue>;
+    type Queue = ReturnType<typeof useIllustrationQueue>;
+    const baselineFor: Queue['baselineFor'] = () => undefined;
+    const queue = { notice: '', baselineFor, baselinePending: () => false } as unknown as Queue;
     const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
       selectPage={vi.fn()} save={vi.fn()} saveRegion={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>
       {page.regions?.filter(region => region.kind === 'image').map(region => <PageIllustrations

@@ -1,11 +1,11 @@
-use crate::codex_image_edit::valid_image_filename;
+use crate::codex_image_edit::{read_storyboard_candidate_bytes, valid_image_filename};
 use crate::local_image_import::{
     prepare_clipboard, prepare_file, prepare_image, PreparedImage, MAX_FILE_BYTES,
 };
 use crate::project_manager::ProjectManager;
 use crate::project_model::{has_story_title, ProjectState, StoryboardCharacter};
 use crate::storyboard_jobs::valid_id;
-use crate::{project_operations, project_storage};
+use crate::{local_server, project_operations, project_storage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
@@ -274,6 +274,14 @@ pub(crate) fn reference_path(workspace: &Path, filename: &str) -> Result<PathBuf
 }
 
 pub(crate) fn verify_preset_sample(workspace: &Path, filename: &str) -> Result<(), String> {
+    verify_reference_digest(workspace, filename, "STYLE_PROFILE_HASH_MISMATCH")
+}
+
+pub(crate) fn verify_reference_digest(
+    workspace: &Path,
+    filename: &str,
+    mismatch_error: &str,
+) -> Result<(), String> {
     let path = reference_path(workspace, filename)?;
     // `reference_path` already validates the name's digest and extension fields.
     let expected = filename
@@ -284,7 +292,7 @@ pub(crate) fn verify_preset_sample(workspace: &Path, filename: &str) -> Result<(
     let file = File::open(path).map_err(|_| "STORYBOARD_REFERENCE_MISSING")?;
     let bytes = read_bounded(file, MAX_FILE_BYTES, "STORYBOARD_REFERENCE_INVALID")?;
     if format!("{:x}", Sha256::digest(bytes)) != expected {
-        return Err("STYLE_PROFILE_HASH_MISMATCH".into());
+        return Err(mismatch_error.into());
     }
     Ok(())
 }
@@ -563,6 +571,48 @@ pub(crate) fn persist_reference_with_status(
     Ok((filename, true))
 }
 
+fn pin_illustration_baseline(
+    workspace: &Path,
+    filename: &str,
+    generated: bool,
+) -> Result<String, String> {
+    if !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir())
+        || !workspace.parent().is_some_and(|parent| {
+            fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+        })
+    {
+        return Err("STORYBOARD_REFERENCE_INVALID".into());
+    }
+    let bytes = if generated {
+        read_storyboard_candidate_bytes(workspace, filename)?
+    } else {
+        let file = local_server::open_project_artwork(workspace, filename, true)
+            .ok_or("STORYBOARD_REFERENCE_MISSING")?;
+        read_bounded(file, MAX_FILE_BYTES, "STORYBOARD_REFERENCE_INVALID")?
+    };
+    persist_reference(workspace, prepare_image(bytes)?)
+}
+
+#[tauri::command]
+pub async fn storyboard_pin_illustration_baseline(
+    app: AppHandle,
+    workspace_id: String,
+    filename: String,
+    generated: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<ProjectManager>();
+        let _guard = manager
+            .operation_lock
+            .lock()
+            .map_err(|_| "PROJECT_LOCK_POISONED")?;
+        let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
+        pin_illustration_baseline(&workspace, &filename, generated)
+    })
+    .await
+    .map_err(|_| "STORYBOARD_REFERENCE_WRITE_FAILED".to_string())?
+}
+
 fn prepare_data_url(url: &str) -> Result<PreparedImage, String> {
     let (mime, data) = url
         .split_once(";base64,")
@@ -628,6 +678,77 @@ pub async fn storyboard_import_reference(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn illustration_baseline_staging_reads_only_its_workspace_source_and_preserves_image_bytes() {
+        let root = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let workspace = root.path();
+        let adopted = prepare_clipboard(1, 1, &[64, 110, 170, 255]).unwrap().bytes;
+        let candidate = prepare_clipboard(1, 1, &[255, 50, 10, 255]).unwrap().bytes;
+        let name = format!("codex-{:x}.png", Sha256::digest(&candidate));
+        let candidate_dir = workspace.join("codex-candidates");
+        fs::create_dir(&candidate_dir).unwrap();
+        fs::write(candidate_dir.join(&name), &candidate).unwrap();
+        assert!(pin_illustration_baseline(workspace, &name, false).is_err());
+        fs::write(workspace.join(&name), &adopted).unwrap();
+
+        let candidate_pin = pin_illustration_baseline(workspace, &name, true).unwrap();
+        let adopted_pin = pin_illustration_baseline(workspace, &name, false).unwrap();
+        assert_ne!(candidate_pin, adopted_pin);
+        assert_eq!(
+            fs::read(reference_path(workspace, &candidate_pin).unwrap()).unwrap(),
+            candidate
+        );
+        assert_eq!(
+            fs::read(reference_path(workspace, &adopted_pin).unwrap()).unwrap(),
+            adopted
+        );
+        assert_eq!(
+            pin_illustration_baseline(workspace, &name, false).unwrap(),
+            adopted_pin
+        );
+        assert!(!workspace
+            .join(project_storage::PROJECT_STATE_FILENAME)
+            .exists());
+
+        fs::write(candidate_dir.join(&name), &adopted).unwrap();
+        assert!(pin_illustration_baseline(workspace, &name, true).is_err());
+        assert!(
+            pin_illustration_baseline(workspace, &format!("codex-candidates/{name}"), false)
+                .is_err()
+        );
+        assert!(pin_illustration_baseline(
+            workspace,
+            workspace.join(&name).to_str().unwrap(),
+            false
+        )
+        .is_err());
+        fs::write(workspace.join("invalid.png"), b"no image").unwrap();
+        assert!(pin_illustration_baseline(workspace, "invalid.png", false).is_err());
+
+        let trash = workspace.join("trash");
+        fs::create_dir(&trash).unwrap();
+        fs::write(trash.join("past.png"), &adopted).unwrap();
+        assert!(pin_illustration_baseline(workspace, "past.png", false).is_err());
+        project_storage::save_state(
+            workspace,
+            &ProjectState {
+                trashed_images: vec!["past.png".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pin_illustration_baseline(workspace, "past.png", false).unwrap(),
+            adopted_pin
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(trash.join("past.png"), workspace.join("linked.png"))
+                .unwrap();
+            assert!(pin_illustration_baseline(workspace, "linked.png", false).is_err());
+        }
+    }
 
     #[test]
     fn collecting_style_references_only_resolves_real_body_art_in_the_captured_revision() {

@@ -10,7 +10,7 @@ import {
 import { canSetStoryPageBlank, clearPageArtwork, deletePage, insertBlankPage, movePage, pageHasArtwork, setStoryPageBlank } from '../editor/pageCollection';
 import { ProjectHistory, sameProjectContent } from './history';
 import { parseStoryScript } from '../story/script';
-import { getStoryboard } from './storyboard';
+import { getIllustrationBaseline, getStoryboard, MAX_ILLUSTRATION_BASELINE_CHANGES, withIllustrationBaseline } from './storyboard';
 
 function book(): ProjectState {
   return migrateProjectState({
@@ -28,6 +28,57 @@ function book(): ProjectState {
     page_settings: { '2': { print_only: true } },
   });
 }
+
+describe('persistent illustration baselines', () => {
+  const reference = `style-ref-${'a'.repeat(64)}.png`;
+  const secondReference = `style-ref-${'b'.repeat(64)}.png`;
+
+  it('keeps the baseline through artwork adoption, clear, and a page move, then prunes a retired frame', () => {
+    let state = withIllustrationBaseline(book(), 'first', undefined, { reference });
+    state = { ...state, ...clearPageArtwork(state, 2) };
+    expect(getIllustrationBaseline(getStoryboard(state), 'first')).toEqual({ reference });
+    state = { ...state, ...setPageLayout(state, 'first', 'columns') };
+    state = withIllustrationBaseline(state, 'first', 'image-2', { reference: secondReference });
+    state = { ...state, ...adoptPageRegionArtwork(state, 'first', 'image-1', 'adopted.png') };
+    state = { ...state, ...applyPageRegionEdits(state, 'first', 'en-US', [
+      { id: 'image-1', kind: 'image', action: 'update', clear_artwork: true },
+    ]) };
+    state = { ...state, ...movePage(state, 2, 3) };
+    const reopened = migrateProjectState(JSON.parse(JSON.stringify(state)));
+    expect(reopened.storyboard?.illustration_baselines).toEqual({ first: {
+      'image-1': { reference }, 'image-2': { reference: secondReference },
+    } });
+    expect(getStoryboard(reopened).references).toEqual([]);
+    expect(getIllustrationBaseline(getStoryboard(reopened), 'last', 'image-1')).toBeUndefined();
+    const collapsed = { ...reopened, ...setPageLayout(reopened, 'first', 'single', 'image-2') };
+    expect(collapsed.storyboard?.illustration_baselines).toEqual({ first: { 'image-2': { reference: secondReference } } });
+    expect(withIllustrationBaseline(collapsed, 'first', 'image-1', { reference })).toBe(collapsed);
+    const removed = { ...collapsed, ...deletePage(collapsed, 3) };
+    expect(removed.storyboard?.illustration_baselines).toBeUndefined();
+  });
+
+  it('keeps only recent distinct accepted clauses for the same reference and clears them on a new pin', () => {
+    let state = book();
+    expect(getStoryboard(state).illustration_baselines).toBeUndefined();
+    expect(withIllustrationBaseline(state, 'missing', undefined, { reference })).toBe(state);
+    expect(withIllustrationBaseline(state, 'first', 'image-2', { reference })).toBe(state);
+    state = withIllustrationBaseline(state, 'first', 'image-1', { reference });
+    state = withIllustrationBaseline(state, 'first', undefined, { reference, accepted_restyle: true });
+    expect(getIllustrationBaseline(getStoryboard(state), 'first')).toEqual({ reference, accepted_restyle: true });
+    const clauses = Array.from({ length: MAX_ILLUSTRATION_BASELINE_CHANGES + 2 }, (_, i) => `Change ${i}`);
+    state = withIllustrationBaseline(state, 'first', undefined, { reference, accepted_changes: [
+      ...clauses, clauses[5], ' ', 'a\0b', 'x'.repeat(501),
+    ] });
+    state = withIllustrationBaseline(state, 'first', 'image-1', { reference });
+    expect(getIllustrationBaseline(getStoryboard(state), 'first')).toEqual({
+      reference, accepted_changes: clauses.slice(2), accepted_restyle: true,
+    });
+    state = withIllustrationBaseline(state, 'first', undefined, { reference: secondReference });
+    expect(getIllustrationBaseline(getStoryboard(state), 'first')).toEqual({ reference: secondReference });
+    state = withIllustrationBaseline(state, 'first', undefined, null);
+    expect(getStoryboard(state).illustration_baselines).toBeUndefined();
+  });
+});
 
 describe('canonical page compositions', () => {
   it('keeps the latest thirty unique unreferenced assets in deterministic page/region order', () => {

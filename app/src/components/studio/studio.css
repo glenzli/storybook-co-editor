@@ -582,6 +582,21 @@
 .studio-current-art-summary { display: grid; min-width: 0; gap: 5px; }
 .studio-current-art-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .studio-current-art-heading .studio-actions { gap: 2px; }
+.studio-baseline-reference {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 3px 5px;
+  border: 1px solid var(--studio-line);
+  border-radius: 7px;
+  font-size: 11px;
+}
+.studio-baseline-reference > figure { min-width: 0; background: var(--studio-quiet); border-radius: 5px; }
+.studio-baseline-reference img { display: block; width: 100%; height: 35px; object-fit: contain; }
+.studio-baseline-reference .studio-zoom-icon { padding: 1px; }
+.studio-baseline-reference > strong { overflow-wrap: anywhere; }
 .studio-auto-refine-control { display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--studio-muted); font-size: 11px; }
 .studio-auto-refine-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .studio-auto-refine-label > input { margin: 0; accent-color: hsl(var(--primary)); }

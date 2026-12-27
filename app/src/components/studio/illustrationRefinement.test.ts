@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { confirmedSupersededLocks, planIllustrationReview, readIllustrationReview, reviewIllustrationVariant, runIllustrationRefinement,
+import { acceptedBaselineRequestQuotes, confirmedSupersededLocks, hasPassedIllustrationBaseline, ILLUSTRATION_BASELINE_ASPECTS,
+  planIllustrationContinuity, planIllustrationReview, readIllustrationBaselineAssessment, readIllustrationReview, reviewIllustrationVariant, runIllustrationRefinement,
   type IllustrationCheck, type RefinementProgress } from './illustrationRefinement';
 
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -18,6 +19,172 @@ const request = {
   language: 'en-US', caption: 'A light in the mist.', scene: 'Lantern by the river', instructions: 'Keep the existing cat.',
   model: 'selected-model', effort: 'high', originalImage: 'approved.png', draftImage: 'draft.png', style: 'Ink on paper',
 };
+
+const passingBaseline = () => ({
+  change: { status: 'pass' as const, observation: 'The lamp is on the left.' },
+  aspects: ILLUSTRATION_BASELINE_ASPECTS.map(aspect => ({ aspect, status: aspect === 'hands' ? 'not_applicable' as const : 'pass' as const,
+    observation: aspect === 'hands' ? 'No hands in either image.' : 'Agrees with the reference.' })),
+});
+
+describe('pinned illustration review', () => {
+  it('requires all eight named aspects, an actual change verdict, and bounded evidence', () => {
+    const assessment = passingBaseline();
+    expect(readIllustrationBaselineAssessment(assessment)).toEqual(assessment);
+    for (const invalid of [
+      { ...assessment, aspects: assessment.aspects.slice(1) },
+      { ...assessment, aspects: [...assessment.aspects.slice(1), assessment.aspects[1]] },
+      { ...assessment, aspects: [...assessment.aspects.slice(1), { aspect: 'color', status: 'pass', observation: 'Unknown facet.' }] },
+      { ...assessment, change: { ...assessment.change, status: 'not_applicable' } },
+      { ...assessment, change: { ...assessment.change, observation: '🦊'.repeat(251) } },
+      { ...assessment, change: { ...assessment.change, observation: ' ' } },
+      { ...assessment, change: { ...assessment.change, observation: 'Invalid\0text' } },
+    ]) expect(readIllustrationBaselineAssessment(invalid)).toBeUndefined();
+  });
+
+  it.each(['missing', 'uncertain', 'hard-uncertain'] as const)('holds the render and sends no repair for %s evidence', async kind => {
+    const assessment = passingBaseline();
+    const details = { ...review('pass', 'fix', 'Move the lamp.'), ...(kind !== 'missing' && { baselineAssessment: assessment }) };
+    if (kind === 'uncertain') Object.assign(assessment.aspects[3], { status: 'uncertain', observation: 'The fingers are indistinct.' });
+    if (kind === 'hard-uncertain') Object.assign(details.checks[0], { status: 'uncertain' });
+    const draw = vi.fn().mockResolvedValue({ candidate: 'held.png' });
+    const { progress } = await runIllustrationRefinement({ pinnedBaseline: true, maxAttempts: 3, scene: 'Pinned scene',
+      plan: async () => checklist, draw, review: async () => readIllustrationReview(details, checklist), publish: vi.fn(), stopped: () => undefined });
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(progress).toMatchObject({ reason: 'blocked', baselineHold: { reason: kind === 'missing' ? 'missing' : 'uncertain' },
+      attempts: [{ candidate: 'held.png', status: 'reviewed', decision: 'unconfirmed' }] });
+    expect(hasPassedIllustrationBaseline(progress, 'held.png')).toBe(false);
+  });
+
+  it.each([undefined, 'uncertain', 'worse', 'similar'] as const)('uses earlier pixels for comparison and gates later adoption on %s', async verdict => {
+    const assessment = passingBaseline();
+    const first = { ...review('pass', 'fix', 'Move the lamp.'), baselineAssessment: assessment };
+    const second = { ...review('pass', 'pass'), baselineAssessment: assessment,
+      ...(verdict && { comparison: { verdict, reason: 'Compared the lighting and silhouette.' } }) };
+    const draw = vi.fn().mockResolvedValueOnce({ candidate: 'earlier.png' }).mockResolvedValueOnce({ candidate: 'later.png' });
+    const verify = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const { progress } = await runIllustrationRefinement({ pinnedBaseline: true, maxAttempts: 2, scene: 'Pinned scene',
+      plan: async () => checklist, draw, review: verify, publish: vi.fn(), stopped: () => undefined });
+    expect(verify.mock.calls.map(([, , comparison]) => comparison)).toEqual([undefined, 'earlier.png']);
+    const repair = draw.mock.calls[1][0];
+    expect(repair.candidateImage).toBeUndefined();
+    expect(repair.feedback).toContain(checklist[0].requirement);
+    expect(repair.feedback).toContain(checklist[1].requirement);
+    expect(progress.attempts).toHaveLength(2);
+    expect(hasPassedIllustrationBaseline(progress, 'later.png')).toBe(verdict === 'similar');
+    if (verdict === 'similar') expect(progress.best?.candidate).toBe('later.png');
+    else {
+      expect(progress.best).toBeUndefined();
+      expect(progress.preferred?.candidate).toBe('earlier.png');
+      expect(progress.baselineHold?.reason).toBe(verdict === 'worse' ? 'comparison' : verdict ?? 'missing');
+    }
+  });
+
+  it('keeps only confirmed narrow changes grounded in the captured request or clarification', async () => {
+    const extra = 'Tie the ribbon.';
+    const unchanged = 'The scarf stays striped.';
+    const checks: IllustrationCheck[] = [
+      { id: 'check-1', required: true, source: 'request', quote: 'Move the lamp.', intent: 'change', requirement: 'Lamp on the left' },
+      { id: 'check-2', required: true, source: 'request', quote: 'Use amber glass.', intent: 'change', requirement: 'Amber glass' },
+      { id: 'check-3', required: true, source: 'request', quote: 'Model-added words.', intent: 'change', requirement: 'Additional check' },
+      { id: 'check-4', required: true, source: 'request', quote: unchanged, intent: 'preserve', requirement: 'Retained scarf' },
+      { id: 'check-5', required: false, source: 'request', quote: 'Brighter highlights.', intent: 'change', requirement: 'Optional highlights' },
+      { id: 'check-6', required: true, source: 'request', quote: extra, intent: 'change', requirement: 'Twist the ribbon' },
+      { id: 'check-7', required: true, source: 'request', quote: extra, requirement: 'Ribbon stays on the lamp' },
+      { id: 'check-8', required: true, source: 'request', quote: 'Hang the lamp low.', intent: 'change', requirement: 'Low lamp' },
+      { id: 'check-9', required: true, source: 'request', quote: `Move the lamp. ${unchanged}`, intent: 'change', requirement: 'Compound change' },
+      { id: 'check-10', required: true, source: 'inferred', quote: 'Paint the wall green.', intent: 'change', requirement: 'Green wall' },
+      { id: 'check-11', required: true, source: 'request', quote: 'Move the lamp.', intent: 'change', requirement: 'Left of the bridge' },
+    ];
+    const result = { checks: checks.map(check => ({ id: check.id, status: 'pass', observation: 'Checked on the output.' })),
+      baselineAssessment: passingBaseline() };
+    const { progress } = await runIllustrationRefinement({ pinnedBaseline: true, maxAttempts: 2, scene: 'Pinned scene',
+      plan: async () => ({ checklist: checks, baselinePassedIds: ['check-8'] }),
+      draw: async () => ({ candidate: 'approved.png' }), review: async () => readIllustrationReview(result, checks),
+      publish: vi.fn(), stopped: () => undefined });
+    const input = { explicitUserInstructions: `Move the lamp. ${unchanged} ${extra} Brighter highlights. Hang the lamp low. Paint the wall green.`,
+      explicitUserClarification: 'Use amber glass.' };
+    expect(acceptedBaselineRequestQuotes(progress, 'approved.png', input)).toEqual(['Move the lamp.', 'Use amber glass.']);
+    expect(acceptedBaselineRequestQuotes(progress, 'anything-else.png', input)).toEqual([]);
+  });
+});
+
+describe('disjoint illustration edits', () => {
+  const localEdits = [
+    { rect: { x: .125, y: .125, width: .125, height: .125 }, instruction: 'Turn the hat blue.' },
+    { rect: { x: .75, y: .75, width: .125, height: .125 }, instruction: 'Remove the satchel.' },
+  ];
+  const editRects = localEdits.map(edit => edit.rect);
+  const checks = checklist.map((check, index) => ({ ...check, dimension: 'structure' as const, source: 'request' as const,
+    quote: localEdits[index].instruction, intent: 'change' as const }));
+  const prepared = { checks, continuityPlan: { scene: request.scene, baselinePassedIds: [], editStrategy: 'local', localEdits } };
+
+  it('accepts the exact ordered patches and preserves intent only on quoted request checks', async () => {
+    transport.invoke.mockReset().mockResolvedValueOnce({ ...prepared, checks: [checks[0], { ...checks[1], source: 'scene' }] });
+    const plan = await planIllustrationContinuity(request);
+    expect(plan).toMatchObject({ editStrategy: 'local', localEdits });
+    expect(plan.checklist).toEqual([checks[0], { ...checklist[1], dimension: 'structure', source: 'scene' }]);
+  });
+
+  it('rejects ambiguous, unbounded, and overlapping scopes', async () => {
+    transport.invoke.mockReset();
+    const overlapping = [{ ...localEdits[0] }, { ...localEdits[1], rect: { ...localEdits[0].rect, x: .2 } }];
+    for (const plan of [
+      { localEdits: overlapping }, { localEdits: [localEdits[0]] }, { localEdits: [...localEdits, { ...localEdits[0], instruction: '' }] },
+      { localEdits: [localEdits[0], { ...localEdits[1], instruction: '🦊'.repeat(251) }] },
+      { localEdits: [localEdits[0], { ...localEdits[1], rect: { ...localEdits[1].rect, width: .7 } }] },
+      { localEdits: null }, { editStrategy: 'full' }, { editStrategy: 'hold' }, { editStrategy: 'sixty' }, { editRect: localEdits[0].rect },
+    ]) {
+      transport.invoke.mockResolvedValueOnce({ ...prepared, continuityPlan: { ...prepared.continuityPlan, ...plan } });
+      await expect(planIllustrationContinuity(request)).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+    }
+    transport.invoke.mockResolvedValueOnce(prepared);
+    await expect(planIllustrationContinuity({ ...request, draftImage: undefined, originalImage: undefined }))
+      .rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+  });
+
+  it('keeps the current illustration when native planning cannot locate the requested edits', async () => {
+    transport.invoke.mockReset().mockResolvedValueOnce({ ...prepared,
+      continuityPlan: { ...prepared.continuityPlan, editStrategy: 'hold', localEdits: undefined } });
+    const draw = vi.fn();
+    const verify = vi.fn();
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 3, scene: request.scene, continuityInstructions: request.instructions,
+      plan: () => planIllustrationContinuity(request), draw, review: verify, publish: vi.fn(), stopped: () => undefined });
+    expect(draw).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+    expect(progress).toMatchObject({ reason: 'blocked', attempt: 0, editScope: 'hold', attempts: [] });
+    expect(progress.best).toBeUndefined();
+  });
+
+  it.each(['pass', 'fix', 'uncertain', 'worse', 'missing'] as const)('reviews one candidate and gates eligibility on whole-image evidence of %s', async outcome => {
+    const draw = vi.fn().mockResolvedValue({ candidate: 'combined.png', editRects });
+    const comparison = outcome === 'missing' ? undefined : outcome === 'worse' ? { verdict: outcome, reason: 'The seams are conspicuous.' }
+      : { verdict: 'similar', reason: 'The inspected areas blend with the surrounding artwork.' };
+    const verify = vi.fn().mockResolvedValue({ checks: checks.map((check, index) => ({ id: check.id, dimension: check.dimension,
+      status: index === 1 && (outcome === 'fix' || outcome === 'uncertain') ? outcome : 'pass', observation: 'Examined the whole candidate.' })),
+      repairPrompt: 'Repair the missing detail.', comparison });
+    const { progress } = await runIllustrationRefinement({ maxAttempts: 4, scene: request.scene, continuityInstructions: request.instructions,
+      plan: async () => ({ checklist: checks, editStrategy: 'local', localEdits }), draw, review: verify,
+      publish: vi.fn(), stopped: () => undefined });
+    expect(draw).toHaveBeenCalledExactlyOnceWith(undefined, { scene: request.scene, editRect: undefined, localEdits });
+    expect(verify).toHaveBeenCalledExactlyOnceWith(checks, 'combined.png', undefined);
+    expect(progress).toMatchObject({ editScope: 'split', reason: outcome === 'pass' ? 'passed' : 'blocked', attempts: [{ editRects }] });
+    expect(progress.best?.candidate).toBe(outcome === 'pass' ? 'combined.png' : undefined);
+  });
+
+  it('requires native whole-image confirmation even when the pinned comparison and every checklist item passed', async () => {
+    const review = { checks: checks.map(({ id, dimension }) => ({ id, dimension, status: 'pass' as const, observation: 'Checked.' })),
+      baselineAssessment: passingBaseline() };
+    const draw = vi.fn().mockResolvedValue({ candidate: 'combined.png', editRects });
+    const { progress } = await runIllustrationRefinement({ pinnedBaseline: true, maxAttempts: 3, scene: request.scene,
+      continuityInstructions: request.instructions, plan: async () => ({ checklist: checks, editStrategy: 'local', localEdits }),
+      draw, review: async () => review, publish: vi.fn(), stopped: () => undefined });
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(progress).toMatchObject({ reason: 'blocked', baselineHold: { reason: 'missing' }, attempts: [{ decision: 'unconfirmed' }] });
+    const candidate = { candidate: 'combined.png', editRects, review, attempt: 1 };
+    const incomplete: RefinementProgress = { ...progress, reason: 'passed', best: candidate };
+    expect(hasPassedIllustrationBaseline(incomplete, candidate.candidate)).toBe(false);
+  });
+});
 
 it('sends a frozen review plan and presents the exact new image and explicit visual reference to the reviewer', async () => {
   transport.invoke.mockReset();

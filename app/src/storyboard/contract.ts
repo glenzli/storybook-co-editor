@@ -70,7 +70,8 @@ export type IllustrationRestyle = { maxAttempts: number } & (
   | { styleSource: 'attachments'; styleAttachmentFilenames: string[] }
 );
 
-type AdoptedArtwork = { pageId: string; filename: string; continuityRequirements?: string[]; supersededLocks?: string[] };
+type AdoptedArtwork = { pageId: string; filename: string; continuityRequirements?: string[]; supersededLocks?: string[];
+  baselineChanges?: { reference: string; quotes: string[]; acceptedRestyle?: true } };
 
 export type StudioAction =
   | { type: 'paginate'; cover: string; author: string; title: string | null; pages: { text: string; scene: string }[] }
@@ -87,6 +88,7 @@ export type StudioAction =
   | { type: 'materials'; source?: string; references?: string[]; characters?: StoryCharacter[]; detachPresetSample?: true }
   | (AdoptedArtwork & { type: 'artwork' })
   | (AdoptedArtwork & { type: 'regionArtwork'; regionId: string; scene?: string })
+  | { type: 'illustrationBaseline'; pageId: string; regionId?: string; reference: string | null }
   | { type: 'illustrationLocks'; pageId: string; regionId?: string; image: string; locks: string[] };
 
 export type StudioImageRegionContext = {
@@ -547,14 +549,23 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     characters: optional(isCharacterList),
     detachPresetSample: optional(value => value === true),
   },
-  artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename),
+  artwork: { pageId: required(isStoryboardPageId), filename: required(isStudioImageFilename), baselineChanges: optional(isArtworkBaselineChanges),
     continuityRequirements: optional(isIllustrationContinuityRequirements), supersededLocks: optional(isIllustrationLockedRequirements) },
   regionArtwork: { pageId: required(isStoryboardPageId), regionId: required(isStudioRegionId),
     filename: required(isStudioImageFilename), scene: optional(isStudioSceneText),
+    baselineChanges: optional(isArtworkBaselineChanges),
     continuityRequirements: optional(isIllustrationContinuityRequirements), supersededLocks: optional(isIllustrationLockedRequirements) },
+  illustrationBaseline: { pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId),
+    reference: required(value => value === null || isStoryboardReferenceFilename(value)) },
   illustrationLocks: { pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId),
     image: required(isStudioImageFilename), locks: required(isIllustrationLockedRequirements) },
 };
+
+function isArtworkBaselineChanges(value: unknown) {
+  return isRecord(value) && readFields(value, { reference: required(isStoryboardReferenceFilename),
+    quotes: required(isIllustrationLockedRequirements), acceptedRestyle: optional(value => value === true) })
+    && (value.acceptedRestyle === true || Array.isArray(value.quotes) && value.quotes.length > 0);
+}
 
 function parseActions(value: unknown, local: boolean): StudioAction[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_STUDIO_ACTIONS) {
@@ -566,7 +577,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
       throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
     }
     const { type, ...fields } = action;
-    if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork' || type === 'illustrationLocks')) {
+    if (!local && (type === 'materials' || type === 'artwork' || type === 'regionArtwork' || type === 'illustrationLocks' || type === 'illustrationBaseline')) {
       throw new Error('STUDIO_LOCAL_ACTION_ONLY');
     }
     if (!readFields(fields, actionFields[type as StudioActionType])) throw new Error(`STUDIO_INVALID_ACTION: ${index + 1}`);
@@ -584,7 +595,8 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
   if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) throw new Error('STUDIO_INVALID_BATCH');
-  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks')) {
+  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks'
+    || action.type === 'illustrationBaseline')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }
   const scriptEdits = actions.filter(action => action.type === 'editScript');

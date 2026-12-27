@@ -1,6 +1,6 @@
-import type { PageComposition, ProjectLanguage, ProjectState } from './model';
+import type { IllustrationBaseline, PageComposition, ProjectLanguage, ProjectState, Storyboard } from './model';
 import { isProjectRecord, sameProjectValue } from './history';
-import { getStoryboard } from './storyboard';
+import { getIllustrationBaseline, getStoryboard, LEGACY_ILLUSTRATION_SLOT } from './storyboard';
 import { getActiveArtworkSources, getPageComposition, getProjectAssetSources, normalizeArtworkTrash, synchronizePageCompositionSources } from './pageComposition';
 import {
   clearStoryAuthorText, clearStoryRegionText, getStoryTags, hasStoryTitle, parseStoryScript,
@@ -37,15 +37,14 @@ function alignComposition(composition: PageComposition, materialized: boolean) {
 
 type AlignedComposition = ReturnType<typeof alignComposition>;
 
-function alignProject(state: ProjectState, tracked: Set<string>) {
-  const board = getStoryboard(state);
+function alignProject(state: ProjectState, tracked: Set<string>, board: Storyboard) {
   const ids = board.page_ids;
   return {
     ...state,
     visible_images: Object.fromEntries(ids.map((id, index) => [id, state.visible_images[index]])),
     trashed_images: Object.fromEntries(state.trashed_images.map(image => [image, true])),
     last_modified: undefined,
-    storyboard: { ...board, page_ids: undefined },
+    storyboard: { ...board, page_ids: undefined, illustration_baselines: undefined },
     image_adjustments: byPageId(state.image_adjustments, ids),
     page_settings: byPageId(state.page_settings, ids),
     page_text_overrides: byPageId(state.page_text_overrides, ids),
@@ -62,6 +61,30 @@ function alignProject(state: ProjectState, tracked: Set<string>) {
 }
 
 type AlignedProject = ReturnType<typeof alignProject>;
+
+// A pin's history belongs to its reference. Merge the pair by stable slot so
+// a concurrent re-pin cannot pick up accepted changes from a different image.
+function reconcileBaselines(before: Storyboard, local: Storyboard, external: Storyboard,
+  pageIds: string[], compositions: Record<string, PageComposition>) {
+  const baselines: NonNullable<Storyboard['illustration_baselines']> = {};
+  let conflict = false;
+  if (!before.illustration_baselines && !local.illustration_baselines && !external.illustration_baselines) return { baselines, conflict };
+  for (const pageId of pageIds) {
+    const targets: Record<string, IllustrationBaseline> = {};
+    const regionIds = compositions[pageId]?.image_regions.map(region => region.id) ?? [undefined];
+    for (const regionId of regionIds) {
+      const prior = getIllustrationBaseline(before, pageId, regionId);
+      const mine = getIllustrationBaseline(local, pageId, regionId);
+      const theirs = getIllustrationBaseline(external, pageId, regionId);
+      const localChanged = !sameProjectValue(prior, mine);
+      if (localChanged && !sameProjectValue(prior, theirs) && !sameProjectValue(mine, theirs)) conflict = true;
+      const baseline = localChanged ? mine : theirs;
+      if (baseline) targets[regionId ?? LEGACY_ILLUSTRATION_SLOT] = baseline;
+    }
+    if (Object.keys(targets).length) baselines[pageId] = targets;
+  }
+  return { baselines, conflict };
+}
 
 function orderedRegions<T extends { id: string }>(regions: Record<string, T>, order: string[]): T[] {
   return [...new Set([...order, ...Object.keys(regions)])].flatMap(id => regions[id] ? [regions[id]] : []);
@@ -139,9 +162,12 @@ function mergeComposedScript(prior: string, mine: string, theirs: string) {
 /** Keep unflushed edits and rebase older native entry points against their preceding snapshot. */
 export function reconcileExternalProject(base: ProjectState, local: ProjectState, external: ProjectState) {
   if (sameProjectValue(base, local)) return { state: { ...external, ...synchronizePageCompositionSources(external) }, conflict: false };
-  const baseIds = getStoryboard(base).page_ids;
-  const localIds = getStoryboard(local).page_ids;
-  const externalIds = getStoryboard(external).page_ids;
+  const baseBoard = getStoryboard(base);
+  const localBoard = getStoryboard(local);
+  const externalBoard = getStoryboard(external);
+  const baseIds = baseBoard.page_ids;
+  const localIds = localBoard.page_ids;
+  const externalIds = externalBoard.page_ids;
   const tracked = new Set([
     ...Object.keys(base.page_compositions || {}),
     ...Object.keys(local.page_compositions || {}),
@@ -214,9 +240,9 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     return mine;
   };
 
-  const prior = alignProject(base, tracked);
-  const mine = alignProject(local, tracked);
-  const theirs = alignProject(external, tracked);
+  const prior = alignProject(base, tracked, baseBoard);
+  const mine = alignProject(local, tracked, localBoard);
+  const theirs = alignProject(external, tracked, externalBoard);
   const fields = new Set([...Object.keys(mine), ...Object.keys(theirs)]) as Set<keyof AlignedProject>;
   const merged = Object.fromEntries([...fields].map(field => [field, merge(prior[field], mine[field], theirs[field], field)])) as AlignedProject;
   const visibleImages = ids.map(id => merged.visible_images[id] ?? mine.visible_images[id] ?? theirs.visible_images[id]);
@@ -261,6 +287,8 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     }));
   const imageAdjustments = byPageIndex(merged.image_adjustments, ids);
   ids.forEach((id, index) => { if (compositions[id] && imageAdjustments) delete imageAdjustments[String(index)]; });
+  const baselineMerge = reconcileBaselines(baseBoard, localBoard, externalBoard, ids, compositions);
+  conflict ||= baselineMerge.conflict;
   const state: ProjectState = {
     ...merged,
     last_modified: external.last_modified,
@@ -269,7 +297,7 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     storyboard: getStoryboard({
       visible_images: visibleImages,
       page_compositions: compositions,
-      storyboard: { ...merged.storyboard, page_ids: ids },
+      storyboard: { ...merged.storyboard, page_ids: ids, illustration_baselines: baselineMerge.baselines },
     }),
     image_adjustments: imageAdjustments,
     page_settings: byPageIndex(merged.page_settings, ids),

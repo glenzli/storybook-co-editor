@@ -54,6 +54,7 @@ pub fn load_state(workspace_dir: &Path) -> Result<ProjectState, String> {
     let mut state: ProjectState =
         serde_json::from_str(&content).map_err(|error| error.to_string())?;
     state.validate_page_compositions()?;
+    state.normalize_illustration_baselines();
     state.normalize_artwork_trash();
     Ok(state)
 }
@@ -117,5 +118,91 @@ mod tests {
             b"undo bytes"
         );
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn illustration_baseline_load_normalizes_history_and_tracks_the_exact_frame_owner() {
+        use crate::project_model::{
+            PageClearContent, PageLayoutPreset, Storyboard, MAX_ILLUSTRATION_BASELINE_CHANGES,
+        };
+        use serde_json::json;
+
+        let workspace = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        let reference = format!("style-ref-{}.png", "a".repeat(64));
+        let old = Storyboard {
+            page_ids: vec!["cover".into(), "body".into()],
+            ..Default::default()
+        };
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("illustration_baselines")
+            .is_none());
+        let mut manifest = serde_json::to_value(ProjectState {
+            storyboard: Some(old),
+            visible_images: vec!["cover.png".into(), "body.png".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let clauses: Vec<_> = (0..MAX_ILLUSTRATION_BASELINE_CHANGES + 2)
+            .map(|i| format!("Clause {i}"))
+            .collect();
+        let mut raw_clauses: Vec<_> = clauses
+            .iter()
+            .map(|clause| json!(format!(" {clause} ")))
+            .collect();
+        raw_clauses.extend([
+            json!("Clause 3"),
+            json!(false),
+            json!("bad\0value"),
+            json!("x".repeat(501)),
+        ]);
+        manifest["storyboard"]["illustration_baselines"] = json!({
+            "body": { "@page": { "reference": reference, "accepted_changes": raw_clauses }, "missing": 1 },
+            "cover": { "@page": { "reference": "../../outside.png" } },
+            "removed": { "@page": { "reference": reference } }
+        });
+        let state_file = workspace.path().join(super::PROJECT_STATE_FILENAME);
+        fs::write(&state_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut state = load_state(workspace.path()).unwrap();
+        let board = state.storyboard.as_ref().unwrap();
+        assert_eq!(board.illustration_baselines.len(), 1);
+        assert_eq!(board.illustration_baselines["body"].len(), 1);
+        let pin = board.illustration_baseline("body", None).unwrap().clone();
+        assert_eq!(pin.reference, reference);
+        assert_eq!(pin.accepted_changes, clauses[2..]);
+        assert!(!pin.accepted_restyle);
+        assert!(serde_json::to_value(&pin)
+            .unwrap()
+            .get("accepted_restyle")
+            .is_none());
+
+        state
+            .set_page_layout("body", PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork("body", "image-1", "replacement.png", None)
+            .unwrap();
+        state
+            .clear_page_content("body", PageClearContent::Artwork)
+            .unwrap();
+        save_state(workspace.path(), &state).unwrap();
+        let mut reopened = load_state(workspace.path()).unwrap();
+        let board = reopened.storyboard.as_ref().unwrap();
+        assert_eq!(
+            board.illustration_baseline("body", Some("image-1")),
+            Some(&pin)
+        );
+        assert!(board
+            .illustration_baseline("body", Some("image-2"))
+            .is_none());
+        assert!(board.illustration_baseline("body", None).is_none());
+
+        reopened
+            .set_page_layout_with_keep("body", PageLayoutPreset::Single, Some("image-2"))
+            .unwrap();
+        save_state(workspace.path(), &reopened).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
+        assert!(saved["storyboard"].get("illustration_baselines").is_none());
     }
 }

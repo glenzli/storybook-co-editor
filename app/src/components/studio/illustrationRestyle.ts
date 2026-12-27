@@ -23,7 +23,7 @@ type RestyleReviewRequest = Omit<ReviewRequest, 'style' | 'draftImage' | 'origin
   restyle: IllustrationRestyle;
 };
 
-type RestyleDrawingRequest = Omit<RestyleReviewRequest, 'scene' | 'instructions' | 'explicitUserInstructions' | 'explicitUserClarification'> & {
+type RestyleDrawingRequest = Omit<RestyleReviewRequest, 'scene' | 'instructions'> & {
   width: number;
   height: number;
   textRegions?: { layer: string; x: number; y: number; width: number; height: number }[];

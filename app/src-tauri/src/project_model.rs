@@ -359,12 +359,20 @@ pub struct Storyboard {
     pub preset_style_sample: Option<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub illustration_continuity: HashMap<String, HashMap<String, IllustrationContinuity>>,
+    #[serde(
+        deserialize_with = "deserialize_illustration_baselines",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub illustration_baselines: HashMap<String, HashMap<String, IllustrationBaseline>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub characters: Vec<StoryboardCharacter>,
 }
 
 pub(crate) const LEGACY_ILLUSTRATION_SLOT: &str = "@page";
+pub(crate) const IMPLICIT_IMAGE_REGION_ID: &str = "image-1";
 pub(crate) const MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS: usize = 12;
+pub(crate) const MAX_ILLUSTRATION_BASELINE_CHANGES: usize = 12;
+const MAX_ILLUSTRATION_CLAUSE_UNITS: usize = 500;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct IllustrationContinuity {
@@ -377,6 +385,54 @@ pub struct IllustrationContinuity {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub locked_requirements: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct IllustrationBaseline {
+    pub reference: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_accepted_changes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub accepted_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accepted_restyle: bool,
+}
+
+fn deserialize_illustration_baselines<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, HashMap<String, IllustrationBaseline>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, page)| {
+            let targets = page.as_object()?;
+            let entries: HashMap<_, _> = targets
+                .iter()
+                .filter_map(|(target, entry)| {
+                    let baseline = IllustrationBaseline::deserialize(entry).ok()?;
+                    Some((target.clone(), baseline))
+                })
+                .collect();
+            (!entries.is_empty()).then(|| (id.clone(), entries))
+        })
+        .collect())
+}
+
+fn deserialize_accepted_changes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect())
 }
 
 fn deserialize_illustration_locks<'de, D: serde::Deserializer<'de>>(
@@ -393,7 +449,7 @@ fn deserialize_illustration_locks<'de, D: serde::Deserializer<'de>>(
         .filter(|text| {
             !text.is_empty()
                 && !text.contains('\0')
-                && text.encode_utf16().count() <= 500
+                && text.encode_utf16().count() <= MAX_ILLUSTRATION_CLAUSE_UNITS
                 && seen.insert(*text)
         })
         .take(MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS)
@@ -423,6 +479,22 @@ impl Storyboard {
             .get(page_id)
             .and_then(|page| page.get(region_id.unwrap_or(LEGACY_ILLUSTRATION_SLOT)))
             .filter(|entry| entry.image == active_image)
+    }
+
+    pub(crate) fn illustration_baseline(
+        &self,
+        page_id: &str,
+        region_id: Option<&str>,
+    ) -> Option<&IllustrationBaseline> {
+        let page = self.illustration_baselines.get(page_id)?;
+        page.get(region_id.unwrap_or(LEGACY_ILLUSTRATION_SLOT))
+            .or_else(|| {
+                if region_id == Some(IMPLICIT_IMAGE_REGION_ID) {
+                    page.get(LEGACY_ILLUSTRATION_SLOT)
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -491,6 +563,71 @@ impl Default for ProjectState {
 }
 
 impl ProjectState {
+    pub(crate) fn normalize_illustration_baselines(&mut self) {
+        if self
+            .storyboard
+            .as_ref()
+            .is_none_or(|board| board.illustration_baselines.is_empty())
+        {
+            return;
+        }
+        let page_ids: HashSet<_> = crate::storyboard_assets::project_page_ids(self)
+            .into_iter()
+            .collect();
+        let compositions = &self.page_compositions;
+        let Some(board) = &mut self.storyboard else {
+            return;
+        };
+        board.illustration_baselines.retain(|page_id, targets| {
+            if !page_ids.contains(page_id) {
+                return false;
+            }
+            let composition = compositions.get(page_id);
+            if composition.is_none() {
+                if let Some(baseline) = targets.remove(IMPLICIT_IMAGE_REGION_ID) {
+                    targets
+                        .entry(LEGACY_ILLUSTRATION_SLOT.into())
+                        .or_insert(baseline);
+                }
+            }
+            targets.retain(|id, baseline| {
+                let has_owner = match composition {
+                    Some(page) => page.image_regions.iter().any(|region| &region.id == id),
+                    None => id == LEGACY_ILLUSTRATION_SLOT,
+                };
+                if !has_owner
+                    || !crate::storyboard_assets::is_reference_filename(&baseline.reference)
+                {
+                    return false;
+                }
+                let mut seen = HashSet::new();
+                baseline.accepted_changes.retain_mut(|clause| {
+                    let text = clause.trim_matches(|ch: char| {
+                        (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
+                    });
+                    if text.is_empty()
+                        || text.contains('\0')
+                        || text.encode_utf16().count() > MAX_ILLUSTRATION_CLAUSE_UNITS
+                        || !seen.insert(text.to_owned())
+                    {
+                        return false;
+                    }
+                    if text.len() != clause.len() {
+                        *clause = text.to_owned();
+                    }
+                    true
+                });
+                let excess = baseline
+                    .accepted_changes
+                    .len()
+                    .saturating_sub(MAX_ILLUSTRATION_BASELINE_CHANGES);
+                baseline.accepted_changes.drain(..excess);
+                true
+            });
+            !targets.is_empty()
+        });
+    }
+
     /// The print layout identifies the last actual visible page as a back
     /// cover when enabled and there is a separate page after the front cover.
     pub(crate) fn is_back_cover(&self, page_index: usize) -> bool {

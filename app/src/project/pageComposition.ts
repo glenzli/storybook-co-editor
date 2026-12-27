@@ -4,7 +4,7 @@ import type {
 } from './model';
 import { PAGE_LAYOUT_PRESETS } from './model';
 import { getProjectLanguage, getProjectLanguageTags, updateProjectLanguage } from './languages';
-import { getStoryboard, storyboardStyleReferences, storyPlaceholder } from './storyboard';
+import { getIllustrationBaseline, getStoryboard, IMPLICIT_IMAGE_REGION_ID, storyboardStyleReferences, storyPlaceholder } from './storyboard';
 import { blankPageSource } from './pageSettings';
 import {
   clearStoryAuthorText, clearStoryRegionText, getStoryPageRole, getStoryTags, parseStoryScript,
@@ -155,7 +155,7 @@ function implicitComposition(state: ProjectState, pageId: string, index: number)
   const storedScene = state.storyboard?.scenes?.[pageId];
   const scene = typeof storedScene === 'string' ? storedScene : '';
   const image: PageImageRegion = {
-    id: 'image-1', name: 'Image 1', rect: { ...FULL_PAGE }, scene, fit: 'contain',
+    id: IMPLICIT_IMAGE_REGION_ID, name: 'Image 1', rect: { ...FULL_PAGE }, scene, fit: 'contain',
     ...(isArtworkSource(source) && { source }), ...(adjustments && { adjustments: { ...adjustments } }),
   };
   const text: PageTextRegion[] = [{ ...defaultTextRegion('text-1', 1, CAPTION_RECT, false), legacy_layout: true }];
@@ -292,6 +292,7 @@ export function getProjectAssetSources(state: ProjectState): Set<string> {
   return new Set([
     ...getActiveArtworkSources(state), ...storyboardStyleReferences(storyboard),
     ...storyboard.characters.flatMap(character => character.reference ? [character.reference] : []),
+    ...Object.values(storyboard.illustration_baselines || {}).flatMap(page => Object.values(page).map(pin => pin.reference)),
   ]);
 }
 
@@ -332,15 +333,20 @@ export function applyPageComposition(state: ProjectState, pageId: string, compos
   const imageAdjustments = { ...state.image_adjustments };
   // The original page adjustments are inherited by the first image when materialized.
   delete imageAdjustments[String(index)];
+  const storyboard = getStoryboard(state);
+  const implicitBaseline = !hasPageComposition(state, pageId) && getIllustrationBaseline(storyboard, pageId);
+  if (implicitBaseline && composition.image_regions.some(region => region.id === IMPLICIT_IMAGE_REGION_ID)) {
+    storyboard.illustration_baselines = { ...storyboard.illustration_baselines, [pageId]: { [IMPLICIT_IMAGE_REGION_ID]: implicitBaseline } };
+  }
   const next = {
     ...state,
-    storyboard: getStoryboard(state),
+    storyboard,
     page_compositions: { ...state.page_compositions, [pageId]: composition },
     visible_images: [...state.visible_images],
     image_adjustments: imageAdjustments,
   };
   next.visible_images[index] = pageCompositionSource(composition, pageId, state.visible_images[index]);
-  if (next.storyboard.illustration_continuity) next.storyboard = getStoryboard(next);
+  if (next.storyboard.illustration_continuity || next.storyboard.illustration_baselines) next.storyboard = getStoryboard(next);
   return {
     storyboard: next.storyboard, page_compositions: next.page_compositions, visible_images: next.visible_images,
     image_adjustments: next.image_adjustments, trashed_images: getArtworkTrashAfterChange(state, next),

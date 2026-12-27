@@ -4,7 +4,8 @@ import type { ImageAdjustments, PageTextOverride, ProjectLanguage, ProjectState,
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionTextStyle,
   requiresPageComposition, setPageLayout } from '../project/pageComposition';
 import { canRepaginatePlaceholder, isBackCoverPage, isPagePrintOnly, isPageTextHidden, setPageTextHidden } from '../project/pageSettings';
-import { getIllustrationContinuity, getStoryboard, newStoryPageId, storyPlaceholder, withIllustrationContinuity } from '../project/storyboard';
+import { getIllustrationBaseline, getIllustrationContinuity, getStoryboard, newStoryPageId, storyPlaceholder,
+  withIllustrationBaseline, withIllustrationContinuity } from '../project/storyboard';
 import { getStoryPageRole, hasStoryTitle, parseStoryScript, replaceStoryAuthorText, replaceStoryPageText } from '../story/script';
 import { effectsFromLegacyMode, effectsFromMode, normalizeEffects, normalizeTextReadabilityStrength, resolveTextReadabilityMode } from '../text-design/effects';
 import { getStudioFontOptions, type StudioFontOption } from '../utils/fonts';
@@ -66,10 +67,11 @@ function paginate(state: ProjectState, language: string, action: PagePlan, allow
   const images = ids.map(storyPlaceholder);
   // Legacy title pages may have generic blank assets. Keep the existing placeholder with the retained title ID and settings.
   if (action.title !== null && previous.hasTitle && state.visible_images[1]?.startsWith('blank://')) images[1] = state.visible_images[1];
+  const collection = changePageCollection(state, images, oldIndex => kept.get(oldIndex) ?? null, ids);
   const next = {
     ...state,
-    ...changePageCollection(state, images, oldIndex => kept.get(oldIndex) ?? null, ids),
-    storyboard: { ...board, page_ids: ids, scenes },
+    ...collection,
+    storyboard: { ...(collection.storyboard ?? board), page_ids: ids, scenes },
   };
   return { ...next, ...updateProjectLanguage(next, language, { script: formatPlan(action) }) };
 }
@@ -250,7 +252,8 @@ export function applyStudioBatch(
   allowRepagination = false,
   systemFonts?: readonly string[],
 ) {
-  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks')) {
+  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks'
+    || action.type === 'illustrationBaseline')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }
   let state = project;
@@ -333,6 +336,10 @@ export function applyStudioBatch(
       else if (action.type === 'artwork' || action.type === 'regionArtwork') {
         const regionId = action.type === 'regionArtwork' ? action.regionId : undefined;
         const previous = getIllustrationContinuity(board, action.pageId, regionId);
+        const changes = action.baselineChanges;
+        if (changes && getIllustrationBaseline(board, action.pageId, regionId)?.reference !== changes.reference) {
+          throw new Error('STALE_PROJECT_STATE');
+        }
         if (action.type === 'artwork' && requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
         const artwork = action.type === 'regionArtwork'
           ? adoptPageRegionArtwork(state, action.pageId, action.regionId, action.filename, action.scene)
@@ -343,6 +350,15 @@ export function applyStudioBatch(
           const requirements = action.continuityRequirements ?? (previous?.image === action.filename ? previous.requirements : []);
           state = withIllustrationContinuity(state, action.pageId, regionId, action.filename, requirements, locks);
         }
+        if (changes) state = withIllustrationBaseline(state, action.pageId, regionId,
+          { reference: changes.reference, accepted_changes: changes.quotes, ...(changes.acceptedRestyle && { accepted_restyle: true }) });
+      } else if (action.type === 'illustrationBaseline') {
+        parseLocalStudioActions([action]);
+        if (!action.regionId && requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');
+        if (action.regionId && !getPageComposition(state, action.pageId, language)?.image_regions.some(region => region.id === action.regionId)) {
+          throw new Error('STUDIO_REGION_MISSING');
+        }
+        state = withIllustrationBaseline(state, action.pageId, action.regionId, action.reference === null ? null : { reference: action.reference });
       } else if (action.type === 'illustrationLocks') {
         parseLocalStudioActions([action]);
         if (!action.regionId && requiresPageComposition(state, action.pageId, language)) throw new Error('STUDIO_REGION_REQUIRED');

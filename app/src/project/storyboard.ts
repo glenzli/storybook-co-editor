@@ -1,5 +1,5 @@
 import { isProjectRecord } from './history';
-import type { IllustrationContinuity, ProjectState, Storyboard, StoryCharacter } from './model';
+import type { IllustrationBaseline, IllustrationContinuity, ProjectState, Storyboard, StoryCharacter } from './model';
 
 const PLACEHOLDER_PREFIX = 'blank://story-';
 export const MAX_STORY_CHARACTERS = 16;
@@ -7,6 +7,9 @@ export const MAX_CHARACTER_NAME_LENGTH = 80;
 export const MAX_CHARACTER_DESCRIPTION_LENGTH = 1000;
 export const MAX_ILLUSTRATION_CONTINUITY_REQUIREMENTS = 12;
 export const MAX_ILLUSTRATION_REQUIREMENT_LENGTH = 500;
+export const MAX_ILLUSTRATION_BASELINE_CHANGES = 12;
+export const LEGACY_ILLUSTRATION_SLOT = '@page';
+export const IMPLICIT_IMAGE_REGION_ID = 'image-1';
 
 type StoredStoryboardState = Pick<ProjectState, 'storyboard' | 'visible_images' | 'page_compositions'>;
 type NormalizedStoryboard = Storyboard & { characters: StoryCharacter[] };
@@ -91,11 +94,11 @@ function readContinuity(state: StoredStoryboardState, pageIds: string[]): Storyb
     const composition = state.page_compositions?.[pageId];
     const sources = composition
       ? (Array.isArray(composition.image_regions) ? composition.image_regions.filter(isProjectRecord).map(region => [region.id, region.source] as const) : [])
-      : [['@page', state.visible_images[index]] as const];
+      : [[LEGACY_ILLUSTRATION_SLOT, state.visible_images[index]] as const];
     const active: Record<string, IllustrationContinuity> = {};
     for (const [target, image] of sources) {
       const entry = targets[target];
-      if ((target === '@page' || isStoryboardPageId(target)) && typeof image === 'string' && image && !image.startsWith('blank://')
+      if ((target === LEGACY_ILLUSTRATION_SLOT || isStoryboardPageId(target)) && typeof image === 'string' && image && !image.startsWith('blank://')
           && isProjectRecord(entry) && entry.image === image) {
         const requirements = isIllustrationContinuityRequirements(entry.requirements) ? entry.requirements.map(text => text.trim()) : [];
         const locks = readIllustrationLocks(entry.locked_requirements);
@@ -107,12 +110,50 @@ function readContinuity(state: StoredStoryboardState, pageIds: string[]): Storyb
   return Object.keys(pages).length > 0 ? pages : undefined;
 }
 
+function readAcceptedChanges(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const clauses = new Set<string>();
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const text = raw.trim();
+    if (isIllustrationLockedRequirements([text])) clauses.add(text);
+  }
+  return [...clauses].slice(-MAX_ILLUSTRATION_BASELINE_CHANGES);
+}
+
+function readIllustrationBaselines(state: StoredStoryboardState, pageIds: string[]): Storyboard['illustration_baselines'] {
+  const stored = state.storyboard?.illustration_baselines;
+  if (!isProjectRecord(stored)) return undefined;
+  const pages: NonNullable<Storyboard['illustration_baselines']> = {};
+  for (const pageId of pageIds) {
+    const targets = stored[pageId];
+    if (!isProjectRecord(targets)) continue;
+    const composition = state.page_compositions?.[pageId];
+    const regionIds = composition
+      ? (Array.isArray(composition.image_regions) ? composition.image_regions.map(region => region?.id).filter(isStoryboardPageId) : [])
+      : [LEGACY_ILLUSTRATION_SLOT];
+    const active: Record<string, IllustrationBaseline> = {};
+    for (const regionId of regionIds) {
+      const entry = targets[regionId] ?? (composition ? undefined : targets[IMPLICIT_IMAGE_REGION_ID]);
+      if (!isProjectRecord(entry) || !isStoryboardReferenceFilename(entry.reference)) continue;
+      const changes = readAcceptedChanges(entry.accepted_changes);
+      active[regionId] = {
+        reference: entry.reference,
+        ...(changes.length && { accepted_changes: changes }),
+        ...(entry.accepted_restyle === true && { accepted_restyle: true }),
+      };
+    }
+    if (Object.keys(active).length) pages[pageId] = active;
+  }
+  return Object.keys(pages).length ? pages : undefined;
+}
+
 export function storyboardStyleReferences(board: Pick<Storyboard, 'preset_style_sample' | 'references'>): string[] {
   return [...new Set(board.preset_style_sample ? [board.preset_style_sample, ...board.references] : board.references)];
 }
 
 export function getIllustrationContinuity(board: Pick<Storyboard, 'illustration_continuity'>, pageId: string, regionId?: string) {
-  return board.illustration_continuity?.[pageId]?.[regionId ?? '@page'];
+  return board.illustration_continuity?.[pageId]?.[regionId ?? LEGACY_ILLUSTRATION_SLOT];
 }
 
 export function withIllustrationContinuity(state: ProjectState, pageId: string, regionId: string | undefined,
@@ -120,8 +161,45 @@ export function withIllustrationContinuity(state: ProjectState, pageId: string, 
   const board = getStoryboard(state);
   const existing = board.illustration_continuity ?? {};
   const details = { image, requirements, locked_requirements: lockedRequirements };
-  const continuity = { ...existing, [pageId]: { ...existing[pageId], [regionId ?? '@page']: details } };
+  const continuity = { ...existing, [pageId]: { ...existing[pageId], [regionId ?? LEGACY_ILLUSTRATION_SLOT]: details } };
   return { ...state, storyboard: getStoryboard({ ...state, storyboard: { ...board, illustration_continuity: continuity } }) };
+}
+
+export function getIllustrationBaseline(board: Pick<Storyboard, 'illustration_baselines'>, pageId: string,
+  regionId?: string): IllustrationBaseline | undefined {
+  if (!isStoryboardPageId(pageId) || (regionId !== undefined && regionId !== LEGACY_ILLUSTRATION_SLOT
+    && !isStoryboardPageId(regionId))) return undefined;
+  const page = board.illustration_baselines?.[pageId];
+  return page?.[regionId ?? LEGACY_ILLUSTRATION_SLOT]
+    ?? (regionId === IMPLICIT_IMAGE_REGION_ID ? page?.[LEGACY_ILLUSTRATION_SLOT] : undefined);
+}
+
+export function withIllustrationBaseline(state: ProjectState, pageId: string, regionId: string | undefined,
+  baseline: IllustrationBaseline | null): ProjectState {
+  const { illustration_baselines, ...materials } = getStoryboard(state);
+  if (!materials.page_ids.includes(pageId) || (baseline && !isStoryboardReferenceFilename(baseline.reference))) return state;
+  const composition = state.page_compositions?.[pageId];
+  const target = composition ? regionId : LEGACY_ILLUSTRATION_SLOT;
+  if (!target || (composition ? !composition.image_regions.some(region => region.id === regionId)
+    : regionId !== undefined && regionId !== IMPLICIT_IMAGE_REGION_ID && regionId !== LEGACY_ILLUSTRATION_SLOT)) return state;
+  const baselines = { ...illustration_baselines };
+  const targets = { ...baselines[pageId] };
+  if (baseline) {
+    const previous = targets[target];
+    const sameReference = previous?.reference === baseline.reference;
+    const changes = sameReference
+      ? readAcceptedChanges([...(previous.accepted_changes ?? []), ...(baseline.accepted_changes ?? [])]) : [];
+    targets[target] = {
+      reference: baseline.reference,
+      ...(changes.length && { accepted_changes: changes }),
+      ...(sameReference && (previous.accepted_restyle === true || baseline.accepted_restyle === true) && { accepted_restyle: true }),
+    };
+  } else {
+    delete targets[target];
+  }
+  if (Object.keys(targets).length) baselines[pageId] = targets;
+  else delete baselines[pageId];
+  return { ...state, storyboard: { ...materials, ...(Object.keys(baselines).length && { illustration_baselines: baselines }) } };
 }
 
 /** Normalize stored materials and preserve valid IDs already stored alongside page sources. */
@@ -147,6 +225,7 @@ export function getStoryboard(state: StoredStoryboardState): NormalizedStoryboar
     return id;
   });
   const continuity = readContinuity(state, pageIds);
+  const baselines = readIllustrationBaselines(state, pageIds);
   return {
     page_ids: pageIds,
     scenes: Object.fromEntries(pageIds.flatMap(id => (
@@ -158,5 +237,6 @@ export function getStoryboard(state: StoredStoryboardState): NormalizedStoryboar
     characters: readCharacters(current?.characters),
     ...(isStoryboardReferenceFilename(current?.preset_style_sample) && { preset_style_sample: current.preset_style_sample }),
     ...(continuity && { illustration_continuity: continuity }),
+    ...(baselines && { illustration_baselines: baselines }),
   };
 }

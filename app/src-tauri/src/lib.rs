@@ -124,6 +124,7 @@ pub fn run() {
             codex_image_edit::discard_codex_image_variant,
             storyboard_assets::storyboard_read_source,
             storyboard_assets::storyboard_import_reference,
+            storyboard_assets::storyboard_pin_illustration_baseline,
             storyboard_assets::storyboard_collect_style_references,
             style_library::style_profiles_list,
             style_library::style_profile_get,

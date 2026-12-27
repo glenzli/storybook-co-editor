@@ -1,4 +1,7 @@
-use super::{ImageAdjustments, PageTextOverride, ProjectState};
+use super::{
+    ImageAdjustments, PageTextOverride, ProjectState, IMPLICIT_IMAGE_REGION_ID,
+    LEGACY_ILLUSTRATION_SLOT,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -894,7 +897,7 @@ impl ProjectState {
             .cloned()
             .unwrap_or_default();
         let image = PageImageRegion {
-            id: "image-1".into(),
+            id: IMPLICIT_IMAGE_REGION_ID.into(),
             name: "Image 1".into(),
             rect: FULL_PAGE,
             source: is_artwork(source).then(|| source.to_owned()),
@@ -1086,6 +1089,12 @@ impl ProjectState {
                     .iter()
                     .filter_map(|character| character.reference.clone()),
             );
+            sources.extend(
+                board
+                    .illustration_baselines
+                    .values()
+                    .flat_map(|page| page.values().map(|baseline| baseline.reference.clone())),
+            );
         }
         sources
     }
@@ -1099,6 +1108,7 @@ impl ProjectState {
                 }
             }
         }
+        self.normalize_illustration_baselines();
         self.normalize_artwork_trash();
     }
 
@@ -1181,9 +1191,22 @@ impl ProjectState {
             .position(|id| id == page_id)
             .ok_or("PAGE_NOT_FOUND")?;
         let previous = self.ordered_artwork_sources();
-        self.storyboard
-            .get_or_insert_with(Default::default)
-            .page_ids = ids;
+        let board = self.storyboard.get_or_insert_with(Default::default);
+        board.page_ids = ids;
+        if !self.page_compositions.contains_key(page_id)
+            && composition
+                .image_regions
+                .iter()
+                .any(|region| region.id == IMPLICIT_IMAGE_REGION_ID)
+        {
+            if let Some(targets) = board.illustration_baselines.get_mut(page_id) {
+                if let Some(pin) = targets.remove(LEGACY_ILLUSTRATION_SLOT) {
+                    targets
+                        .entry(IMPLICIT_IMAGE_REGION_ID.into())
+                        .or_insert(pin);
+                }
+            }
+        }
         self.visible_images[index] =
             composition.representative_source(page_id, &self.visible_images[index]);
         self.image_adjustments.remove(&index.to_string());
@@ -1193,6 +1216,7 @@ impl ProjectState {
     }
 
     fn reconcile_artwork_trash(&mut self, previous: Vec<String>) {
+        self.normalize_illustration_baselines();
         let active = self.project_asset_sources();
         self.trashed_images.extend(
             previous

@@ -1,16 +1,19 @@
 use crate::codex_app_server::{
-    open_storyboard_codex, response_json_text, spawn_codex, validate_model_choice, CodexSession,
+    open_storyboard_codex, response_json_text, spawn_codex, validate_model_choice, ChatTokenUsage,
+    CodexSession,
 };
 use crate::local_image_import::prepare_image;
 use crate::project_manager::ProjectManager;
-use crate::project_model::{ProjectState, RegionRect, Storyboard, StoryboardCharacter};
+use crate::project_model::{
+    IllustrationBaseline, ProjectState, RegionRect, Storyboard, StoryboardCharacter,
+};
 use crate::project_operations::{self, ActiveProjectSnapshot};
 use crate::project_storage;
 use crate::storyboard_assets;
 use crate::storyboard_chat::{object_schema, run_structured_turn, valid_direction};
 use crate::storyboard_jobs::{run_project_job, valid_id, TaskDirectory};
 use crate::storyboard_restyle::{
-    resolve_restyle_sources, RestylePlan, RestyleSettings, RESTYLE_INVALID,
+    resolve_restyle_sources, scoped_artwork, RestylePlan, RestyleSettings, RESTYLE_INVALID,
 };
 use base64::{engine::general_purpose, Engine as _};
 use image::{
@@ -43,11 +46,28 @@ const MAX_STORYBOARD_REFERENCES: usize = MAX_STORYBOARD_STYLE_REFERENCES + 1;
 const MAX_STORYBOARD_ATTACHMENTS: usize = 5;
 const STORYBOARD_STYLE_REFERENCE_LABEL: &str = "Style reference for medium, palette, and treatment";
 const USER_REFERENCE_LABEL: &str = "One-time visual reference supplied for this request. Borrow the details requested by the editor.";
+const PINNED_ARTWORK_LABEL: &str = "Editor-pinned baseline artwork for the target";
+const APPROVED_ARTWORK_LABEL: &str = "Approved original artwork for the target";
+const STARTING_DRAFT_LABEL: &str = "Selected starting draft for the target";
+const REVIEW_CANDIDATE_LABEL: &str = "Current candidate artwork to evaluate";
+const COMPARISON_ARTWORK_LABEL: &str = "Earlier retained render for visual comparison";
 const CANDIDATE_DIRECTORY: &str = "codex-candidates";
 pub(crate) const MAX_REFINEMENT_SCENE_UNITS: usize = 4_000;
 pub(crate) const MAX_REFINEMENT_FEEDBACK_UNITS: usize = 4_000;
+pub(crate) const MAX_EXPLICIT_EDITOR_TEXT_UNITS: usize = 16_000;
+const MAX_LOCAL_PATCH_INSTRUCTION_UNITS: usize = 500;
+const LOCAL_PATCH_RECEIPT_PREFIX: &[u8] = b"local-patches-v1:";
 const MAX_STORYBOARD_DIRECTION_UNITS: usize = 8_000;
 const INVALID_SCENE_RESPONSE: &str = "CODEX_INVALID_RESPONSE";
+
+pub(crate) const PINNED_ARTWORK_INSTRUCTIONS: &str = concat!(
+    "The editor-pinned baseline artwork is the lasting visual anchor for this target. Keep its camera, framing, placements and negative space, story facts, recognizable people or characters, distinct hands and contact, expressions, poses, and interactions. An image labeled with several roles shows identical pixels for those roles. ",
+    "ExplicitUserClarification and explicitUserInstructions authorize only the particular visible changes they ask for, in that priority order. Other scene text and generated or corrective drawing directions can help realize these instructions. They cannot authorize additional visual departures. Keep compatible deliberate locks. ",
+    "Read acceptedChanges in chronological order as editor-approved departures from the pin. The latest applicable clause wins for a contested detail. Use the approved original, when supplied, to see how those changes appear in the artwork. Keep them in later requests unless the latest exact editor direction changes the same detail. When the approved artwork is absent, use the accepted wording and the pin without inventing unrelated changes. ",
+    "A selected starting draft supplies the editable pixels and evidence for where a detail sits. The approved original supplies evidence about what has already been adopted. Neither authorizes incidental departures from the pinned anchors or deliberated changes. Preserve compatible details of the approved image, and use the draft where consistent with these priorities. A within-job comparison is a separate reference and supplies no preservation instructions. ",
+    "For ordinary edits preserve the pin's paint medium, edge and line character, texture, and shape language, with any specifically accepted or newly requested treatment changes. When acceptedRestyle is true, the approved original's visible treatment is the accepted rendering style, even without a literal style clause. Preserve that treatment unless the editor specifically changes it again. The pin still supplies the underlying scene and figure anchors. Use general book style or samples only where compatible with the accepted treatment. ",
+    "If the editor requests a partial style adjustment, preserve the remaining style and the story-required colors. For selected style transfer, the target style supplies the requested treatment, and the anchor supplies the compatible composition, characters, expressions, anatomy, actions, and relationships. A full style transfer permits different rendering while keeping these visual facts. For a partial transfer use the target treatment only for the chosen properties or area. Style samples supply treatment only. Use the preserved geometry and compatible identity even when a rendering changes simplification."
+);
 
 const STORYBOARD_ILLUSTRATION_INSTRUCTIONS: &str = "Create one picture-book illustration using the image generation tool and only the visual context supplied in the message. Use no shell, filesystem tools, or other integrations.";
 
@@ -90,6 +110,19 @@ pub struct CodexTokenUsage {
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
+}
+
+impl From<CodexTokenUsage> for ChatTokenUsage {
+    fn from(usage: CodexTokenUsage) -> Self {
+        Self {
+            input_tokens: Some(usage.input_tokens),
+            cached_input_tokens: Some(usage.cached_input_tokens),
+            cache_write_input_tokens: Some(usage.cache_write_input_tokens),
+            output_tokens: Some(usage.output_tokens),
+            reasoning_output_tokens: Some(usage.reasoning_output_tokens),
+            total_tokens: Some(usage.total_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,7 +435,10 @@ fn candidate_directory(workspace_dir: &Path) -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-fn read_storyboard_candidate_bytes(workspace: &Path, filename: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_storyboard_candidate_bytes(
+    workspace: &Path,
+    filename: &str,
+) -> Result<Vec<u8>, String> {
     if !is_generated_filename(filename) {
         return Err("CODEX_IMAGE_VARIANT_INVALID".to_string());
     }
@@ -415,6 +451,14 @@ fn read_storyboard_candidate_bytes(workspace: &Path, filename: &str) -> Result<V
 }
 
 fn persist_candidate(workspace_dir: &Path, bytes: Vec<u8>) -> Result<(String, u32, u32), String> {
+    persist_candidate_with_receipt(workspace_dir, bytes, None)
+}
+
+fn persist_candidate_with_receipt(
+    workspace_dir: &Path,
+    bytes: Vec<u8>,
+    receipt: Option<(IllustrationCandidateTarget<'_>, &[u8])>,
+) -> Result<(String, u32, u32), String> {
     let image = decode_image_bytes(&bytes, "CODEX_IMAGE_OUTPUT_INVALID")?;
     let (width, height) = image.dimensions();
     let bytes = if image::guess_format(&bytes).ok() == Some(ImageFormat::Png) {
@@ -427,7 +471,22 @@ fn persist_candidate(workspace_dir: &Path, bytes: Vec<u8>) -> Result<(String, u3
         .map_err(|_| "CODEX_IMAGE_WRITE_FAILED")?;
     let candidate_dir = candidate_directory(workspace_dir)?;
     let destination = candidate_dir.join(&filename);
-    write_candidate_asset(&destination, &bytes)?;
+    let new_receipt = if let Some((target, receipt)) = receipt {
+        let path = target.receipt(&candidate_dir, &filename);
+        let is_new = fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        // A complete multi-patch image becomes accessible only once its scope proof is present.
+        write_candidate_asset(&path, receipt)?;
+        is_new.then_some(path)
+    } else {
+        None
+    };
+    if let Err(error) = write_candidate_asset(&destination, &bytes) {
+        if let Some(path) = new_receipt {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
     Ok((filename, width, height))
 }
 
@@ -456,6 +515,13 @@ pub(crate) struct IllustrationCandidateTarget<'a> {
 }
 
 impl IllustrationCandidateTarget<'_> {
+    pub(crate) fn baseline(self, state: &ProjectState) -> Option<&IllustrationBaseline> {
+        state
+            .storyboard
+            .as_ref()?
+            .illustration_baseline(self.page_id, self.region_id)
+    }
+
     fn receipt(self, directory: &Path, filename: &str) -> PathBuf {
         let mut scope = Sha256::new();
         for field in [
@@ -480,7 +546,9 @@ fn save_illustration_candidate(
     usage: Option<CodexTokenUsage>,
 ) -> Result<CodexImageEditResult, String> {
     let result = save_image_candidate(app, workspace, request_id, bytes, usage)?;
-    if let Some(target) = target {
+    if let Some(target) = target.filter(|&target| {
+        require_illustration_candidate_scope(workspace, &result.filename, target).is_err()
+    }) {
         // The private candidate directory is already excluded from project archives.
         let receipt = target.receipt(&candidate_directory(workspace)?, &result.filename);
         write_candidate_asset(&receipt, b"1")?;
@@ -715,8 +783,30 @@ async fn run_image_edit(
     let width = snapshot.state.canvas_width;
     let height = snapshot.state.canvas_height;
     let workspace_dir = project_storage::get_workspace_dir(&app, &snapshot.workspace_id)?;
-    if let Some(storyboard) = project_illustration_materials(&snapshot.state) {
-        let input = project_image_input(
+    let mut pinned = None;
+    if let Some(page_id) = page_index.and_then(|index| {
+        storyboard_assets::project_page_ids(&snapshot.state)
+            .get(index)
+            .cloned()
+    }) {
+        pinned = PinnedDrawing::from_project(
+            &snapshot.state,
+            IllustrationCandidateTarget {
+                page_id: &page_id,
+                region_id: None,
+                language: &language,
+            },
+        )?;
+    }
+    let storyboard = project_illustration_materials(&snapshot.state).or_else(|| {
+        snapshot
+            .state
+            .storyboard
+            .as_ref()
+            .filter(|_| pinned.is_some())
+    });
+    if let Some(storyboard) = storyboard {
+        let mut input = project_image_input(
             storyboard,
             &language,
             &instructions,
@@ -724,6 +814,10 @@ async fn run_image_edit(
             Some((&source_image, page_index)),
             Vec::new(),
         )?;
+        if let Some(pinned) = &pinned {
+            pinned.append_guidance(&mut input.prompt, None, None);
+        }
+        input.pinned = pinned;
         return run_material_image_candidate(
             &app,
             workspace_dir,
@@ -1164,7 +1258,22 @@ fn storyboard_reference_sheet(
     workspace: &Path,
     references: &[StoryboardImageReference<'_>],
 ) -> Result<(String, DynamicImage), String> {
-    let count = references.len() as u32;
+    visual_reference_sheet(
+        references.len(),
+        "Contact sheet of additional visual references. Each tile has the purpose listed below.",
+        references.iter().map(|reference| {
+            read_storyboard_attachment(workspace, reference.filename, reference.is_reference_asset)
+                .map(|image| (reference.label.clone(), image))
+        }),
+    )
+}
+
+fn visual_reference_sheet(
+    count: usize,
+    title: &str,
+    panels: impl IntoIterator<Item = Result<(String, DynamicImage), String>>,
+) -> Result<(String, DynamicImage), String> {
+    let count = count as u32;
     let columns = (count - 1).isqrt() + 1;
     let rows = count.div_ceil(columns);
     let cell_size = STORYBOARD_REFERENCE_DIMENSION / columns.max(rows);
@@ -1174,29 +1283,16 @@ fn storyboard_reference_sheet(
         rows * cell_size,
         Rgba([230, 230, 230, 255]),
     );
-    let mut key = vec![
-        "Contact sheet of additional visual references. Each tile has the purpose listed below."
-            .to_string(),
-    ];
-    for (index, reference) in references.iter().enumerate() {
+    let mut key = vec![title.to_owned()];
+    for (index, panel) in panels.into_iter().enumerate() {
         let row = index as u32 / columns;
         let column = index as u32 % columns;
-        let tile = read_storyboard_attachment(
-            workspace,
-            reference.filename,
-            reference.is_reference_asset,
-        )?
-        .thumbnail(tile_size, tile_size)
-        .into_rgba8();
+        let (label, image) = panel?;
+        let tile = image.thumbnail(tile_size, tile_size).into_rgba8();
         let x = column * cell_size + (cell_size - tile.width()) / 2;
         let y = row * cell_size + (cell_size - tile.height()) / 2;
         image::imageops::overlay(&mut sheet, &tile, i64::from(x), i64::from(y));
-        key.push(format!(
-            "Row {}, column {}: {}",
-            row + 1,
-            column + 1,
-            reference.label
-        ));
+        key.push(format!("Row {}, column {}: {label}", row + 1, column + 1));
     }
     Ok((key.join("\n"), DynamicImage::ImageRgba8(sheet)))
 }
@@ -1230,6 +1326,202 @@ fn append_storyboard_reference_images(
         push_storyboard_attachment(attachments, &label, &sheet)?;
     }
     Ok(())
+}
+
+pub(crate) fn read_pinned_illustration_bytes(
+    workspace: &Path,
+    baseline: &IllustrationBaseline,
+) -> Result<Vec<u8>, String> {
+    let path = storyboard_assets::reference_path(workspace, &baseline.reference)?;
+    let bytes = read_image_bytes(&path)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    // reference_path validates the filename structure before resolving it in the book.
+    let (name_stem, _) = baseline
+        .reference
+        .rsplit_once('.')
+        .ok_or("STORYBOARD_REFERENCE_INVALID")?;
+    if !name_stem.ends_with(&digest) {
+        return Err("STORYBOARD_REFERENCE_INVALID".into());
+    }
+    Ok(bytes)
+}
+
+struct ArtworkPanel {
+    digest: [u8; 32],
+    label: String,
+    image: DynamicImage,
+}
+
+fn add_artwork_panel(
+    panels: &mut Vec<ArtworkPanel>,
+    bytes: &[u8],
+    label: &str,
+    dimension: u32,
+) -> Result<(), String> {
+    add_artwork_panel_with_image(panels, Sha256::digest(bytes).into(), label, || {
+        Ok(decode_image_bytes(bytes, "CODEX_IMAGE_REFERENCE_INVALID")?
+            .thumbnail(dimension, dimension))
+    })
+}
+
+fn add_artwork_panel_with_image(
+    panels: &mut Vec<ArtworkPanel>,
+    digest: [u8; 32],
+    label: &str,
+    image: impl FnOnce() -> Result<DynamicImage, String>,
+) -> Result<(), String> {
+    if let Some(panel) = panels.iter_mut().find(|panel| panel.digest == digest) {
+        panel.label.push_str("\nAlso serves as: ");
+        panel.label.push_str(label);
+    } else {
+        panels.push(ArtworkPanel {
+            digest,
+            label: label.to_owned(),
+            image: image()?,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct IllustrationArtwork<'a> {
+    pub(crate) approved: Option<&'a str>,
+    pub(crate) draft: Option<&'a str>,
+    pub(crate) candidate: Option<&'a str>,
+    pub(crate) comparison: Option<&'a str>,
+}
+
+pub(crate) enum PinnedReferenceRoles<'a> {
+    Ordinary {
+        style: &'a [String],
+        editor: &'a [String],
+    },
+    TargetStyle(&'a [String]),
+}
+
+pub(crate) fn prepare_pinned_illustration_images(
+    workspace: &Path,
+    target: IllustrationCandidateTarget<'_>,
+    baseline: &IllustrationBaseline,
+    artwork: IllustrationArtwork<'_>,
+    references: PinnedReferenceRoles<'_>,
+) -> Result<Vec<Value>, String> {
+    let references = match references {
+        PinnedReferenceRoles::Ordinary { style, editor } => review_references(style, editor)?,
+        PinnedReferenceRoles::TargetStyle(style) => restyle_references(style)?,
+    };
+    let images = pinned_artwork_panels(workspace, target, baseline, artwork, None)?;
+    finish_pinned_visuals(workspace, images, &references)
+}
+
+fn pinned_artwork_panels(
+    workspace: &Path,
+    target: IllustrationCandidateTarget<'_>,
+    baseline: &IllustrationBaseline,
+    artwork: IllustrationArtwork<'_>,
+    editable_image: Option<(&DynamicImage, [u8; 32])>,
+) -> Result<Vec<ArtworkPanel>, String> {
+    let mut images = Vec::new();
+    add_artwork_panel(
+        &mut images,
+        &read_pinned_illustration_bytes(workspace, baseline)?,
+        PINNED_ARTWORK_LABEL,
+        STORYBOARD_REFERENCE_DIMENSION,
+    )?;
+    let editable_role = if artwork.draft.is_some() {
+        STARTING_DRAFT_LABEL
+    } else {
+        APPROVED_ARTWORK_LABEL
+    };
+    for (name, scope, label) in [
+        (artwork.approved, None, APPROVED_ARTWORK_LABEL),
+        (artwork.draft, Some(target), STARTING_DRAFT_LABEL),
+        (artwork.candidate, Some(target), REVIEW_CANDIDATE_LABEL),
+        (artwork.comparison, Some(target), COMPARISON_ARTWORK_LABEL),
+    ] {
+        if let Some(name) = name {
+            let dimension = STORYBOARD_REFERENCE_DIMENSION;
+            if let Some((image, digest)) = editable_image.filter(|_| label == editable_role) {
+                add_artwork_panel_with_image(&mut images, digest, label, || {
+                    Ok(image.thumbnail(dimension, dimension))
+                })?;
+            } else {
+                add_artwork_panel(
+                    &mut images,
+                    &restyle_artwork_bytes(workspace, name, scope)?,
+                    label,
+                    dimension,
+                )?;
+            }
+        }
+    }
+    Ok(images)
+}
+
+fn finish_pinned_visuals(
+    workspace: &Path,
+    mut artwork: Vec<ArtworkPanel>,
+    references: &[StoryboardImageReference<'_>],
+) -> Result<Vec<Value>, String> {
+    let artwork_count = artwork.len();
+    for reference in references {
+        let path = if reference.is_reference_asset {
+            storyboard_assets::reference_path(workspace, reference.filename)?
+        } else if valid_image_filename(reference.filename) {
+            workspace.join(reference.filename)
+        } else {
+            return Err("CODEX_IMAGE_REFERENCE_INVALID".into());
+        };
+        add_artwork_panel(
+            &mut artwork,
+            &read_image_bytes(&path)?,
+            &reference.label,
+            // Extras are reduced to thumbnail-sized panels if they overflow.
+            if references.len() > MAX_STORYBOARD_ATTACHMENTS - artwork_count {
+                STORYBOARD_REFERENCE_DIMENSION / 2
+            } else {
+                STORYBOARD_REFERENCE_DIMENSION
+            },
+        )?;
+    }
+    let mut extras = artwork.split_off(artwork_count);
+    let mut attachments = Vec::new();
+    // When all five artwork roles have different pixels, reserve a slot for
+    // supplementary references by pairing the approved artwork and draft.
+    let paired = artwork_count == MAX_STORYBOARD_ATTACHMENTS && !extras.is_empty();
+    if paired {
+        let pin = artwork.remove(0);
+        push_storyboard_attachment(&mut attachments, &pin.label, &pin.image)?;
+        let (label, image) = visual_reference_sheet(
+            2,
+            "Starting artwork evidence. Each tile has the artwork role listed below.",
+            artwork
+                .drain(..2)
+                .map(|panel| Ok((panel.label, panel.image))),
+        )?;
+        push_storyboard_attachment(&mut attachments, &label, &image)?;
+    }
+    let slots = MAX_STORYBOARD_ATTACHMENTS - artwork_count + usize::from(paired);
+    for panel in artwork {
+        push_storyboard_attachment(&mut attachments, &panel.label, &panel.image)?;
+    }
+    let separate = if extras.len() <= slots {
+        extras.len()
+    } else {
+        slots - 1
+    };
+    for panel in extras.drain(..separate) {
+        push_storyboard_attachment(&mut attachments, &panel.label, &panel.image)?;
+    }
+    if !extras.is_empty() {
+        let (label, sheet) = visual_reference_sheet(
+            extras.len(),
+            "Contact sheet of additional visual references. Each tile has the purpose listed below.",
+            extras.into_iter().map(|panel| Ok((panel.label, panel.image))),
+        )?;
+        push_storyboard_attachment(&mut attachments, &label, &sheet)?;
+    }
+    Ok(attachments)
 }
 
 pub(crate) fn prepare_chat_reference_images(
@@ -1338,9 +1630,9 @@ pub(crate) fn prepare_illustration_review_images(
         require_illustration_candidate_scope(workspace, filename, target)?;
     }
     for (filename, label, generated) in [
-        (original, "Approved original artwork for the target", false),
-        (draft, "Selected starting draft for the target", true),
-        (candidate, "Current candidate artwork to evaluate", true),
+        (original, APPROVED_ARTWORK_LABEL, false),
+        (draft, STARTING_DRAFT_LABEL, true),
+        (candidate, REVIEW_CANDIDATE_LABEL, true),
     ] {
         if let Some(filename) = filename {
             let image = if generated {
@@ -1378,13 +1670,7 @@ pub(crate) fn append_illustration_comparison_image(
     retained: &str,
     restyle_plan: Option<&RestylePlan>,
 ) -> Result<bool, String> {
-    if let Some(plan) = restyle_plan {
-        require_restyle_candidate_scope(workspace, retained, target, plan)?;
-    } else {
-        require_illustration_candidate_scope(workspace, retained, target)?;
-    }
-    // Generated filenames are the verified PNG content digests.
-    if retained == candidate {
+    if !verify_illustration_comparison(workspace, target, candidate, retained, restyle_plan)? {
         return Ok(false);
     }
     let bytes = read_storyboard_candidate_bytes(workspace, retained)?;
@@ -1392,12 +1678,24 @@ pub(crate) fn append_illustration_comparison_image(
         STORYBOARD_REFERENCE_DIMENSION,
         STORYBOARD_REFERENCE_DIMENSION,
     );
-    push_storyboard_attachment(
-        attachments,
-        "Earlier retained render for visual comparison",
-        &image,
-    )?;
+    push_storyboard_attachment(attachments, COMPARISON_ARTWORK_LABEL, &image)?;
     Ok(true)
+}
+
+pub(crate) fn verify_illustration_comparison(
+    workspace: &Path,
+    target: IllustrationCandidateTarget<'_>,
+    candidate: &str,
+    retained: &str,
+    restyle_plan: Option<&RestylePlan>,
+) -> Result<bool, String> {
+    if let Some(plan) = restyle_plan {
+        require_restyle_candidate_scope(workspace, retained, target, plan)?;
+    } else {
+        require_illustration_candidate_scope(workspace, retained, target)?;
+    }
+    // Generated filenames are the verified PNG content digests.
+    Ok(retained != candidate)
 }
 
 pub(crate) fn require_illustration_candidate_scope(
@@ -1405,12 +1703,60 @@ pub(crate) fn require_illustration_candidate_scope(
     filename: &str,
     target: IllustrationCandidateTarget<'_>,
 ) -> Result<(), String> {
-    let receipt = target.receipt(&candidate_directory(workspace)?, filename);
+    read_illustration_candidate_receipt(workspace, filename, target).map(|_| ())
+}
+
+fn read_illustration_candidate_receipt(
+    workspace: &Path,
+    filename: &str,
+    target: IllustrationCandidateTarget<'_>,
+) -> Result<Vec<u8>, String> {
+    let invalid = "ILLUSTRATION_REVIEW_CANDIDATE_INVALID";
+    let path = target.receipt(&candidate_directory(workspace)?, filename);
     if !is_generated_filename(filename)
-        || !fs::symlink_metadata(receipt)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 1)
+        || !fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && (metadata.len() == 1
+                    || metadata.len() == (LOCAL_PATCH_RECEIPT_PREFIX.len() + 64) as u64)
+        })
     {
-        return Err("ILLUSTRATION_REVIEW_CANDIDATE_INVALID".into());
+        return Err(invalid.into());
+    }
+    let receipt = read_image_bytes(&path).map_err(|_| invalid)?;
+    if receipt == b"1"
+        || receipt
+            .strip_prefix(LOCAL_PATCH_RECEIPT_PREFIX)
+            .is_some_and(|digest| digest.len() == 64 && digest.iter().all(u8::is_ascii_hexdigit))
+    {
+        Ok(receipt)
+    } else {
+        Err(invalid.into())
+    }
+}
+
+fn local_patch_receipt(
+    source_digest: &str,
+    revision: &str,
+    edits: &[LocalIllustrationPatch],
+) -> Vec<u8> {
+    let identity = json!({"source": source_digest, "revision": revision, "edits": edits});
+    let mut receipt = LOCAL_PATCH_RECEIPT_PREFIX.to_vec();
+    receipt.extend(hex::encode(Sha256::digest(identity.to_string())).bytes());
+    receipt
+}
+
+pub(crate) fn require_local_patch_candidate_scope(
+    workspace: &Path,
+    filename: &str,
+    target: IllustrationCandidateTarget<'_>,
+    source_digest: &str,
+    revision: &str,
+    edits: &[LocalIllustrationPatch],
+) -> Result<(), String> {
+    if read_illustration_candidate_receipt(workspace, filename, target)?
+        != local_patch_receipt(source_digest, revision, edits)
+    {
+        return Err("ILLUSTRATION_CONTINUITY_PLAN_CHANGED".into());
     }
     Ok(())
 }
@@ -1463,6 +1809,25 @@ pub(crate) fn append_illustration_review_references(
     style_files: &[String],
     explicit: &[String],
 ) -> Result<(), String> {
+    let references = review_references(style_files, explicit)?;
+    let image_count = attachments
+        .iter()
+        .filter(|item| item["type"] == "image")
+        .count();
+    let slots = MAX_STORYBOARD_ATTACHMENTS.saturating_sub(image_count);
+    if references.is_empty() {
+        return Ok(());
+    }
+    if slots == 0 {
+        return Err("STORYBOARD_REFERENCE_LIMIT".into());
+    }
+    append_storyboard_reference_images(workspace, attachments, &references, slots)
+}
+
+fn review_references<'a>(
+    style_files: &'a [String],
+    explicit: &'a [String],
+) -> Result<Vec<StoryboardImageReference<'a>>, String> {
     storyboard_assets::validate_attachment_names(explicit)?;
     let mut references = Vec::new();
     for (index, name) in explicit.iter().enumerate() {
@@ -1484,18 +1849,7 @@ pub(crate) fn append_illustration_review_references(
             STORYBOARD_STYLE_REFERENCE_LABEL.into(),
         );
     }
-    let image_count = attachments
-        .iter()
-        .filter(|item| item["type"] == "image")
-        .count();
-    let slots = MAX_STORYBOARD_ATTACHMENTS.saturating_sub(image_count);
-    if references.is_empty() {
-        return Ok(());
-    }
-    if slots == 0 {
-        return Err("STORYBOARD_REFERENCE_LIMIT".into());
-    }
-    append_storyboard_reference_images(workspace, attachments, &references, slots)
+    Ok(references)
 }
 
 pub(crate) fn save_illustration_continuity_receipt(
@@ -1532,7 +1886,7 @@ pub(crate) fn append_restyle_style_images(
     attachments: &mut Vec<Value>,
     style_files: &[String],
 ) -> Result<(), String> {
-    storyboard_assets::validate_attachment_names(style_files)?;
+    let references = restyle_references(style_files)?;
     let slots = MAX_STORYBOARD_ATTACHMENTS
         .checked_sub(
             attachments
@@ -1542,17 +1896,96 @@ pub(crate) fn append_restyle_style_images(
         )
         .filter(|slots| *slots > 0 || style_files.is_empty())
         .ok_or(RESTYLE_INVALID)?;
-    let references = style_files.iter().enumerate().map(|(index, filename)| StoryboardImageReference {
+    append_storyboard_reference_images(workspace, attachments, &references, slots)
+}
+
+fn restyle_references(style_files: &[String]) -> Result<Vec<StoryboardImageReference<'_>>, String> {
+    storyboard_assets::validate_attachment_names(style_files)?;
+    Ok(style_files.iter().enumerate().map(|(index, filename)| StoryboardImageReference {
         filename,
         is_reference_asset: true,
         label: format!("Target style sample {}. Use its visual treatment only, not its subjects, story, or composition.", index + 1),
-    }).collect::<Vec<_>>();
-    append_storyboard_reference_images(workspace, attachments, &references, slots)
+    }).collect())
 }
 
 enum StoryboardImageSource {
     Approved(String),
     Candidate(String),
+}
+
+struct PinnedDrawing {
+    baseline: IllustrationBaseline,
+    approved: Option<String>,
+    locked_requirements: Vec<String>,
+    page_id: String,
+    region_id: Option<String>,
+    language: String,
+}
+
+impl PinnedDrawing {
+    fn from_project(
+        state: &ProjectState,
+        target: IllustrationCandidateTarget<'_>,
+    ) -> Result<Option<Self>, String> {
+        let Some(baseline) = target.baseline(state) else {
+            return Ok(None);
+        };
+        let approved = scoped_artwork(state, target)?.filter(|name| valid_image_filename(name));
+        let locked_requirements = state
+            .storyboard
+            .as_ref()
+            .zip(approved.as_deref())
+            .and_then(|(storyboard, approved)| {
+                storyboard.illustration_continuity_for_image(
+                    target.page_id,
+                    target.region_id,
+                    approved,
+                )
+            })
+            .map(|memo| memo.locked_requirements.clone())
+            .unwrap_or_default();
+        Ok(Some(Self {
+            baseline: baseline.clone(),
+            approved,
+            locked_requirements,
+            page_id: target.page_id.to_owned(),
+            region_id: target.region_id.map(str::to_owned),
+            language: target.language.to_owned(),
+        }))
+    }
+
+    fn target(&self) -> IllustrationCandidateTarget<'_> {
+        IllustrationCandidateTarget {
+            page_id: &self.page_id,
+            region_id: self.region_id.as_deref(),
+            language: &self.language,
+        }
+    }
+
+    fn editor_context(&self, instructions: Option<&str>, clarification: Option<&str>) -> Value {
+        let valid = |text: &&str| {
+            !text.trim().is_empty() && valid_direction(text, MAX_EXPLICIT_EDITOR_TEXT_UNITS)
+        };
+        json!({
+            "explicitUserInstructions": instructions.filter(valid),
+            "explicitUserClarification": clarification.filter(valid),
+            "acceptedChanges": self.baseline.accepted_changes,
+            "acceptedRestyle": self.baseline.accepted_restyle,
+            "lockedRequirements": self.locked_requirements,
+        })
+    }
+
+    fn append_guidance(
+        &self,
+        prompt: &mut String,
+        instructions: Option<&str>,
+        clarification: Option<&str>,
+    ) {
+        prompt.push_str("\n\n");
+        prompt.push_str(PINNED_ARTWORK_INSTRUCTIONS);
+        prompt.push_str("\n\nUse this editor context for the pinned artwork:\n");
+        prompt.push_str(&self.editor_context(instructions, clarification).to_string());
+    }
 }
 
 fn prepare_storyboard_images(
@@ -1571,6 +2004,7 @@ fn prepare_storyboard_images(
         characters,
         one_time_references,
         None,
+        None,
     )
 }
 
@@ -1581,36 +2015,9 @@ fn prepare_storyboard_images_with_base(
     reference_pages: &[CodexImageReference],
     characters: &[StoryboardCharacter],
     one_time_references: &[String],
-    preloaded: Option<&DynamicImage>,
+    preloaded: Option<(&DynamicImage, [u8; 32])>,
+    pinned: Option<&PinnedDrawing>,
 ) -> Result<Vec<Value>, String> {
-    let mut attachments = Vec::new();
-    if let Some(source) = source_image {
-        let label = match source {
-            StoryboardImageSource::Approved(_) => "Existing illustration to revise",
-            StoryboardImageSource::Candidate(_) => "Selected illustration candidate to revise",
-        };
-        let decoded;
-        let image = if let Some(image) = preloaded {
-            image
-        } else {
-            decoded = match source {
-                StoryboardImageSource::Approved(filename) => {
-                    read_storyboard_attachment(workspace, filename, false)?
-                }
-                StoryboardImageSource::Candidate(filename) => decode_image_bytes(
-                    &read_storyboard_candidate_bytes(workspace, filename)?,
-                    "CODEX_IMAGE_VARIANT_INVALID",
-                )?,
-            };
-            &decoded
-        };
-        let image = image.thumbnail(
-            STORYBOARD_REFERENCE_DIMENSION,
-            STORYBOARD_REFERENCE_DIMENSION,
-        );
-        push_storyboard_attachment(&mut attachments, label, &image)?;
-    }
-
     let mut image_references = Vec::new();
     storyboard_assets::validate_attachment_names(one_time_references)?;
     for filename in one_time_references {
@@ -1660,6 +2067,51 @@ fn prepare_storyboard_images_with_base(
                 format!("Character identity reference for {:?}", character.name),
             );
         }
+    }
+    if let Some(pinned) = pinned {
+        let draft = match source_image {
+            Some(StoryboardImageSource::Candidate(filename)) => Some(filename.as_str()),
+            _ => None,
+        };
+        let images = pinned_artwork_panels(
+            workspace,
+            pinned.target(),
+            &pinned.baseline,
+            IllustrationArtwork {
+                approved: pinned.approved.as_deref(),
+                draft,
+                ..Default::default()
+            },
+            preloaded,
+        )?;
+        return finish_pinned_visuals(workspace, images, &image_references);
+    }
+    let mut attachments = Vec::new();
+    if let Some(source) = source_image {
+        let label = match source {
+            StoryboardImageSource::Approved(_) => "Existing illustration to revise",
+            StoryboardImageSource::Candidate(_) => "Selected illustration candidate to revise",
+        };
+        let decoded;
+        let image = if let Some((image, _)) = preloaded {
+            image
+        } else {
+            decoded = match source {
+                StoryboardImageSource::Approved(filename) => {
+                    read_storyboard_attachment(workspace, filename, false)?
+                }
+                StoryboardImageSource::Candidate(filename) => decode_image_bytes(
+                    &read_storyboard_candidate_bytes(workspace, filename)?,
+                    "CODEX_IMAGE_VARIANT_INVALID",
+                )?,
+            };
+            &decoded
+        };
+        let image = image.thumbnail(
+            STORYBOARD_REFERENCE_DIMENSION,
+            STORYBOARD_REFERENCE_DIMENSION,
+        );
+        push_storyboard_attachment(&mut attachments, label, &image)?;
     }
     let slots = MAX_STORYBOARD_ATTACHMENTS - usize::from(source_image.is_some());
     append_storyboard_reference_images(workspace, &mut attachments, &image_references, slots)?;
@@ -1830,6 +2282,7 @@ struct StoryboardImageInput {
     reference_pages: Vec<CodexImageReference>,
     characters: Vec<StoryboardCharacter>,
     attachments: Vec<String>,
+    pinned: Option<PinnedDrawing>,
 }
 
 fn project_image_input(
@@ -1874,6 +2327,7 @@ fn project_image_input(
         reference_pages,
         characters: storyboard.characters.clone(),
         attachments: vec![],
+        pinned: None,
     })
 }
 
@@ -1942,15 +2396,18 @@ async fn run_storyboard_image(
         reference_pages,
         characters,
         attachments,
+        pinned,
     } = input;
     let images = tauri::async_runtime::spawn_blocking(move || {
-        prepare_storyboard_images(
+        prepare_storyboard_images_with_base(
             &workspace,
             source_image.as_ref(),
             &references,
             &reference_pages,
             &characters,
             &attachments,
+            None,
+            pinned.as_ref(),
         )
     })
     .await
@@ -1977,14 +2434,13 @@ async fn run_storyboard_image_turn(
     instructions: &str,
 ) -> Result<(Vec<u8>, Option<CodexTokenUsage>), String> {
     let result = run_storyboard_image_turn_detailed(
-        app,
-        request_id,
         model,
         effort,
         prompt,
         images,
         instructions,
         false,
+        |phase, detail| emit_progress_with_detail(app, request_id, phase, detail),
     )
     .await?;
     Ok((result.bytes, result.usage))
@@ -1998,14 +2454,13 @@ pub(crate) struct StyleFitProbeImage {
 }
 
 async fn run_storyboard_image_turn_detailed(
-    app: &AppHandle,
-    request_id: &str,
     model: &str,
     effort: Option<&str>,
     prompt: String,
     images: Vec<Value>,
     instructions: &str,
     require_model_match: bool,
+    mut progress: impl FnMut(&'static str, Option<String>),
 ) -> Result<StyleFitProbeImage, String> {
     let directory = TaskDirectory::create()?;
     let attachment_count = images.iter().filter(|item| item["type"] == "image").count();
@@ -2016,7 +2471,7 @@ async fn run_storyboard_image_turn_detailed(
     };
     let mut input = vec![json!({"type": "text", "text": prompt, "text_elements": []})];
     input.extend(images);
-    emit_progress(app, request_id, "connecting-to-codex");
+    progress("connecting-to-codex", None);
     let mut codex = open_storyboard_codex(directory.path(), true).await?;
     let thread_id = codex
         .start_thread(directory.path(), model, instructions)
@@ -2033,11 +2488,8 @@ async fn run_storyboard_image_turn_detailed(
         .session
         .start_storyboard_turn(&thread_id, model, effort, input, None)
         .await?;
-    emit_progress(app, request_id, "waiting-for-codex");
-    let result = collect_image_turn(&mut codex.session, 5, Some(&thread_id), |phase, detail| {
-        emit_progress_with_detail(app, request_id, phase, detail);
-    })
-    .await;
+    progress("waiting-for-codex", None);
+    let result = collect_image_turn(&mut codex.session, 5, Some(&thread_id), progress).await;
     codex.session.shutdown().await;
     let output = result?;
     let usage = output.usage.clone();
@@ -2072,14 +2524,13 @@ pub(crate) async fn run_style_fit_probe(
     .await
     .map_err(|_| "CODEX_IMAGE_START_FAILED")??;
     let result = run_storyboard_image_turn_detailed(
-        app,
-        request_id,
         model,
         effort,
         prompt,
         images,
         STORYBOARD_ILLUSTRATION_INSTRUCTIONS,
         true,
+        |phase, detail| emit_progress_with_detail(app, request_id, phase, detail),
     )
     .await?;
     // Reject malformed generator results before publishing a recoverable sample.
@@ -2193,6 +2644,8 @@ pub async fn storyboard_illustrate(
     text_regions: Option<Vec<PageTextRegion>>,
     page_id: Option<String>,
     region_target: Option<StoryboardRegionTarget>,
+    explicit_user_instructions: Option<String>,
+    explicit_user_clarification: Option<String>,
 ) -> Result<CodexImageEditResult, String> {
     validate_model_choice(&model, effort.as_deref())?;
     if instructions.trim().is_empty() || instructions.len() > 96_000 || language.len() > 80 {
@@ -2222,18 +2675,32 @@ pub async fn storyboard_illustrate(
         width,
         height,
     )?;
+    let target =
+        illustration_candidate_target(page_id.as_deref(), region_target.as_ref(), &language);
+    let pinned = target
+        .map(|target| PinnedDrawing::from_project(&state, target))
+        .transpose()?
+        .flatten();
+    let pinned_revision = pinned.as_ref().map(|_| state.last_modified.clone());
     let references = current_illustration_references(state.storyboard.as_ref(), &references);
     let mut prompt = storyboard_image_prompt(
         &language,
         &instructions,
         width,
         height,
-        source_image.is_some(),
+        source_image.is_some() || pinned.is_some(),
         &characters,
     );
     append_page_text_guidance(&mut prompt, &text_regions, false);
     if region_target.is_some() {
         prompt.push_str("\nRender this independent region only. Any text readability rectangles describe overlaps in this image's own local frame. The editor positions it with the other independently rendered regions; do not draw a complete page layout or neighboring panels.");
+    }
+    if let Some(pinned) = &pinned {
+        pinned.append_guidance(
+            &mut prompt,
+            explicit_user_instructions.as_deref(),
+            explicit_user_clarification.as_deref(),
+        );
     }
     emit_progress(&app, &request_id, "preparing-request");
     let (bytes, usage) = run_project_job(
@@ -2254,6 +2721,7 @@ pub async fn storyboard_illustrate(
                 reference_pages: Vec::new(),
                 characters,
                 attachments,
+                pinned,
             },
         ),
     )
@@ -2264,14 +2732,12 @@ pub async fn storyboard_illustrate(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     project_operations::require_workspace(&manager, &workspace_id)?;
-    save_illustration_candidate(
-        &app,
-        &workspace,
-        &request_id,
-        illustration_candidate_target(page_id.as_deref(), region_target.as_ref(), &language),
-        bytes,
-        usage,
-    )
+    if let Some(expected) = pinned_revision {
+        if project_storage::load_state(&workspace)?.last_modified != expected {
+            return Err("STALE_PROJECT_STATE".into());
+        }
+    }
+    save_illustration_candidate(&app, &workspace, &request_id, target, bytes, usage)
 }
 
 #[derive(Deserialize)]
@@ -2293,6 +2759,8 @@ pub(crate) struct StoryboardRestyleDrawRequest {
     restyle: RestyleSettings,
     restyle_plan: RestylePlan,
     repair_prompt: Option<String>,
+    explicit_user_instructions: Option<String>,
+    explicit_user_clarification: Option<String>,
     #[serde(default)]
     text_regions: Vec<PageTextRegion>,
 }
@@ -2414,10 +2882,31 @@ fn prepare_restyle_draw(
     {
         return Err("CODEX_IMAGE_DIMENSIONS_INVALID".into());
     }
-    // No ordinary page sources, character images or previous candidates enter this branch.
+    let mut prompt = request.prompt(&sources.project_style);
+    if let Some(pinned) = PinnedDrawing::from_project(&state, target)? {
+        pinned.append_guidance(
+            &mut prompt,
+            request.explicit_user_instructions.as_deref(),
+            request.explicit_user_clarification.as_deref(),
+        );
+        let images = prepare_pinned_illustration_images(
+            workspace,
+            target,
+            &pinned.baseline,
+            IllustrationArtwork {
+                approved: sources.original.as_deref(),
+                draft: sources.draft.as_deref(),
+                ..Default::default()
+            },
+            PinnedReferenceRoles::TargetStyle(&sources.style_references),
+        )?;
+        return Ok((prompt, images));
+    }
+
+    // A pre-pin style transfer has only its selected target samples.
     let mut style_images = Vec::new();
     append_restyle_style_images(workspace, &mut style_images, &sources.style_references)?;
-    Ok((request.prompt(&sources.project_style), style_images))
+    Ok((prompt, style_images))
 }
 
 async fn draw_restyle(
@@ -2434,14 +2923,13 @@ async fn draw_restyle(
     .await
     .map_err(|_| "CODEX_IMAGE_START_FAILED")??;
     let result = run_storyboard_image_turn_detailed(
-        app,
-        &request.request_id,
         &request.model,
         request.effort.as_deref(),
         prompt,
         images,
         STORYBOARD_ILLUSTRATION_INSTRUCTIONS,
         true,
+        |phase, detail| emit_progress_with_detail(app, &request.request_id, phase, detail),
     )
     .await
     .map_err(|error| {
@@ -2879,9 +3367,12 @@ pub struct StoryboardPageRefinementRequest {
     caption: String,
     style: String,
     feedback: String,
+    explicit_user_instructions: Option<String>,
+    explicit_user_clarification: Option<String>,
     source_image: Option<String>,
     candidate_image: Option<String>,
     edit_rect: Option<RegionRect>,
+    local_edits: Option<Vec<LocalIllustrationPatch>>,
     #[serde(default)]
     references: Vec<String>,
     #[serde(default)]
@@ -2953,6 +3444,7 @@ impl StoryboardPageRefinementRequest {
             || self.source_image.is_some()
             || self.candidate_image.is_some()
             || self.edit_rect.is_some()
+            || self.local_edits.is_some()
             || self.expected_last_modified.is_some()
             || self.region_target.is_some()
             || !self.references.is_empty()
@@ -3001,12 +3493,19 @@ impl StoryboardPageRefinementRequest {
         {
             return Err("STORYBOARD_REQUEST_INVALID".into());
         }
-        if self.edit_rect.is_some_and(|rect| {
-            !valid_illustration_edit_rect(rect)
-                || self.expected_last_modified.is_none()
-                || self.page_id.is_none() && self.region_target.is_none()
+        if (self.edit_rect.is_some() || self.local_edits.is_some())
+            && (self.expected_last_modified.is_none()
+                || self.target().is_none()
                 || self.source_image.is_none() && self.candidate_image.is_none()
-        }) {
+                || self.edit_rect.is_some() && self.local_edits.is_some()
+                || self
+                    .edit_rect
+                    .is_some_and(|rect| !valid_illustration_edit_rect(rect))
+                || self
+                    .local_edits
+                    .as_deref()
+                    .is_some_and(|edits| !valid_local_illustration_patches(edits)))
+        {
             return Err("ILLUSTRATION_LOCAL_EDIT_INVALID".into());
         }
         if self.expected_last_modified.is_some()
@@ -3123,6 +3622,33 @@ pub struct StoryboardPageRefinementResult {
     scene: String,
     #[serde(rename = "editRect", skip_serializing_if = "Option::is_none")]
     edit_rect: Option<RegionRect>,
+    #[serde(rename = "editRects", skip_serializing_if = "Option::is_none")]
+    edit_rects: Option<Vec<RegionRect>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<ChatTokenUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalIllustrationPatch {
+    pub(crate) rect: RegionRect,
+    pub(crate) instruction: String,
+}
+
+pub(crate) fn valid_local_illustration_patches(edits: &[LocalIllustrationPatch]) -> bool {
+    (2..=4).contains(&edits.len())
+        && edits.iter().enumerate().all(|(index, edit)| {
+            let rect = edit.rect;
+            valid_illustration_edit_rect(rect)
+                && !edit.instruction.trim().is_empty()
+                && valid_direction(&edit.instruction, MAX_LOCAL_PATCH_INSTRUCTION_UNITS)
+                && edits[..index].iter().all(|other| {
+                    rect.x + rect.width <= other.rect.x
+                        || other.rect.x + other.rect.width <= rect.x
+                        || rect.y + rect.height <= other.rect.y
+                        || other.rect.y + other.rect.height <= rect.y
+                })
+        })
 }
 
 pub(crate) fn valid_illustration_edit_rect(rect: RegionRect) -> bool {
@@ -3164,6 +3690,7 @@ fn blend_local_illustration<T>(
     base: &mut ImageBuffer<Rgba<T>, Vec<T>>,
     generated: &ImageBuffer<Rgba<T>, Vec<T>>,
     [left, top, right, bottom]: [u32; 4],
+    frame: LocalPatchFrame,
     round: impl Fn(f64) -> T,
 ) -> Result<(), String>
 where
@@ -3171,7 +3698,7 @@ where
     Rgba<T>: image::Pixel<Subpixel = T>,
 {
     let feather = f64::from(((right - left).min(bottom - top) / 12).clamp(1, 24));
-    let (width, height) = (base.width() as f32, base.height() as f32);
+    let (width, height) = (frame.width as f32, frame.height as f32);
     for y in top + 1..bottom - 1 {
         for x in left + 1..right - 1 {
             let edge = (x - left)
@@ -3182,8 +3709,8 @@ where
             let weight = t * t * (3.0 - 2.0 * t);
             let sample = image::imageops::sample_bilinear(
                 generated,
-                (x as f32 + 0.5) / width,
-                (y as f32 + 0.5) / height,
+                ((x - frame.left) as f32 + 0.5) / width,
+                ((y - frame.top) as f32 + 0.5) / height,
             )
             .ok_or("ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")?;
             let existing = base.get_pixel_mut(x, y);
@@ -3214,9 +3741,36 @@ fn composite_local_illustration(
     rect: RegionRect,
 ) -> Result<DynamicImage, String> {
     let (width, height) = base.dimensions();
-    let (result_width, result_height) = generated.dimensions();
     let bounds = local_patch_bounds(rect, width, height)?;
-    let expected_ratio = f64::from(width) / f64::from(height);
+    composite_local_patch(
+        base,
+        generated,
+        bounds,
+        LocalPatchFrame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct LocalPatchFrame {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+fn composite_local_patch(
+    base: DynamicImage,
+    generated: DynamicImage,
+    bounds: [u32; 4],
+    frame: LocalPatchFrame,
+) -> Result<DynamicImage, String> {
+    let (result_width, result_height) = generated.dimensions();
+    let expected_ratio = f64::from(frame.width) / f64::from(frame.height);
     let result_ratio = f64::from(result_width) / f64::from(result_height);
     if !result_ratio.is_finite() || (result_ratio / expected_ratio - 1.0).abs() > 0.025 {
         return Err("ILLUSTRATION_LOCAL_EDIT_ALIGNMENT".into());
@@ -3225,15 +3779,19 @@ fn composite_local_illustration(
     match base.color() {
         ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => {
             let mut base = base.into_rgba16();
-            blend_local_illustration(&mut base, &generated.into_rgba16(), bounds, |value| {
-                value.round() as u16
-            })?;
+            blend_local_illustration(
+                &mut base,
+                &generated.into_rgba16(),
+                bounds,
+                frame,
+                |value| value.round() as u16,
+            )?;
             Ok(DynamicImage::ImageRgba16(base))
         }
         ColorType::Rgb32F | ColorType::Rgba32F => Err("ILLUSTRATION_LOCAL_EDIT_INVALID".into()),
         _ => {
             let mut base = base.into_rgba8();
-            blend_local_illustration(&mut base, &generated.into_rgba8(), bounds, |value| {
+            blend_local_illustration(&mut base, &generated.into_rgba8(), bounds, frame, |value| {
                 value.round() as u8
             })?;
             Ok(DynamicImage::ImageRgba8(base))
@@ -3276,15 +3834,17 @@ fn prepare_page_refinement_images(
 async fn plan_refined_scene(
     request: &StoryboardPageRefinementRequest,
     visual_context: Vec<Value>,
+    pinned: Option<&PinnedDrawing>,
 ) -> Result<String, String> {
     let directory = TaskDirectory::create()?;
+    let instructions = if pinned.is_some() {
+        format!("{SCENE_REFINEMENT_INSTRUCTIONS}\n\n{PINNED_ARTWORK_INSTRUCTIONS}")
+    } else {
+        SCENE_REFINEMENT_INSTRUCTIONS.to_owned()
+    };
     let mut codex = open_storyboard_codex(directory.path(), false).await?;
     let thread_id = codex
-        .start_thread(
-            directory.path(),
-            &request.model,
-            SCENE_REFINEMENT_INSTRUCTIONS,
-        )
+        .start_thread(directory.path(), &request.model, &instructions)
         .await?;
     let characters: Vec<_> = request
         .characters
@@ -3301,6 +3861,12 @@ async fn plan_refined_scene(
         "feedback": request.feedback,
         "characters": characters,
     });
+    if let Some(pinned) = pinned {
+        editor_direction["pinnedBaseline"] = pinned.editor_context(
+            request.explicit_user_instructions.as_deref(),
+            request.explicit_user_clarification.as_deref(),
+        );
+    }
     if let Some(region) = &request.region_target {
         editor_direction["imageRegion"] = json!({"pageId":region.page_id,"regionId":region.region_id,
             "instruction":"Refine the independent illustration region's scene only. The page and all other regions are separate."});
@@ -3321,7 +3887,11 @@ async fn plan_refined_scene(
     parse_refined_scene(&text?)
 }
 
-fn refined_image_prompt(request: &StoryboardPageRefinementRequest, scene: &str) -> String {
+fn refined_image_prompt(
+    request: &StoryboardPageRefinementRequest,
+    scene: &str,
+    pinned: Option<&PinnedDrawing>,
+) -> String {
     let has_feedback = !request.feedback.trim().is_empty();
     let has_source = request.source_image.is_some() || request.candidate_image.is_some();
     let mut direction = json!({"scene": scene, "caption": request.caption, "style": request.style});
@@ -3333,7 +3903,7 @@ fn refined_image_prompt(request: &StoryboardPageRefinementRequest, scene: &str) 
         &direction.to_string(),
         request.width,
         request.height,
-        has_source,
+        has_source || pinned.is_some(),
         &request.characters,
     );
     prompt
@@ -3359,7 +3929,300 @@ fn refined_image_prompt(request: &StoryboardPageRefinementRequest, scene: &str) 
     if request.region_target.is_some() {
         prompt.push_str("\nRender this independent image region only, preserving the requested scene and focal subject. Any reading rectangles are in this image's own frame. Other panels and text are placed separately by the editor.");
     }
+    if let Some(pinned) = pinned {
+        pinned.append_guidance(
+            &mut prompt,
+            request.explicit_user_instructions.as_deref(),
+            request.explicit_user_clarification.as_deref(),
+        );
+    }
     prompt
+}
+
+struct LocalIllustrationEdit {
+    image: DynamicImage,
+    digest: [u8; 32],
+    patches: Vec<PreparedLocalPatch>,
+}
+
+struct PreparedLocalPatch {
+    bounds: [u32; 4],
+    frame: LocalPatchFrame,
+    instruction: String,
+    images: Vec<Value>,
+}
+
+fn local_patch_pixel_boxes(
+    edits: &[LocalIllustrationPatch],
+    width: u32,
+    height: u32,
+) -> Result<Vec<[u32; 4]>, String> {
+    let mut boxes: Vec<[u32; 4]> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let [left, top, right, bottom] = local_patch_bounds(edit.rect, width, height)?;
+        if boxes
+            .iter()
+            .any(|&[l, t, r, b]| left < r && l < right && top < b && t < bottom)
+        {
+            return Err("ILLUSTRATION_LOCAL_EDIT_INVALID".into());
+        }
+        boxes.push([left, top, right, bottom]);
+    }
+    Ok(boxes)
+}
+
+fn square_patch_reference(
+    source: &DynamicImage,
+    [left, top, right, bottom]: [u32; 4],
+) -> (LocalPatchFrame, DynamicImage) {
+    let patch_span = (right - left).max(bottom - top);
+    // Use a square so the generator can keep its framing at a supported aspect ratio.
+    let side = (patch_span + patch_span / 2).min(source.width().max(source.height()));
+    let width = side.min(source.width());
+    let height = side.min(source.height());
+    let x = ((left + right) / 2)
+        .saturating_sub(side / 2)
+        .min(source.width() - width);
+    let y = ((top + bottom) / 2)
+        .saturating_sub(side / 2)
+        .min(source.height() - height);
+    let resolution = side.min(STORYBOARD_REFERENCE_DIMENSION);
+    let crop = source.crop_imm(x, y, width, height);
+    let reference = if width == side && height == side {
+        crop.thumbnail(resolution, resolution)
+    } else {
+        let scale = |dimension: u32| ((dimension * resolution) / side).max(1);
+        let mut square = RgbaImage::new(resolution, resolution);
+        image::imageops::replace(
+            &mut square,
+            &crop
+                .thumbnail_exact(scale(width), scale(height))
+                .into_rgba8(),
+            0,
+            0,
+        );
+        DynamicImage::ImageRgba8(square)
+    };
+    (
+        LocalPatchFrame {
+            left: x,
+            top: y,
+            width: side,
+            height: side,
+        },
+        reference,
+    )
+}
+
+fn prepare_local_patches(
+    workspace: &Path,
+    source: &DynamicImage,
+    edits: &[LocalIllustrationPatch],
+    attachments: &[String],
+) -> Result<Vec<PreparedLocalPatch>, String> {
+    let boxes = local_patch_pixel_boxes(edits, source.width(), source.height())?;
+    let references = review_references(&[], attachments)?;
+    let mut supplemental = Vec::new();
+    append_storyboard_reference_images(
+        workspace,
+        &mut supplemental,
+        &references,
+        MAX_STORYBOARD_ATTACHMENTS - 1,
+    )?;
+    edits
+        .iter()
+        .zip(boxes)
+        .map(|(edit, bounds)| {
+            let (frame, crop) = square_patch_reference(source, bounds);
+            let mut images = Vec::new();
+            push_storyboard_attachment(
+                &mut images,
+                "Editable square crop of the actual starting artwork. Match this exact frame.",
+                &crop,
+            )?;
+            images.extend(supplemental.iter().cloned());
+            Ok(PreparedLocalPatch {
+                bounds,
+                frame,
+                instruction: edit.instruction.clone(),
+                images,
+            })
+        })
+        .collect()
+}
+
+struct RenderedLocalPatch {
+    bounds: [u32; 4],
+    frame: LocalPatchFrame,
+    bytes: Vec<u8>,
+    usage: Option<CodexTokenUsage>,
+}
+
+async fn render_local_patch(
+    app: &AppHandle,
+    request: &StoryboardPageRefinementRequest,
+    patch: PreparedLocalPatch,
+) -> Result<RenderedLocalPatch, String> {
+    let PreparedLocalPatch {
+        bounds,
+        frame,
+        instruction,
+        images,
+    } = patch;
+    let [left, top, right, bottom] = bounds;
+    let region = json!({
+        "x": f64::from(left - frame.left) / f64::from(frame.width),
+        "y": f64::from(top - frame.top) / f64::from(frame.height),
+        "width": f64::from(right - left) / f64::from(frame.width),
+        "height": f64::from(bottom - top) / f64::from(frame.height),
+    });
+    let prompt = format!(
+        "Edit the attached square crop, using the exact same square crop and scale in the result. \
+         The allowed edit rectangle, normalized from the crop's top left, is {region}. \
+         Apply this one change inside that rectangle: {}. \
+         Keep the surrounding pixels, positions, lighting, existing colors and texture consistent with the crop, especially at the rectangle's boundary. \
+         Use any other image only as reference for this one change. Return one edited square image with no guides, border or lettering unless the change explicitly asks for lettering.",
+        json!(instruction),
+    );
+    let (bytes, usage) = run_storyboard_image_turn(
+        app,
+        &request.request_id,
+        &request.model,
+        request.effort.as_deref(),
+        prompt,
+        images,
+        STORYBOARD_ILLUSTRATION_INSTRUCTIONS,
+    )
+    .await?;
+    Ok(RenderedLocalPatch {
+        bounds,
+        frame,
+        bytes,
+        usage,
+    })
+}
+
+async fn render_local_patches(
+    app: &AppHandle,
+    request: &StoryboardPageRefinementRequest,
+    patches: Vec<PreparedLocalPatch>,
+) -> Result<Vec<RenderedLocalPatch>, String> {
+    let mut rendered = Vec::with_capacity(patches.len());
+    let mut pending = patches.into_iter();
+    while let Some(first) = pending.next() {
+        let first = render_local_patch(app, request, first);
+        if let Some(second) = pending.next() {
+            let (first, second) =
+                tokio::try_join!(first, render_local_patch(app, request, second))?;
+            rendered.extend([first, second]);
+        } else {
+            rendered.push(first.await?);
+        }
+    }
+    Ok(rendered)
+}
+
+fn composite_local_patches(
+    source: DynamicImage,
+    rendered: Vec<RenderedLocalPatch>,
+) -> Result<Vec<u8>, String> {
+    let composite = rendered.into_iter().try_fold(source, |base, patch| {
+        let generated = decode_image_bytes(&patch.bytes, "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")?;
+        composite_local_patch(base, generated, patch.bounds, patch.frame)
+    })?;
+    encode_png(&composite)
+}
+
+fn local_patch_usage(rendered: &[RenderedLocalPatch]) -> Option<ChatTokenUsage> {
+    let mut usage = ChatTokenUsage::zero();
+    for patch in rendered {
+        usage.accumulate(patch.usage.clone().map(ChatTokenUsage::from));
+    }
+    usage.present()
+}
+
+struct PageRefinementInput {
+    images: Vec<Value>,
+    local: Option<LocalIllustrationEdit>,
+    style: String,
+    pinned: Option<PinnedDrawing>,
+    pinned_revision: Option<String>,
+}
+
+fn prepare_page_refinement(
+    workspace: &Path,
+    request: &StoryboardPageRefinementRequest,
+    source: Option<&StoryboardImageSource>,
+) -> Result<PageRefinementInput, String> {
+    let state = project_storage::load_state(workspace)?;
+    request.verify_source(workspace, &state)?;
+    let pinned = request
+        .target()
+        .map(|target| PinnedDrawing::from_project(&state, target))
+        .transpose()?
+        .flatten();
+    let pinned_revision = pinned.as_ref().map(|_| state.last_modified.clone());
+    let references =
+        current_illustration_references(state.storyboard.as_ref(), &request.references);
+    let style = if request.expected_last_modified.is_some() {
+        state
+            .storyboard
+            .as_ref()
+            .map(|board| board.style.clone())
+            .unwrap_or_default()
+    } else {
+        request.style.clone()
+    };
+    let local = (request.edit_rect.is_some() || request.local_edits.is_some())
+        .then(|| {
+            let bytes = request.local_source_bytes(workspace)?;
+            let digest = Sha256::digest(&bytes).into();
+            let image = decode_image_bytes(&bytes, "ILLUSTRATION_LOCAL_EDIT_INVALID")?;
+            if let Some(rect) = request.edit_rect {
+                local_patch_bounds(rect, image.width(), image.height())?;
+            }
+            let patches = request
+                .local_edits
+                .as_deref()
+                .map(|edits| prepare_local_patches(workspace, &image, edits, &request.attachments))
+                .transpose()?
+                .unwrap_or_default();
+            Ok::<_, String>(LocalIllustrationEdit {
+                image,
+                digest,
+                patches,
+            })
+        })
+        .transpose()?;
+    let images = if request.local_edits.is_some() && request.supplied_scene().is_some() {
+        Vec::new()
+    } else if request.region_target.is_some() || local.is_some() || pinned.is_some() {
+        prepare_storyboard_images_with_base(
+            workspace,
+            source,
+            &references,
+            &[],
+            &request.characters,
+            &request.attachments,
+            local.as_ref().map(|local| (&local.image, local.digest)),
+            pinned.as_ref(),
+        )?
+    } else {
+        prepare_page_refinement_images(
+            workspace,
+            source,
+            &references,
+            &request.characters,
+            &request.attachments,
+        )?
+    };
+    Ok(PageRefinementInput {
+        images,
+        local,
+        style,
+        pinned,
+        pinned_revision,
+    })
 }
 
 async fn run_page_refinement(
@@ -3371,48 +4234,14 @@ async fn run_page_refinement(
     emit_progress(app, &request.request_id, "preparing-request");
     let attachment_workspace = workspace.to_path_buf();
     let capture = (*request).clone();
-    let (attachments, local, style) = tauri::async_runtime::spawn_blocking(move || {
-        let state = project_storage::load_state(&attachment_workspace)?;
-        capture.verify_source(&attachment_workspace, &state)?;
-        let references =
-            current_illustration_references(state.storyboard.as_ref(), &capture.references);
-        let style = if capture.expected_last_modified.is_some() {
-            state
-                .storyboard
-                .as_ref()
-                .map(|board| board.style.clone())
-                .unwrap_or_default()
-        } else {
-            capture.style.clone()
-        };
-        let mut local = None;
-        if let Some(rect) = capture.edit_rect {
-            let bytes = capture.local_source_bytes(&attachment_workspace)?;
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let image = decode_image_bytes(&bytes, "ILLUSTRATION_LOCAL_EDIT_INVALID")?;
-            local_patch_bounds(rect, image.width(), image.height())?;
-            local = Some((image, digest, rect));
-        }
-        let images = if capture.region_target.is_some() || local.is_some() {
-            prepare_storyboard_images_with_base(
-                &attachment_workspace,
-                source.as_ref(),
-                &references,
-                &[],
-                &capture.characters,
-                &capture.attachments,
-                local.as_ref().map(|(image, _, _)| image),
-            )?
-        } else {
-            prepare_page_refinement_images(
-                &attachment_workspace,
-                source.as_ref(),
-                &references,
-                &capture.characters,
-                &capture.attachments,
-            )?
-        };
-        Ok::<_, String>((images, local, style))
+    let PageRefinementInput {
+        images,
+        local,
+        style,
+        pinned,
+        pinned_revision,
+    } = tauri::async_runtime::spawn_blocking(move || {
+        prepare_page_refinement(&attachment_workspace, &capture, source.as_ref())
     })
     .await
     .map_err(|_| "CODEX_IMAGE_START_FAILED")??;
@@ -3423,41 +4252,65 @@ async fn run_page_refinement(
         emit_progress(app, &request.request_id, "refining-scene");
         timeout(
             SCENE_REFINEMENT_TIMEOUT,
-            plan_refined_scene(request, attachments.clone()),
+            plan_refined_scene(request, images.clone(), pinned.as_ref()),
         )
         .await
         .map_err(|_| "CODEX_TIMEOUT")??
     };
     let mut drawing_request = (*request).clone();
     drawing_request.style = style;
-    if let Some((base, _, _)) = &local {
-        (drawing_request.width, drawing_request.height) = base.dimensions();
+    if let Some(local) = &local {
+        (drawing_request.width, drawing_request.height) = local.image.dimensions();
     }
-    let prompt = refined_image_prompt(&drawing_request, &scene);
-    let (bytes, usage) = timeout(
-        CODEX_IMAGE_TIMEOUT,
-        run_storyboard_image_turn(
-            app,
-            &request.request_id,
-            &request.model,
-            request.effort.as_deref(),
-            prompt,
-            attachments,
-            STORYBOARD_ILLUSTRATION_INSTRUCTIONS,
-        ),
-    )
-    .await
-    .map_err(|_| "CODEX_TIMEOUT")??;
-    let (bytes, local_digest) = if let Some((base, digest, rect)) = local {
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            let generated = decode_image_bytes(&bytes, "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")?;
-            encode_png(&composite_local_illustration(base, generated, rect)?)
-        })
+    let multi_patch = request.local_edits.as_deref();
+    let mut patch_usage = None;
+    let (bytes, usage, local_digest) = if multi_patch.is_some() {
+        let LocalIllustrationEdit {
+            image,
+            digest,
+            patches,
+        } = local.ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
+        let rendered = timeout(
+            CODEX_IMAGE_TIMEOUT,
+            render_local_patches(app, request, patches),
+        )
         .await
-        .map_err(|_| "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")??;
-        (bytes, Some(digest))
+        .map_err(|_| "CODEX_TIMEOUT")??;
+        patch_usage = local_patch_usage(&rendered);
+        let bytes =
+            tauri::async_runtime::spawn_blocking(move || composite_local_patches(image, rendered))
+                .await
+                .map_err(|_| "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")??;
+        (bytes, None, Some(digest))
     } else {
-        (bytes, None)
+        let prompt = refined_image_prompt(&drawing_request, &scene, pinned.as_ref());
+        let (bytes, usage) = timeout(
+            CODEX_IMAGE_TIMEOUT,
+            run_storyboard_image_turn(
+                app,
+                &request.request_id,
+                &request.model,
+                request.effort.as_deref(),
+                prompt,
+                images,
+                STORYBOARD_ILLUSTRATION_INSTRUCTIONS,
+            ),
+        )
+        .await
+        .map_err(|_| "CODEX_TIMEOUT")??;
+        if let (Some(rect), Some(LocalIllustrationEdit { image, digest, .. })) =
+            (request.edit_rect, local)
+        {
+            let bytes = tauri::async_runtime::spawn_blocking(move || {
+                let generated = decode_image_bytes(&bytes, "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")?;
+                encode_png(&composite_local_illustration(image, generated, rect)?)
+            })
+            .await
+            .map_err(|_| "ILLUSTRATION_LOCAL_EDIT_ALIGNMENT")??;
+            (bytes, usage, Some(digest))
+        } else {
+            (bytes, usage, None)
+        }
     };
     let manager = app.state::<ProjectManager>();
     let _guard = manager
@@ -3465,8 +4318,12 @@ async fn run_page_refinement(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     project_operations::require_workspace(&manager, &request.workspace_id)?;
-    if request.expected_last_modified.is_some() {
-        request.verify_source(workspace, &project_storage::load_state(workspace)?)?;
+    if request.expected_last_modified.is_some() || pinned_revision.is_some() {
+        let state = project_storage::load_state(workspace)?;
+        if pinned_revision.is_some_and(|expected| state.last_modified != expected) {
+            return Err("STALE_PROJECT_STATE".into());
+        }
+        request.verify_source(workspace, &state)?;
     }
     if let Some(expected) = local_digest {
         let digest: [u8; 32] = Sha256::digest(request.local_source_bytes(workspace)?).into();
@@ -3474,18 +4331,35 @@ async fn run_page_refinement(
             return Err("ILLUSTRATION_REVIEW_SOURCE_CHANGED".into());
         }
     }
-    let candidate = save_illustration_candidate(
-        app,
-        workspace,
-        &request.request_id,
-        request.target(),
-        bytes,
-        usage,
-    )?;
+    let (filename, usage) = if let Some(edits) = multi_patch {
+        let target = request.target().ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
+        let revision = request
+            .expected_last_modified
+            .as_deref()
+            .ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
+        let digest = local_digest.ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
+        let receipt = local_patch_receipt(&hex::encode(digest), revision, edits);
+        emit_progress(app, &request.request_id, "saving-candidate");
+        let (filename, _, _) =
+            persist_candidate_with_receipt(workspace, bytes, Some((target, &receipt)))?;
+        (filename, patch_usage)
+    } else {
+        let result = save_illustration_candidate(
+            app,
+            workspace,
+            &request.request_id,
+            request.target(),
+            bytes,
+            usage,
+        )?;
+        (result.filename, result.usage.map(ChatTokenUsage::from))
+    };
     Ok(StoryboardPageRefinementResult {
-        filename: candidate.filename,
+        filename,
         scene,
         edit_rect: request.edit_rect,
+        edit_rects: multi_patch.map(|edits| edits.iter().map(|edit| edit.rect).collect()),
+        usage,
     })
 }
 
@@ -3519,7 +4393,7 @@ pub async fn storyboard_revise_scene(
         &request.workspace_id,
         &request.request_id,
         SCENE_REFINEMENT_TIMEOUT,
-        plan_refined_scene(&request, vec![]),
+        plan_refined_scene(&request, vec![], None),
     )
     .await
 }
@@ -4098,6 +4972,86 @@ mod tests {
     }
 
     #[test]
+    fn pinned_illustration_patch_uses_selected_artwork_pixels_and_keeps_the_pin_immutable() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let pinned_ref = write_test_reference(path, [240, 1, 80, 255]);
+        let pin_path = super::storyboard_assets::reference_path(path, &pinned_ref).unwrap();
+        let original_pin = super::fs::read(&pin_path).unwrap();
+        let state = ProjectState {
+            last_modified: "revision-1".into(),
+            canvas_width: 128,
+            canvas_height: 96,
+            visible_images: vec!["current.png".into()],
+            storyboard: Some(Storyboard {
+                page_ids: vec!["body".into()],
+                illustration_baselines: [(
+                    "body".into(),
+                    [(
+                        "@page".into(),
+                        super::IllustrationBaseline {
+                            reference: pinned_ref,
+                            accepted_changes: vec!["Keep the green scarf from now on.".into()],
+                            accepted_restyle: true,
+                        },
+                    )]
+                    .into(),
+                )]
+                .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::project_storage::save_state(path, &state).unwrap();
+        super::fs::write(
+            path.join("current.png"),
+            super::encode_png(&storyboard_test_image([210, 150, 100, 255])).unwrap(),
+        )
+        .unwrap();
+        let draft = RgbaImage::from_fn(128, 96, |x, y| Rgba([20, x as u8, y as u8, 255]));
+        let filename = super::persist_candidate(
+            path,
+            super::encode_png(&DynamicImage::ImageRgba8(draft.clone())).unwrap(),
+        )
+        .unwrap()
+        .0;
+        let mut job = refinement_request_input();
+        job["pageId"] = json!("body");
+        job["language"] = json!("zh-CN");
+        job["candidateImage"] = json!(filename);
+        job["expectedLastModified"] = json!("revision-1");
+        job["editRect"] = json!({"x":0.25,"y":0.25,"width":0.25,"height":0.25});
+        job["explicitUserInstructions"] = json!("Give the fox a small smile.");
+        job["feedback"] = json!("Repair the mouth near the window.");
+        let request: StoryboardPageRefinementRequest = serde_json::from_value(job).unwrap();
+        let target = request.target().unwrap();
+        let directory = super::candidate_directory(path).unwrap();
+        super::write_candidate_asset(&target.receipt(&directory, &filename), b"1").unwrap();
+        let source = request.validate().unwrap();
+        let input = super::prepare_page_refinement(path, &request, source.as_ref()).unwrap();
+        let prompt = super::refined_image_prompt(&request, &request.scene, input.pinned.as_ref());
+        assert!(prompt.contains("Give the fox a small smile."));
+        assert!(prompt.contains("Keep the green scarf from now on."));
+        assert!(prompt.contains("\"acceptedRestyle\":true"));
+        assert_eq!(input.images[0]["text"], super::PINNED_ARTWORK_LABEL);
+        assert_eq!(input.images[2]["text"], super::APPROVED_ARTWORK_LABEL);
+        assert_eq!(input.images[4]["text"], super::STARTING_DRAFT_LABEL);
+        let patch = input.local.unwrap();
+        let generated =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 48, Rgba([1, 2, 3, 255])));
+        let patched =
+            super::composite_local_illustration(patch.image, generated, request.edit_rect.unwrap())
+                .unwrap();
+        for (x, y, expected) in draft.enumerate_pixels() {
+            if !(32..64).contains(&x) || !(24..48).contains(&y) {
+                assert_eq!(patched.get_pixel(x, y), *expected);
+            }
+        }
+        assert_eq!(patched.get_pixel(48, 36), Rgba([1, 2, 3, 255]));
+        assert_eq!(super::fs::read(pin_path).unwrap(), original_pin);
+    }
+
+    #[test]
     fn continuity_local_compositing_keeps_every_outside_pixel_and_feathers_inside() {
         let (width, height) = (128, 96);
         let original = RgbaImage::from_fn(width, height, |x, y| Rgba([x as u8, y as u8, 10, 255]));
@@ -4147,6 +5101,186 @@ mod tests {
             result.get_pixel((left + right) / 2, center_y),
             &Rgba([230, 46, 60, 255])
         );
+    }
+
+    fn split_patch_request() -> Value {
+        let mut request = refinement_request_input();
+        request["pageId"] = json!("body");
+        request["expectedLastModified"] = json!("revision-1");
+        request["sourceImage"] = json!("current.png");
+        request["localEdits"] = json!([
+            {"rect":{"x":0.125,"y":0.125,"width":0.25,"height":0.25},"instruction":"Lift her gaze."},
+            {"rect":{"x":0.625,"y":0.625,"width":0.25,"height":0.25},"instruction":"Open her left hand."}
+        ]);
+        request
+    }
+
+    #[test]
+    fn split_patch_request_rejects_overlaps_small_pixel_boxes_and_missing_scope() {
+        let valid = |request: &Value| {
+            serde_json::from_value::<StoryboardPageRefinementRequest>(request.clone())
+                .unwrap()
+                .validate()
+                .is_ok()
+        };
+        let mut request = split_patch_request();
+        assert!(valid(&request));
+        let edits: Vec<super::LocalIllustrationPatch> =
+            serde_json::from_value(request["localEdits"].clone()).unwrap();
+        assert!(super::local_patch_pixel_boxes(&edits, 8, 8).is_err());
+        for invalid in [
+            ("sourceImage", Value::Null),
+            ("expectedLastModified", Value::Null),
+            ("pageId", Value::Null),
+            ("editRect", request["localEdits"][0]["rect"].clone()),
+            ("localEdits", json!([request["localEdits"][0].clone()])),
+        ] {
+            let mut request = request.clone();
+            request[invalid.0] = invalid.1;
+            assert!(!valid(&request));
+        }
+        request["localEdits"][1]["instruction"] = json!("🦊".repeat(251));
+        assert!(!valid(&request));
+        request["localEdits"][1]["instruction"] = json!("Open her left hand.");
+        request["localEdits"][1]["rect"]["x"] = json!(0.20);
+        request["localEdits"][1]["rect"]["y"] = json!(0.20);
+        assert!(!valid(&request));
+        let overlap: Vec<super::LocalIllustrationPatch> =
+            serde_json::from_value(request["localEdits"].clone()).unwrap();
+        assert!(super::local_patch_pixel_boxes(&overlap, 128, 96).is_err());
+        request["localEdits"][1]["rect"]["x"] = json!(0.375);
+        assert!(valid(&request));
+    }
+
+    #[test]
+    fn split_patch_composite_preserves_every_other_pixel_and_writes_one_scoped_receipt() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let request: StoryboardPageRefinementRequest =
+            serde_json::from_value(split_patch_request()).unwrap();
+        let edits = request.local_edits.as_deref().unwrap();
+        let source = RgbaImage::from_fn(128, 96, |x, y| Rgba([x as u8, y as u8, 100, 255]));
+        let image = DynamicImage::ImageRgba8(source.clone());
+        let original = super::encode_png(&image).unwrap();
+        super::fs::write(path.join("current.png"), &original).unwrap();
+        let digest = hex::encode(<super::Sha256 as super::Digest>::digest(&original));
+        let patches = super::prepare_local_patches(path, &image, edits, &[]).unwrap();
+        let colored = [[215, 10, 20, 255], [10, 30, 215, 255]];
+        let renders = |misalign_second| {
+            patches
+                .iter()
+                .zip(colored)
+                .enumerate()
+                .map(|(index, (patch, color))| {
+                    assert_eq!(patch.images.len(), 2);
+                    let reference = patch.images[1]["url"].as_str().unwrap();
+                    let crop =
+                        image::load_from_memory(&super::decode_image_output(reference).unwrap())
+                            .unwrap()
+                            .into_rgba8();
+                    assert_eq!(crop.width(), crop.height());
+                    assert_eq!(
+                        crop.get_pixel(0, 0),
+                        source.get_pixel(patch.frame.left, patch.frame.top)
+                    );
+                    let output = RgbaImage::from_pixel(
+                        64,
+                        if misalign_second && index == 1 {
+                            32
+                        } else {
+                            64
+                        },
+                        Rgba(color),
+                    );
+                    super::RenderedLocalPatch {
+                        bounds: patch.bounds,
+                        frame: patch.frame,
+                        bytes: super::encode_png(&DynamicImage::ImageRgba8(output)).unwrap(),
+                        usage: Some(super::CodexTokenUsage {
+                            input_tokens: 10,
+                            cached_input_tokens: 2,
+                            cache_write_input_tokens: 1,
+                            output_tokens: 3,
+                            reasoning_output_tokens: 1,
+                            total_tokens: 13,
+                        }),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(super::composite_local_patches(image.clone(), renders(true)).is_err());
+        assert!(!path.join(super::CANDIDATE_DIRECTORY).exists());
+        let rendered = renders(false);
+        assert_eq!(
+            super::local_patch_usage(&rendered).unwrap().total_tokens,
+            Some(26)
+        );
+        let bytes = super::composite_local_patches(image, rendered).unwrap();
+        let result = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        let boxes = super::local_patch_pixel_boxes(edits, source.width(), source.height()).unwrap();
+        assert_eq!(result.dimensions(), source.dimensions());
+        for (x, y, pixel) in result.enumerate_pixels() {
+            if boxes
+                .iter()
+                .all(|&[l, t, r, b]| x < l || x >= r || y < t || y >= b)
+            {
+                assert_eq!(pixel, source.get_pixel(x, y), "protected pixel ({x}, {y})");
+            }
+        }
+        for ([l, t, r, b], color) in boxes.into_iter().zip(colored) {
+            assert_eq!(result.get_pixel((l + r) / 2, (t + b) / 2), &Rgba(color));
+            assert_eq!(
+                result.get_pixel(l, (t + b) / 2),
+                source.get_pixel(l, (t + b) / 2)
+            );
+        }
+
+        let target = request.target().unwrap();
+        let receipt = super::local_patch_receipt(&digest, "revision-1", edits);
+        let (name, _, _) =
+            super::persist_candidate_with_receipt(path, bytes, Some((target, &receipt))).unwrap();
+        let scope = |target, source_digest, revision, edits| {
+            super::require_local_patch_candidate_scope(
+                path,
+                &name,
+                target,
+                source_digest,
+                revision,
+                edits,
+            )
+        };
+        assert!(scope(target, &digest, "revision-1", edits).is_ok());
+        assert!(scope(target, "other-source", "revision-1", edits).is_err());
+        assert!(scope(target, &digest, "revision-2", edits).is_err());
+        assert!(scope(
+            super::IllustrationCandidateTarget {
+                page_id: "another-page",
+                ..target
+            },
+            &digest,
+            "revision-1",
+            edits
+        )
+        .is_err());
+        let reversed = [edits[1].clone(), edits[0].clone()];
+        assert!(super::require_local_patch_candidate_scope(
+            path,
+            &name,
+            target,
+            &digest,
+            "revision-1",
+            &reversed
+        )
+        .is_err());
+        assert!(super::require_illustration_candidate_scope(path, &name, target).is_ok());
+        assert_eq!(
+            super::fs::read_dir(path.join(super::CANDIDATE_DIRECTORY))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert!(!path.join(&name).exists());
+        assert_eq!(super::fs::read(path.join("current.png")).unwrap(), original);
     }
 
     #[test]
@@ -4321,7 +5455,7 @@ mod tests {
         ]);
         let request: StoryboardPageRefinementRequest = serde_json::from_value(payload).unwrap();
         assert!(request.validate().is_ok());
-        assert!(super::refined_image_prompt(&request, "Moon").contains("own frame"));
+        assert!(super::refined_image_prompt(&request, "Moon", None).contains("own frame"));
     }
 
     #[test]
@@ -4401,20 +5535,19 @@ mod tests {
     #[test]
     fn existing_art_refinement_only_uses_reading_regions_with_compatible_feedback() {
         let mut request = refinement_request();
-        assert!(
-            !super::refined_image_prompt(&request, &request.scene).contains("<page_text_regions>")
-        );
+        assert!(!super::refined_image_prompt(&request, &request.scene, None)
+            .contains("<page_text_regions>"));
         request.text_regions = serde_json::from_value(json!([
             {"layer":"main","x":0.3,"y":0.65,"width":0.4,"height":0.2}
         ]))
         .unwrap();
-        let new_art = super::refined_image_prompt(&request, &request.scene);
+        let new_art = super::refined_image_prompt(&request, &request.scene, None);
         assert!(new_art.contains("naturally quieter tonal areas"));
         for use_candidate in [false, true] {
             request.source_image = (!use_candidate).then(|| "approved.png".to_owned());
             request.candidate_image =
                 use_candidate.then(|| format!("codex-{}.png", "a".repeat(64)));
-            let prompt = super::refined_image_prompt(&request, &request.scene);
+            let prompt = super::refined_image_prompt(&request, &request.scene, None);
             assert!(prompt.contains("only if the latest feedback asks for better text readability"));
             assert!(
                 prompt.contains("Otherwise preserve the original composition and unrelated areas")
@@ -4424,7 +5557,7 @@ mod tests {
             assert!(!prompt.contains("naturally quieter tonal areas"));
         }
         request.feedback.clear();
-        let reroll = super::refined_image_prompt(&request, &request.scene);
+        let reroll = super::refined_image_prompt(&request, &request.scene, None);
         assert!(reroll.contains("another interpretation"));
         assert!(reroll.contains("naturally quieter tonal areas"));
     }
@@ -4472,7 +5605,7 @@ mod tests {
                 "CODEX_INVALID_RESPONSE"
             );
         }
-        let prompt = super::refined_image_prompt(&request, scene);
+        let prompt = super::refined_image_prompt(&request, scene, None);
         for detail in [
             scene,
             request.feedback.as_str(),
@@ -4486,7 +5619,7 @@ mod tests {
         }
         assert!(!prompt.contains(&request.scene));
         request.feedback = "  \n".to_string();
-        let prompt = super::refined_image_prompt(&request, &request.scene);
+        let prompt = super::refined_image_prompt(&request, &request.scene, None);
         assert!(prompt.contains(&request.scene));
         assert!(!prompt.contains("latestVisualFeedback"));
         assert!(prompt.contains("another interpretation"));
@@ -4537,7 +5670,7 @@ mod tests {
         assert!(request.validate().is_ok());
         assert!(request.validate_text_revision().is_err());
         assert_eq!(request.supplied_scene(), Some(scene));
-        let prompt = super::refined_image_prompt(&request, request.supplied_scene().unwrap());
+        let prompt = super::refined_image_prompt(&request, request.supplied_scene().unwrap(), None);
         assert!(prompt.contains(scene));
         assert!(prompt.contains(&request.feedback));
         assert!(!prompt.contains(&request.scene));
@@ -4686,6 +5819,154 @@ mod tests {
             &request.restyle_plan
         )
         .is_ok());
+
+        let mut state = state;
+        let pin = write_test_reference(path, [100, 90, 45, 255]);
+        state
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .illustration_baselines
+            .insert(
+                scope.page_id.into(),
+                [(
+                    "@page".into(),
+                    super::IllustrationBaseline {
+                        reference: pin,
+                        accepted_changes: vec!["Make the scarf red.".into()],
+                        accepted_restyle: true,
+                    },
+                )]
+                .into(),
+            );
+        super::project_storage::save_state(path, &state).unwrap();
+        assert_eq!(
+            super::prepare_restyle_draw(path, &request).unwrap_err(),
+            "ILLUSTRATION_RESTYLE_PLAN_CHANGED"
+        );
+        let sources = super::resolve_restyle_sources(
+            path,
+            &state,
+            scope,
+            &settings,
+            "revision-1",
+            Some("original.png"),
+            None,
+        )
+        .unwrap();
+        let mut request = request;
+        request.restyle_plan = super::RestylePlan::new(
+            "A fox in a red scarf faces left beside a window.".into(),
+            "Change the linework to dry gouache.".into(),
+            &sources.asset_digest,
+        )
+        .unwrap();
+        request.explicit_user_instructions = Some("Change only the outline treatment.".into());
+        let (prompt, images) = super::prepare_restyle_draw(path, &request).unwrap();
+        assert!(prompt.contains("Change only the outline treatment."));
+        assert!(prompt.contains("Make the scarf red."));
+        assert!(prompt.contains("\"acceptedRestyle\":true"));
+        assert!(!prompt.contains("OLD BOOK STYLE"));
+        let labels: Vec<_> = images
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0], super::PINNED_ARTWORK_LABEL);
+        assert_eq!(labels[1], super::APPROVED_ARTWORK_LABEL);
+        assert!(labels[2].starts_with("Target style sample 1."));
+    }
+
+    #[test]
+    fn pinned_illustration_roles_are_scoped_deduplicated_and_budgeted_by_bytes() {
+        let workspace = super::TaskDirectory::create().unwrap();
+        let path = workspace.path();
+        let pixels = |value: u8| [value, 12, 65, 255];
+        let png = |value| super::encode_png(&storyboard_test_image(pixels(value))).unwrap();
+        let target = super::IllustrationCandidateTarget {
+            page_id: "body",
+            region_id: Some("left"),
+            language: "en-US",
+        };
+        let other = super::IllustrationCandidateTarget {
+            region_id: Some("right"),
+            ..target
+        };
+        let generated = |value, scope: super::IllustrationCandidateTarget<'_>| {
+            let name = super::persist_candidate(path, png(value)).unwrap().0;
+            let directory = super::candidate_directory(path).unwrap();
+            super::write_candidate_asset(&scope.receipt(&directory, &name), b"1").unwrap();
+            name
+        };
+        let draft = generated(3, target);
+        let candidate = generated(4, target);
+        let comparison = generated(5, target);
+        let unrelated = generated(6, other);
+        let baseline = super::IllustrationBaseline {
+            reference: write_test_reference(path, pixels(1)),
+            ..Default::default()
+        };
+        let extras: Vec<_> = (7..13)
+            .map(|value| write_test_reference(path, pixels(value)))
+            .collect();
+        super::fs::write(path.join("current.png"), png(2)).unwrap();
+        let prepare = |draft| {
+            super::prepare_pinned_illustration_images(
+                path,
+                target,
+                &baseline,
+                super::IllustrationArtwork {
+                    approved: Some("current.png"),
+                    draft,
+                    candidate: Some(&candidate),
+                    comparison: Some(&comparison),
+                },
+                super::PinnedReferenceRoles::Ordinary {
+                    style: std::slice::from_ref(&baseline.reference),
+                    editor: &extras,
+                },
+            )
+        };
+        assert_eq!(
+            prepare(Some(&unrelated)).unwrap_err(),
+            "ILLUSTRATION_REVIEW_CANDIDATE_INVALID"
+        );
+        let panels = prepare(Some(&draft)).unwrap();
+        assert_eq!(panels.len(), super::MAX_STORYBOARD_ATTACHMENTS * 2);
+        let pin_label = panels[0]["text"].as_str().unwrap();
+        assert!(pin_label.starts_with(super::PINNED_ARTWORK_LABEL));
+        assert!(pin_label.contains("Also serves as: Style reference"));
+        assert!(panels[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains(super::APPROVED_ARTWORK_LABEL));
+        assert!(panels[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains(super::STARTING_DRAFT_LABEL));
+        assert_eq!(panels[4]["text"], super::REVIEW_CANDIDATE_LABEL);
+        assert_eq!(panels[6]["text"], super::COMPARISON_ARTWORK_LABEL);
+        assert!(panels[8]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Editor-supplied visual reference 6."));
+
+        super::fs::write(path.join("current.png"), png(1)).unwrap();
+        let aliased = prepare(Some(&draft)).unwrap();
+        assert!(aliased[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(super::APPROVED_ARTWORK_LABEL));
+        assert_eq!(aliased[2]["text"], super::STARTING_DRAFT_LABEL);
+        assert_eq!(aliased[4]["text"], super::REVIEW_CANDIDATE_LABEL);
+        assert_eq!(aliased[6]["text"], super::COMPARISON_ARTWORK_LABEL);
+
+        let pin_path = super::storyboard_assets::reference_path(path, &baseline.reference).unwrap();
+        super::fs::write(pin_path, png(2)).unwrap();
+        assert_eq!(
+            prepare(Some(&draft)).unwrap_err(),
+            "STORYBOARD_REFERENCE_INVALID"
+        );
     }
 
     #[test]

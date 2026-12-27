@@ -1,6 +1,6 @@
 use crate::codex_image_edit::{
-    restyle_artwork_bytes, style_fit_snapshot_reference, valid_image_filename, valid_refined_scene,
-    IllustrationCandidateTarget,
+    read_pinned_illustration_bytes, restyle_artwork_bytes, style_fit_snapshot_reference,
+    valid_image_filename, valid_refined_scene, IllustrationCandidateTarget,
 };
 use crate::project_model::ProjectState;
 use crate::storyboard_assets::{project_page_ids, validate_attachment_names};
@@ -169,7 +169,8 @@ pub(crate) fn resolve_restyle_sources(
     if original.is_some_and(|name| approved.as_deref() != Some(name)) {
         return Err("ILLUSTRATION_REVIEW_SOURCE_CHANGED".into());
     }
-    if approved.is_none() && draft.is_none() {
+    let baseline = target.baseline(state);
+    if approved.is_none() && draft.is_none() && baseline.is_none() {
         return Err("ILLUSTRATION_RESTYLE_SOURCE_MISSING".into());
     }
 
@@ -205,6 +206,11 @@ pub(crate) fn resolve_restyle_sources(
             restyle_artwork_bytes(workspace, name, Some(target)).map(|bytes| content_digest(&bytes))
         })
         .transpose()?;
+    let pinned_digest = baseline
+        .map(|baseline| {
+            read_pinned_illustration_bytes(workspace, baseline).map(|bytes| content_digest(&bytes))
+        })
+        .transpose()?;
     let mut style_assets = Vec::with_capacity(references.len());
     for name in &references {
         let digest = content_digest(&style_fit_snapshot_reference(workspace, name)?);
@@ -223,12 +229,18 @@ pub(crate) fn resolve_restyle_sources(
         style_assets.push((name, digest));
     }
 
-    let identity = json!({
+    let mut identity = json!({
         "workspace": workspace.file_name(), "revision": expected_revision,
         "page": target.page_id, "region": target.region_id, "language": target.language,
         "original": approved, "originalDigest": original_digest, "draft": draft, "draftDigest": draft_digest,
         "styleSource": settings.style_source, "projectStyle": style, "styleAssets": style_assets,
     });
+    if let Some(baseline) = baseline {
+        identity["pinnedBaseline"] = json!({
+            "digest": pinned_digest, "acceptedChanges": baseline.accepted_changes,
+            "acceptedRestyle": baseline.accepted_restyle,
+        });
+    }
     let characters = board
         .into_iter()
         .flat_map(|board| &board.characters)
