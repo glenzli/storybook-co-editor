@@ -136,6 +136,20 @@ pub struct PageSettings {
     pub hide_text: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SideTrim {
+    #[default]
+    Outer,
+    Spine,
+}
+
+impl SideTrim {
+    fn is_outer(&self) -> bool {
+        *self == Self::Outer
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct PrintSettings {
@@ -149,6 +163,8 @@ pub struct PrintSettings {
     pub binding_margin_mm: f64,
     pub hardware_margin_mm: f64,
     pub crop_marks: bool,
+    #[serde(skip_serializing_if = "SideTrim::is_outer")]
+    pub side_trim: SideTrim,
     pub double_sided: bool,
     pub offset_x: f64,
     pub offset_y: f64,
@@ -169,6 +185,7 @@ impl Default for PrintSettings {
             binding_margin_mm: 10.0,
             hardware_margin_mm: 0.0,
             crop_marks: true,
+            side_trim: SideTrim::default(),
             double_sided: true,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -740,7 +757,9 @@ fn valid_creation_language(tag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{NewStorybookOptions, ProjectSchemaVersion, ProjectState, PROJECT_SCHEMA_VERSION};
+    use super::{
+        NewStorybookOptions, ProjectSchemaVersion, ProjectState, SideTrim, PROJECT_SCHEMA_VERSION,
+    };
     use serde_json::json;
 
     fn assert_json_equivalent(actual: &serde_json::Value, expected: &serde_json::Value) {
@@ -772,8 +791,29 @@ mod tests {
         let source: serde_json::Value =
             serde_json::from_str(include_str!("../../../fixtures/project-v2.json")).unwrap();
         let state: ProjectState = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(state.print_settings.side_trim, SideTrim::Outer);
         let serialized = serde_json::to_value(state).unwrap();
         assert_json_equivalent(&serialized, &source);
+    }
+
+    #[test]
+    fn spine_side_trim_round_trips_with_marks_off_and_another_binding() {
+        use crate::project_storage::{load_state, save_state};
+        use crate::storyboard_jobs::TaskDirectory;
+        let mut state = ProjectState::default();
+        state.print_settings.binding_method = "saddle".to_owned();
+        state.print_settings.crop_marks = false;
+        state.print_settings.side_trim = SideTrim::Spine;
+        let directory = TaskDirectory::create().unwrap();
+
+        save_state(directory.path(), &state).unwrap();
+        let reloaded = load_state(directory.path()).unwrap();
+
+        assert_eq!(reloaded.print_settings.side_trim, SideTrim::Spine);
+        assert_eq!(reloaded.print_settings.binding_method, "saddle");
+        assert!(!reloaded.print_settings.crop_marks);
+        let serialized = serde_json::to_value(reloaded).unwrap();
+        assert_eq!(serialized["print_settings"]["side_trim"], "spine");
     }
 
     #[test]

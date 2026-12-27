@@ -28,6 +28,7 @@ function documentWithCanvases(...canvases: HTMLCanvasElement[]) {
 function side(ownerDocument: Document, ...slots: HTMLElement[]): HTMLElement {
   return {
     ownerDocument,
+    dataset: {},
     getBoundingClientRect: () => ({ width: 600, height: 400 }),
     querySelector: () => slots[0] ?? null,
     querySelectorAll: () => slots,
@@ -68,9 +69,10 @@ describe('rasterizePrintSheets', () => {
     });
 
     const exported: HTMLCanvasElement[] = [];
-    for await (const sheet of rasterizePrintSheets([front, blank, back], { scale: 5, capture, renderPage, onProgress })) {
-      expect([sheet.width, sheet.height]).toEqual([3000, 2000]);
-      exported.push(sheet);
+    for await (const { canvas, paperWidth, paperHeight } of rasterizePrintSheets([front, blank, back], { scale: 5, capture, renderPage, onProgress })) {
+      expect([canvas.width, canvas.height]).toEqual([3000, 2000]);
+      expect([paperWidth, paperHeight]).toEqual([600, 400]);
+      exported.push(canvas);
     }
 
     expect(exported).toEqual([opening.canvas, closing.canvas]);
@@ -89,6 +91,30 @@ describe('rasterizePrintSheets', () => {
     }
   });
 
+  it('retains the exact A5 width and centers the rounded spine-trim raster', async () => {
+    const main = documentWithCanvases(raster().canvas);
+    const clone = documentWithCanvases(raster().canvas);
+    const target = Object.assign(side(main.document, slot(0, 150, 300).element), {
+      dataset: { printSizing: 'exact' },
+      getBoundingClientRect: () => ({ width: 371.25, height: 525 }),
+    });
+    const capture = vi.fn<typeof html2canvas>(async (element, options) => {
+      await options!.onclone!(clone.document, element);
+      return options!.canvas!;
+    });
+
+    for await (const { canvas, paperWidth, paperHeight } of rasterizePrintSheets([target], {
+      scale: 5, capture, renderPage: async () => raster(1024, 1024).canvas,
+    })) {
+      expect([paperWidth, paperHeight]).toEqual([371.25, 525]);
+      expect([canvas.width, canvas.height]).toEqual([1856, 2625]);
+      const options = capture.mock.calls[0][1]!;
+      expect(options).toMatchObject({ width: 371.2, height: 525, y: 0 });
+      expect((paperWidth / 2 - options.x!) * 5).toBeCloseTo(canvas.width / 2);
+    }
+    expect(capture).toHaveBeenCalledOnce();
+  });
+
   it('excludes preview content inside slots while retaining the slots and external crop guides', async () => {
     const main = documentWithCanvases(raster().canvas);
     const clone = documentWithCanvases(raster().canvas);
@@ -103,10 +129,10 @@ describe('rasterizePrintSheets', () => {
       await options!.onclone!(clone.document, target);
       return options!.canvas!;
     };
-    for await (const sheet of rasterizePrintSheets([target], {
+    for await (const { canvas } of rasterizePrintSheets([target], {
       scale: 5, capture, renderPage: async () => raster(1024, 1024).canvas,
     })) {
-      expect(sheet.width).toBe(3000);
+      expect(canvas.width).toBe(3000);
     }
   });
 
@@ -165,7 +191,7 @@ describe('rasterizePrintSheets', () => {
       return options!.canvas!;
     });
     const consume = async () => {
-      for await (const canvas of rasterizePrintSheets([front, front], {
+      for await (const { canvas } of rasterizePrintSheets([front, front], {
         scale: 5, capture, renderPage: async () => raster(1024, 1024).canvas,
       })) {
         expect(canvas.width).toBe(3000);

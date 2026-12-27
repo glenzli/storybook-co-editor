@@ -156,6 +156,7 @@ export interface PrintSettings {
   binding_margin_mm: number;
   hardware_margin_mm: number;
   crop_marks: boolean;
+  side_trim?: 'outer' | 'spine';
   offset_x: number;
   offset_y: number;
   paper_alignment: 'center' | 'left' | 'top-left';

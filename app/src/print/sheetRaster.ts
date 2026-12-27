@@ -9,6 +9,13 @@ interface SheetRasterOptions {
   scale: number;
 }
 
+interface RasterizedPrintSide {
+  canvas: HTMLCanvasElement;
+  /** Physical sheet dimensions expressed in preview CSS pixels. */
+  paperWidth: number;
+  paperHeight: number;
+}
+
 function releaseCanvas(canvas: HTMLCanvasElement): void {
   canvas.width = 0;
   canvas.height = 0;
@@ -18,17 +25,21 @@ function releaseCanvas(canvas: HTMLCanvasElement): void {
 export async function* rasterizePrintSheets(
   targets: readonly HTMLElement[],
   options: SheetRasterOptions,
-): AsyncGenerator<HTMLCanvasElement> {
+): AsyncGenerator<RasterizedPrintSide> {
   const { capture, renderPage, scale, onProgress } = options;
   for (const [index, target] of targets.entries()) {
     // Preserve the existing policy of excluding completely blank imposed sides.
     if (target.querySelector(pageSlot)) {
       const sheet = target.ownerDocument.createElement('canvas');
       const bounds = target.getBoundingClientRect();
-      const width = Math.ceil(bounds.width);
-      const height = Math.ceil(bounds.height);
-      sheet.width = Math.floor(width * scale);
-      sheet.height = Math.floor(height * scale);
+      const exactSize = target.dataset.printSizing === 'exact';
+      const paperWidth = exactSize ? bounds.width : Math.ceil(bounds.width);
+      const paperHeight = exactSize ? bounds.height : Math.ceil(bounds.height);
+      const round = exactSize ? Math.round : Math.floor;
+      sheet.width = round(paperWidth * scale);
+      sheet.height = round(paperHeight * scale);
+      const width = exactSize ? sheet.width / scale : paperWidth;
+      const height = exactSize ? sheet.height / scale : paperHeight;
       try {
         const tiles: HTMLCanvasElement[] = [];
         const clone = { frame: null as Element | null };
@@ -37,6 +48,9 @@ export async function* rasterizePrintSheets(
             canvas: sheet,
             width,
             height,
+            // Center any raster rounding so the duplex mirror stays on the sheet's center.
+            x: (paperWidth - width) / 2,
+            y: (paperHeight - height) / 2,
             scale,
             useCORS: true,
             allowTaint: true,
@@ -73,7 +87,7 @@ export async function* rasterizePrintSheets(
           // The capture library removes its iframe only after a successful render.
           clone.frame?.remove();
         }
-        yield sheet;
+        yield { canvas: sheet, paperWidth, paperHeight };
       } finally {
         releaseCanvas(sheet);
       }

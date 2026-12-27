@@ -2,7 +2,8 @@ import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 're
 import { useProject } from './ProjectContext';
 import type { PrintSettings, ProjectState } from './project/model';
 import type { WorkspaceImageResolver } from './project/instance';
-import { calculateImposition } from './print/imposition';
+import { calculateImposition, calculateSpineTrimLayout, fitPrintPage, supportsSideTrim } from './print/imposition';
+import type { FittedPrintPage, ImposedSheet, PrintPageAlignment, SpineTrimLayout } from './print/imposition';
 import { rasterizePrintSheets } from './print/sheetRaster';
 import { ProImage } from './components/ProImage';
 import { CompositionArtwork } from './components/CompositionCanvas';
@@ -46,12 +47,15 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
             paper_alignment: 'center',
             auto_snap_content: true,
             crop_marks: true,
+            side_trim: 'outer',
             double_sided: true,
             offset_x: 0.0,
             offset_y: 0.0,
             ...s
         };
     }, [projectState?.print_settings]);
+    const allowSideTrim = supportsSideTrim(settings);
+    const spineSideTrim = allowSideTrim && settings.side_trim === 'spine';
 
     const [isExporting, setIsExporting] = useState(false);
     const [exportProgress, setExportProgress] = useState(0);
@@ -113,15 +117,15 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
             const pxPerMm = settings.paper_size === 'A3' ? 1.5 : (settings.paper_size === 'A5' ? 2.5 : 2.0);
             const scale = 5;
 
-            for await (const canvas of rasterizePrintSheets(Array.from(targets), {
+            for await (const { canvas, paperWidth, paperHeight } of rasterizePrintSheets(Array.from(targets), {
                 scale,
                 capture: html2canvas,
                 renderPage: pageIndex => renderExportPageToCanvas(exportPages[pageIndex]),
                 onProgress: (current, total) => setExportProgress(Math.round(current / total * 90)),
             })) {
                 checkPreview();
-                const widthMm = canvas.width / scale / pxPerMm;
-                const heightMm = canvas.height / scale / pxPerMm;
+                const widthMm = paperWidth / pxPerMm;
+                const heightMm = paperHeight / pxPerMm;
                 const orientation = widthMm > heightMm ? 'landscape' : 'portrait';
                 if (!pdf) {
                     pdf = new jsPDF({ orientation, unit: 'mm', format: [widthMm, heightMm] });
@@ -202,13 +206,13 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
     const [imageDims, setImageDims] = useState(() => new Map<string, { w: number; h: number } | null>());
     const composedPages = useMemo(() => new Set(exportPages.flatMap(page =>
         page.kind === 'story' && page.story.imageLayers ? [page.story.index] : [])), [exportPages]);
-    const waitingForCropBounds = settings.crop_marks && projectState?.visible_images.some((source, index) => (
+    const waitingForCropBounds = settings.crop_marks && !spineSideTrim && projectState?.visible_images.some((source, index) => (
         !composedPages.has(index) && !source.startsWith('blank://') && !imageDims.has(source)
     ));
     const canExport = renderedSheetCount >= imposedSheets.length && !waitingForCropBounds;
 
     const globalPageBounds = useMemo(() => {
-        if (!settings.crop_marks || !projectState?.visible_images) return null;
+        if (!settings.crop_marks || spineSideTrim || !projectState?.visible_images) return null;
         let minL = 0, maxR = 0, minT = 0, maxB = 0;
         let hasDims = false;
 
@@ -291,7 +295,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
         });
 
         return hasDims ? { minL, maxR, minT, maxB } : null;
-    }, [imageDims, composedPages, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
+    }, [imageDims, composedPages, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, spineSideTrim, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
     const handleImageLoad = (source: string, img: HTMLImageElement) => {
         if (source.startsWith('blank://')) return;
         const { naturalWidth: w, naturalHeight: h } = img;
@@ -304,43 +308,22 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
         });
     };
 
-    // Helper: render a complete page cell (image + text) inside a single canvas div.
-    // Both image and text share the same canvas coordinate system (canvas_width × canvas_height),
-    // then the canvas is CSS-transform-scaled to fit the page slot.
+    // Artwork and text share the same fitted page rectangle.
     const canvasW = projectState?.canvas_width || 1024;
     const canvasH = projectState?.canvas_height || 1024;
     
-    const renderPageCanvas = (pageIdx: number, slotW: number, slotH: number, objPos: string) => {
-        if (pageIdx === null || pageIdx === undefined) return null;
+    const renderFittedPageCanvas = (pageIdx: number, {
+        left, top, width: scaledW, height: scaledH, scale,
+    }: FittedPrintPage) => {
         const page = exportPages[pageIdx];
         if (!page) return null;
-        
-        // Scale canvas to fit slot
-        const S = Math.min(slotW / canvasW, slotH / canvasH);
-        const scaledW = canvasW * S;
-        const scaledH = canvasH * S;
-        
-        // Position the scaled canvas within the slot based on objPos
-        let left: number, top: number;
-        if (objPos === 'left center') {
-            left = 0;
-            top = (slotH - scaledH) / 2;
-        } else if (objPos === 'right center') {
-            left = slotW - scaledW;
-            top = (slotH - scaledH) / 2;
-        } else {
-            left = (slotW - scaledW) / 2;
-            top = (slotH - scaledH) / 2;
-        }
 
         return (
-            <div className="absolute" data-page-idx={pageIdx} style={{
+            <div className="relative overflow-hidden" data-page-idx={pageIdx} style={{
                 left: `${left}px`,
                 top: `${top}px`,
                 width: `${scaledW}px`,
                 height: `${scaledH}px`,
-                overflow: 'hidden',
-                position: 'relative',
             }}>
                 {page.kind === 'copyright' && <PublicationPagePreview page={page.publication} />}
                 {/* Image fills canvas with overflow handling */}
@@ -382,11 +365,55 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                     );
                 })())}
                 {page.kind === 'story' && page.story.textLayers.map(layer => (
-                    <StoryTextOverlay key={layer.id} layer={layer} pageWidth={page.story.width} pageHeight={page.story.height} scale={S} hideOnPdfExport />
+                    <StoryTextOverlay key={layer.id} layer={layer} pageWidth={page.story.width} pageHeight={page.story.height} scale={scale} hideOnPdfExport />
                 ))}
             </div>
         );
     };
+
+    const renderPageCanvas = (pageIdx: number, slotWidth: number, slotHeight: number, alignment: PrintPageAlignment) =>
+        renderFittedPageCanvas(pageIdx, fitPrintPage(slotWidth, slotHeight, canvasW, canvasH, alignment));
+
+    const renderSpineTrimSide = (side: ImposedSheet['front'], layout: SpineTrimLayout, showMarks: boolean) => (
+        <>
+            {([
+                ['left', side.left, layout.leftPage],
+                ['right', side.right, layout.rightPage],
+            ] as const).map(([position, pageIdx, frame]) => (
+                <div key={position} className="absolute" style={{
+                    left: frame.left, top: frame.top, width: frame.width, height: frame.height,
+                }}>
+                    {pageIdx === null ? (
+                        <div className="flex h-full items-center justify-center text-gray-300 font-mono text-sm hide-on-export">{t('print.blankPage')}</div>
+                    ) : (
+                        <>
+                            {renderFittedPageCanvas(pageIdx, { ...frame, left: 0, top: 0 })}
+                            <span className="absolute bottom-1 text-[10px] bg-black/50 text-white px-2 rounded-full opacity-0 hover:opacity-100 transition-opacity z-30 hide-on-export">P{pageIdx}</span>
+                        </>
+                    )}
+                </div>
+            ))}
+            {layout.bindingWidth > 0 && [layout.leftCut - layout.bindingWidth, layout.rightCut].map(left => (
+                <div key={left} className="absolute bg-blue-200/20 border-x border-blue-300/50 z-20 flex items-center justify-center overflow-hidden pointer-events-none hide-on-export" style={{
+                    left, top: layout.leftPage.top, width: layout.bindingWidth, height: layout.leftPage.height,
+                }}>
+                    <span className="text-[8px] text-blue-700 -rotate-90 whitespace-nowrap">{t('print.bindingPreview')}</span>
+                </div>
+            ))}
+            {showMarks && layout.verticalGuides.map(left => (
+                <div key={`x-${left}`} data-spine-trim="vertical" className="absolute pointer-events-none z-50" style={{
+                    left, top: layout.printableInset, bottom: layout.printableInset, width: 0, marginLeft: -0.5,
+                    borderLeft: '1px dashed rgba(0,0,0,0.5)',
+                }} />
+            ))}
+            {showMarks && layout.horizontalGuides.map(top => (
+                <div key={`y-${top}`} data-spine-trim="horizontal" className="absolute pointer-events-none z-50" style={{
+                    top, left: layout.printableInset, right: layout.printableInset, height: 0, marginTop: -0.5,
+                    borderTop: '1px dashed rgba(0,0,0,0.5)',
+                }} />
+            ))}
+        </>
+    );
 
 
     return (
@@ -548,6 +575,28 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                             <input type="checkbox" checked={settings.crop_marks} onChange={e => updateSettings({ crop_marks: e.target.checked })} className="accent-primary w-4 h-4" />
                             <span className="text-sm">{t('print.cropMarks')}</span>
                         </label>
+                        {allowSideTrim && (
+                            <div className="flex flex-col gap-1">
+                                <label htmlFor="print-side-trim" className="text-sm">{t('print.sideTrim')}</label>
+                                <select
+                                    id="print-side-trim"
+                                    className="w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none"
+                                    value={spineSideTrim ? 'spine' : 'outer'}
+                                    onChange={e => updateSettings({ side_trim: e.target.value as PrintSettings['side_trim'] })}
+                                    aria-describedby={spineSideTrim ? 'print-side-trim-hint' : undefined}
+                                >
+                                    <option value="outer">{t('print.outerSideTrim')}</option>
+                                    <option value="spine">{t('print.spineSideTrim')}</option>
+                                </select>
+                                {spineSideTrim && (
+                                    <p id="print-side-trim-hint" className="text-xs text-muted-foreground">
+                                        {t('print.spineSideTrimHint')}{' '}
+                                        {t(effectiveOrientation === 'landscape' ? 'print.spineSideTrimFlipShort' : 'print.spineSideTrimFlipLong')}{' '}
+                                        {t('print.spineSideTrimCover')}
+                                    </p>
+                                )}
+                            </div>
+                        )}
                         
                         <label className="flex items-center gap-2 cursor-pointer">
                             <input type="checkbox" checked={settings.double_sided} onChange={e => updateSettings({ double_sided: e.target.checked })} className="accent-primary w-4 h-4" />
@@ -656,6 +705,11 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                     const effectiveOffsetX = settings.binding_method === 'perfect'
                         ? (autoSnap ? Math.max(0, settings.offset_x || 0) : (settings.offset_x || 0))
                         : 0;
+                    const spineTrimLayout = spineSideTrim && !sheet.isCover ? calculateSpineTrimLayout({
+                        paperWidth: w, paperHeight: h, canvasWidth: canvasW, canvasHeight: canvasH,
+                        hardwareMargin: hwMargin, bindingMargin: settings.binding_margin_mm * pxPerMm,
+                        offsetX: effectiveOffsetX * pxPerMm, offsetY: settings.offset_y * pxPerMm,
+                    }) : null;
                     return (
                     <div key={sheet.id} className="flex flex-col gap-4 items-center w-full">
                         <h3 className="text-sm font-semibold flex items-center gap-2 text-muted-foreground">
@@ -668,13 +722,16 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                             <div className="flex flex-col items-center gap-2">
                                 <span className="text-xs font-mono text-muted-foreground hide-on-export">{t('print.front')}</span>
                                 <div className="relative shadow-xl ring-1 ring-border/50 rounded-sm flex items-stretch overflow-hidden sheet-export-target"
+                                     data-sheet-id={sheet.id}
+                                     data-sheet-side="front"
+                                     data-print-sizing={spineTrimLayout ? 'exact' : undefined}
                                      style={{ 
                                          width: `${w}px`, 
                                          height: `${h}px`,
                                          backgroundColor: 'white'
                                      }}>
                                     
-                                    <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
+                                    {spineTrimLayout ? renderSpineTrimSide(sheet.front, spineTrimLayout, settings.crop_marks) : <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
                                         <div className="absolute inset-0 border border-gray-100 pointer-events-none" />
                                         
                                         {/* STRICT BOOK BLOCK CONTAINER */}
@@ -729,7 +786,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                                             const padL = (settings.binding_method === 'perfect' && is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                             const padR = (settings.binding_method === 'perfect' && !is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                             const cW = bookBlockWidthPx * (is1up ? 1 : 0.5) - padL - padR;
-                                                            const objPos = (settings.binding_method === 'perfect' && !sheet.isCover) ? (is1up ? 'left center' : 'right center') : 'center center';
+                                                            const objPos = (settings.binding_method === 'perfect' && !sheet.isCover) ? (is1up ? 'left' : 'right') : 'center';
                                                             return renderPageCanvas(sheet.front.left, cW, bookBlockHeightPx, objPos);
                                                         })()}
                                                         <span className="absolute bottom-1 text-[10px] bg-black/50 text-white px-2 rounded-full opacity-0 hover:opacity-100 transition-opacity z-30">
@@ -752,7 +809,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                                         {(() => {
                                                             const padL2 = (settings.binding_method === 'perfect' && !is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                             const cW2 = bookBlockWidthPx * 0.5 - padL2;
-                                                            const objPos2 = (settings.binding_method === 'perfect' && !sheet.isCover) ? 'left center' : 'center center';
+                                                            const objPos2 = (settings.binding_method === 'perfect' && !sheet.isCover) ? 'left' : 'center';
                                                             return renderPageCanvas(sheet.front.right, cW2, bookBlockHeightPx, objPos2);
                                                         })()}
                                                         <span className="absolute bottom-1 text-[10px] bg-black/50 text-white px-2 rounded-full opacity-0 hover:opacity-100 transition-opacity z-30">
@@ -765,10 +822,10 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                             </div>
                                             )}
                                         </div>
-                                    </div>
+                                    </div>}
 
                                     {/* Crop/Trim Lines (paper level, high z-index) */}
-                                    {settings.crop_marks && (() => {
+                                    {!spineTrimLayout && settings.crop_marks && (() => {
                                         const bbRight = frontLeft + scaledW;
                                         const bbTopY = frontTop + settings.offset_y;
                                         const bbBottom = bbTopY + scaledH;
@@ -837,12 +894,15 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                 <div className="flex flex-col items-center gap-2 opacity-90 back-side-container">
                                     <span className="text-xs font-mono text-muted-foreground hide-on-export">{t('print.back')}</span>
                                     <div className="relative shadow-xl ring-1 ring-border/50 rounded-sm flex items-stretch overflow-hidden sheet-export-target"
+                                         data-sheet-id={sheet.id}
+                                         data-sheet-side="back"
+                                         data-print-sizing={spineTrimLayout ? 'exact' : undefined}
                                          style={{ 
                                              width: `${w}px`, 
                                              height: `${h}px`,
                                              backgroundColor: 'white'
                                          }}>
-                                        <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
+                                        {spineTrimLayout ? renderSpineTrimSide(sheet.back, spineTrimLayout, settings.crop_marks && !settings.double_sided) : <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
                                             <div className="absolute inset-0 border border-gray-100 pointer-events-none" />
                                             
                                             {/* STRICT BOOK BLOCK CONTAINER (BACK SIDE INVERTS OFFSET_X) */}
@@ -891,7 +951,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                                                 const padR_b = (settings.binding_method === 'perfect' && is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                                 const padL_b = (settings.binding_method === 'perfect' && !is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                                 const cW_b = bookBlockWidthPx * (is1up ? 1 : 0.5) - padL_b - padR_b;
-                                                                const objPos_b = (settings.binding_method === 'perfect' && !sheet.isCover) ? (is1up ? 'right center' : 'left center') : 'center center';
+                                                                const objPos_b = (settings.binding_method === 'perfect' && !sheet.isCover) ? (is1up ? 'right' : 'left') : 'center';
                                                                 return renderPageCanvas(sheet.back.left, cW_b, bookBlockHeightPx, objPos_b);
                                                             })()}
                                                             <span className="absolute bottom-1 text-[10px] bg-black/50 text-white px-2 rounded-full opacity-0 hover:opacity-100 transition-opacity z-30">
@@ -914,7 +974,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                                             {(() => {
                                                                 const padR_br = (settings.binding_method === 'perfect' && !is1up && !sheet.isCover) ? (settings.binding_margin_mm + effectiveOffsetX) * pxPerMm : 0;
                                                                 const cW_br = bookBlockWidthPx * 0.5 - padR_br;
-                                                                const objPos_br = (settings.binding_method === 'perfect' && !sheet.isCover) ? 'right center' : 'center center';
+                                                                const objPos_br = (settings.binding_method === 'perfect' && !sheet.isCover) ? 'right' : 'center';
                                                                 return renderPageCanvas(sheet.back.right, cW_br, bookBlockHeightPx, objPos_br);
                                                             })()}
                                                             <span className="absolute bottom-1 text-[10px] bg-black/50 text-white px-2 rounded-full opacity-0 hover:opacity-100 transition-opacity z-30">
@@ -927,10 +987,10 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                                 </div>
                                                 )}
                                             </div>
-                                        </div>
+                                        </div>}
 
                                     {/* Crop/Trim Lines (paper level, high z-index) */}
-                                    {settings.crop_marks && !settings.double_sided && (() => {
+                                    {!spineTrimLayout && settings.crop_marks && !settings.double_sided && (() => {
                                         const bbLeft = backLeft;
                                         const bbTopPos = backTop + settings.offset_y;
                                         const bbRight = bbLeft + scaledW;
