@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 're
 import { useProject } from './ProjectContext';
 import type { PrintSettings, ProjectState } from './project/model';
 import type { WorkspaceImageResolver } from './project/instance';
-import { calculateImposition, calculateSpineTrimLayout, fitPrintPage, supportsSideTrim } from './print/imposition';
+import { calculateImposition, calculateSpineTrimLayout, countSaddleBodyPages, fitPrintPage, supportsSideTrim } from './print/imposition';
 import type { FittedPrintPage, ImposedSheet, PrintPageAlignment, SpineTrimLayout } from './print/imposition';
 import { rasterizePrintSheets } from './print/sheetRaster';
 import { ProImage } from './components/ProImage';
@@ -27,6 +27,9 @@ interface PrintScreenProps {
     requestPdfExport?: (exportAction: () => void) => void;
 }
 
+const controlClassName = 'w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-primary';
+const sectionHeadingClassName = 'text-xs font-semibold text-muted-foreground uppercase tracking-wider';
+
 export default function PrintScreen({ projectState, resolveImageSource, requestPdfExport }: PrintScreenProps) {
     const { t, i18n } = useTranslation();
     const interfaceLanguage = i18n.resolvedLanguage;
@@ -40,7 +43,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
             book_size: 'A5',
             layout_mode: '2-up',
             binding_method: 'saddle',
-            has_back_cover: true,
+            has_back_cover: false,
             spine_mm: 5,
             binding_margin_mm: 15,
             hardware_margin_mm: 5,
@@ -54,8 +57,11 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
             ...s
         };
     }, [projectState?.print_settings]);
-    const allowSideTrim = supportsSideTrim(settings);
-    const spineSideTrim = allowSideTrim && settings.side_trim === 'spine';
+    const isPerfectBinding = settings.binding_method === 'perfect';
+    const effectiveOrientation = isPerfectBinding ? settings.paper_orientation || 'landscape' : 'landscape';
+    const canUseSideTrim = supportsSideTrim(settings);
+    const spineSideTrim = canUseSideTrim && settings.side_trim === 'spine';
+    const showReverseCropMarks = settings.crop_marks && !settings.double_sided;
 
     const [isExporting, setIsExporting] = useState(false);
     const [exportProgress, setExportProgress] = useState(0);
@@ -80,11 +86,6 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
     useLayoutEffect(() => {
         currentExportKey.current = exportKey;
     }, [exportKey]);
-
-    // Force landscape for saddle/butterfly
-    const effectiveOrientation = (settings.binding_method === 'saddle' || settings.binding_method === 'butterfly')
-        ? 'landscape'
-        : (settings.paper_orientation || 'landscape');
 
     const generatePDF = async () => {
         const preview = previewRef.current;
@@ -174,14 +175,20 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
         updateProjectState({ print_settings: { ...settings, ...updates } });
     };
 
-    const totalPages = exportPages.length;
-    
-    // Saddle stitch warning
-    const showSaddleWarning = settings.binding_method === 'saddle' && totalPages % 4 !== 0;
+    const finalStoryIndex = (projectState?.visible_images.length ?? 0) - 1;
 
     const imposedSheets = useMemo(() => {
-        return calculateImposition(exportPages.length, settings);
-    }, [exportPages.length, settings]);
+        const finalStoryExportIndex = exportPages.findIndex(page => page.kind === 'story' && page.story.index === finalStoryIndex);
+        return calculateImposition(exportPages.length, settings, finalStoryExportIndex);
+    }, [exportPages, finalStoryIndex, settings]);
+    const saddleBodyPages = useMemo(() => (
+        settings.binding_method === 'saddle' ? countSaddleBodyPages(imposedSheets) : null
+    ), [imposedSheets, settings.binding_method]);
+    const hasCoverSpread = imposedSheets.some(sheet => sheet.isCover);
+    const hasBodySheets = imposedSheets.some(sheet => !sheet.isCover);
+    const hasPrintedBack = imposedSheets.some(({ back }) => back && (back.left !== null || back.right !== null));
+    const showBindingControls = isPerfectBinding && hasBodySheets;
+    const showSideTrim = canUseSideTrim && hasBodySheets;
 
     // Do not abruptly reset renderedSheetCount to 1 on setting changes (like crop marks),
     // to prevent React from unmounting all ProImage canvases and causing a massive freeze.
@@ -223,8 +230,6 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
         };
         const [pW_mm, pH_mm] = paperSizes[settings.paper_size] || paperSizes['A4'];
         const pxPerMm = settings.paper_size === 'A3' ? 1.5 : (settings.paper_size === 'A5' ? 2.5 : 2.0);
-        const effectiveOrientation = (settings.binding_method === 'saddle' || settings.binding_method === 'butterfly')
-            ? 'landscape' : (settings.paper_orientation || 'landscape');
         const isLandscape = effectiveOrientation === 'landscape';
         const w_mm = isLandscape ? pH_mm : pW_mm;
         const h_mm = isLandscape ? pW_mm : pH_mm;
@@ -295,7 +300,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
         });
 
         return hasDims ? { minL, maxR, minT, maxB } : null;
-    }, [imageDims, composedPages, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, spineSideTrim, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
+    }, [imageDims, composedPages, effectiveOrientation, projectState?.image_adjustments, projectState?.inner_text_settings?.offset_x, settings, spineSideTrim, projectState?.canvas_width, projectState?.canvas_height, projectState?.visible_images]);
     const handleImageLoad = (source: string, img: HTMLImageElement) => {
         if (source.startsWith('blank://')) return;
         const { naturalWidth: w, naturalHeight: h } = img;
@@ -418,199 +423,202 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
 
     return (
         <div className="flex flex-1 overflow-hidden relative bg-muted text-foreground">
-            {/* Left/Right Sidebar for Settings */}
-            <aside className="w-80 min-w-[320px] bg-card border-r border-border flex flex-col z-20 shadow-xl overflow-y-auto">
-                <div className="p-4 border-b border-border flex items-center gap-2">
-                    <Printer size={20} className="text-primary" />
-                    <h2 className="font-bold whitespace-nowrap">{t('print.configuration')}</h2>
+            <aside aria-labelledby="print-settings-title" className="w-80 min-w-[320px] bg-card border-r border-border flex flex-col z-20 shadow-xl overflow-hidden">
+                <div className="shrink-0 p-4 border-b border-border flex items-center gap-2">
+                    <Printer size={20} className="text-primary" aria-hidden="true" />
+                    <h2 id="print-settings-title" className="font-bold">{t('print.configuration')}</h2>
                 </div>
-                
-                <fieldset disabled={isExporting} className="min-w-0 p-4 flex flex-col gap-6 flex-1">
-                    {/* Binding Method */}
-                    <div className="flex flex-col gap-2">
-                        <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.bindingMethod')}</label>
-                        <select 
-                            className="w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none"
-                            value={settings.binding_method}
-                            onChange={(e) => updateSettings({ binding_method: e.target.value as PrintSettings['binding_method'] })}
-                        >
-                            <option value="saddle">{t('print.saddle')}</option>
-                            <option value="perfect">{t('print.perfect')}</option>
-                            <option value="butterfly">{t('print.butterfly')}</option>
-                        </select>
-                    </div>
 
-                    {showSaddleWarning && (
-                        <div className="bg-yellow-500/10 border border-yellow-500/20 rounded-md p-3 flex gap-2 text-yellow-600 dark:text-yellow-400">
-                            <AlertTriangle size={16} className="flex-shrink-0 mt-0.5" />
-                            <div className="text-xs">
-                                <strong>{t('print.pageCountHint')}</strong><br/>
-                                {t('print.saddlePageWarning', { count: totalPages })}
-                            </div>
-                        </div>
-                    )}
-
-                    {/* Paper & Layout */}
-                    <div className="flex flex-col gap-2">
-                        <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.size')}</label>
-                        <div className="grid grid-cols-2 gap-2">
-                            <div>
-                                <span className="text-[10px] text-muted-foreground">{t('print.paper')}</span>
-                                <select 
-                                    className="w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none"
-                                    value={settings.paper_size}
-                                    onChange={(e) => updateSettings({ paper_size: e.target.value as PrintSettings['paper_size'] })}
-                                >
-                                    <option value="A5">A5</option>
-                                    <option value="A4">A4</option>
-                                    <option value="A3">A3</option>
-                                </select>
-                            </div>
-                            <div>
-                                <span className="text-[10px] text-muted-foreground">{t('print.orientation')}</span>
-                                <select 
-                                    className={`w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none ${(settings.binding_method === 'saddle' || settings.binding_method === 'butterfly') ? 'opacity-40 cursor-not-allowed' : ''}`}
-                                    value={effectiveOrientation}
-                                    onChange={(e) => updateSettings({ paper_orientation: e.target.value as PrintSettings['paper_orientation'] })}
-                                    disabled={settings.binding_method === 'saddle' || settings.binding_method === 'butterfly'}
-                                >
-                                    <option value="portrait">{t('print.portrait')}</option>
-                                    <option value="landscape">{t('print.landscape')}</option>
-                                </select>
-                                {(settings.binding_method === 'saddle' || settings.binding_method === 'butterfly') && <p className="text-[9px] text-amber-500 mt-0.5">{t('print.landscapeOnly')}</p>}
-                            </div>
-                        </div>
-                        <div className={settings.binding_method !== 'perfect' ? 'opacity-40 pointer-events-none' : ''}>
-                            <span className="text-[10px] text-muted-foreground">{t('print.layout')}</span>
-                            <select 
-                                className="w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none"
-                                value={settings.binding_method !== 'perfect' ? '2-up' : settings.layout_mode}
-                                onChange={(e) => updateSettings({ layout_mode: e.target.value as PrintSettings['layout_mode'] })}
-                                disabled={settings.binding_method !== 'perfect'}
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                    <fieldset disabled={isExporting} className="min-w-0 p-4 flex flex-col gap-4">
+                        <label className="flex flex-col gap-2">
+                            <span className={sectionHeadingClassName}>{t('print.bindingMethod')}</span>
+                            <select
+                                className={controlClassName}
+                                value={settings.binding_method}
+                                onChange={e => updateSettings({ binding_method: e.target.value as PrintSettings['binding_method'] })}
                             >
-                                <option value="1-up">{t('print.oneUp')}</option>
-                                <option value="2-up">{t('print.twoUp')}</option>
+                                <option value="saddle">{t('print.saddle')}</option>
+                                <option value="perfect">{t('print.perfect')}</option>
+                                <option value="butterfly">{t('print.butterfly')}</option>
                             </select>
-                            {settings.binding_method !== 'perfect' && <p className="text-[9px] text-amber-500 mt-0.5">{t('print.twoUpOnly')}</p>}
-                        </div>
-                    </div>
-
-                    {/* Margins */}
-                    <div className="flex flex-col gap-2">
-                        <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.margins')}</label>
-                        
-                        <div className={`flex flex-col gap-1 transition-opacity duration-200 ${settings.binding_method !== 'perfect' ? 'opacity-40 pointer-events-none' : ''}`}>
-                            <div className="flex justify-between">
-                                <span className="text-sm">{t('print.bindingMargin')}</span>
-                                <span className="text-xs font-mono">{settings.binding_margin_mm} mm</span>
-                            </div>
-                            <input type="range" min="10" max="30" step="1" className="w-full accent-primary" 
-                                value={settings.binding_margin_mm}
-                                onChange={e => updateSettings({ binding_margin_mm: parseFloat(e.target.value) })}
-                            />
-                        </div>
-
-                        <div className={`flex flex-col gap-1 mt-2 transition-opacity duration-200 ${
-                            (settings.binding_method === 'saddle' || settings.layout_mode === '1-up') ? 'opacity-40 pointer-events-none' : ''
-                        }`}>
-                            <div className="flex justify-between">
-                                <span className="text-sm">{t('print.spineWidth')}</span>
-                                <span className="text-xs font-mono">{settings.spine_mm} mm</span>
-                            </div>
-                            <input type="range" min="0" max="50" step="0.5" className="w-full accent-primary" 
-                                value={settings.spine_mm}
-                                onChange={e => updateSettings({ spine_mm: parseFloat(e.target.value) })}
-                            />
-                        </div>
-
-                        <div className="flex flex-col gap-1 mt-2">
-                            <div className="flex justify-between">
-                                <span className="text-sm">{t('print.hardwareMargin')}</span>
-                                <span className="text-xs font-mono">{settings.hardware_margin_mm || 0} mm</span>
-                            </div>
-                            <input type="range" min="0" max="20" step="1" className="w-full accent-primary" 
-                                value={settings.hardware_margin_mm || 0}
-                                onChange={e => updateSettings({ hardware_margin_mm: parseFloat(e.target.value) })}
-                            />
-                        </div>
-                    </div>
-
-                    {/* Offset & Snap */}
-                    <div className="flex flex-col gap-2">
-                        <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.contentOffset')}</label>
-                        <div className="grid grid-cols-2 gap-2">
-                            <div className="flex flex-col gap-1">
-                                <span className="text-[10px] text-muted-foreground">{t('print.xAxis')}{settings.binding_method === 'perfect' ? ` - ${t('print.relativeToBinding')}` : ''}</span>
-                                <input type="number" step="1"
-                                    min={(settings.auto_snap_content !== false && settings.binding_method === 'perfect') ? 0 : undefined}
-                                    className="w-full bg-background border border-border rounded-md p-1.5 text-sm outline-none"
-                                    value={settings.offset_x}
-                                    onChange={e => {
-                                        let val = parseFloat(e.target.value) || 0;
-                                        if (settings.auto_snap_content !== false && settings.binding_method === 'perfect') val = Math.max(0, val);
-                                        updateSettings({ offset_x: val });
-                                    }}
-                                />
-                            </div>
-                            <div className="flex flex-col gap-1">
-                                <span className="text-[10px] text-muted-foreground">{t('print.yAxis')}</span>
-                                <input type="number" step="1" className="w-full bg-background border border-border rounded-md p-1.5 text-sm outline-none"
-                                    value={settings.offset_y}
-                                    onChange={e => updateSettings({ offset_y: parseFloat(e.target.value) || 0 })}
-                                />
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Options */}
-                    <div className="flex flex-col gap-2">
-                        <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t('print.options')}</label>
-                        
-                        <label className={`flex items-center gap-2 cursor-pointer ${settings.binding_method !== 'perfect' ? 'opacity-40 pointer-events-none' : ''}`}>
-                            <input type="checkbox" checked={settings.auto_snap_content !== false} onChange={e => updateSettings({ auto_snap_content: e.target.checked, offset_x: e.target.checked ? Math.max(0, settings.offset_x || 0) : settings.offset_x })} className="accent-primary w-4 h-4" />
-                            <span className="text-sm">{t('print.avoidBinding')}</span>
                         </label>
 
-                        <label className="flex items-center gap-2 cursor-pointer mt-1">
-                            <input type="checkbox" checked={settings.crop_marks} onChange={e => updateSettings({ crop_marks: e.target.checked })} className="accent-primary w-4 h-4" />
-                            <span className="text-sm">{t('print.cropMarks')}</span>
-                        </label>
-                        {allowSideTrim && (
-                            <div className="flex flex-col gap-1">
-                                <label htmlFor="print-side-trim" className="text-sm">{t('print.sideTrim')}</label>
-                                <select
-                                    id="print-side-trim"
-                                    className="w-full bg-background border border-border rounded-md p-2 text-sm focus:ring-1 focus:ring-primary outline-none"
-                                    value={spineSideTrim ? 'spine' : 'outer'}
-                                    onChange={e => updateSettings({ side_trim: e.target.value as PrintSettings['side_trim'] })}
-                                    aria-describedby={spineSideTrim ? 'print-side-trim-hint' : undefined}
-                                >
-                                    <option value="outer">{t('print.outerSideTrim')}</option>
-                                    <option value="spine">{t('print.spineSideTrim')}</option>
-                                </select>
-                                {spineSideTrim && (
-                                    <p id="print-side-trim-hint" className="text-xs text-muted-foreground">
-                                        {t('print.spineSideTrimHint')}{' '}
-                                        {t(effectiveOrientation === 'landscape' ? 'print.spineSideTrimFlipShort' : 'print.spineSideTrimFlipLong')}{' '}
-                                        {t('print.spineSideTrimCover')}
-                                    </p>
-                                )}
+                        {saddleBodyPages && saddleBodyPages.blankPages > 0 && (
+                            <div className="bg-yellow-500/10 border border-yellow-500/20 rounded-md p-3 flex gap-2 text-yellow-600 dark:text-yellow-400">
+                                <AlertTriangle size={16} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
+                                <div className="text-xs">
+                                    <strong>{t('print.pageCountHint')}</strong><br/>
+                                    {t('print.saddlePageWarning', { bodyPages: saddleBodyPages.bodyPages, count: saddleBodyPages.blankPages })}
+                                </div>
                             </div>
                         )}
-                        
-                        <label className="flex items-center gap-2 cursor-pointer">
-                            <input type="checkbox" checked={settings.double_sided} onChange={e => updateSettings({ double_sided: e.target.checked })} className="accent-primary w-4 h-4" />
-                            <span className="text-sm">{t('print.doubleSided')}</span>
-                        </label>
-                        
-                        <label className="flex items-center gap-2 cursor-pointer">
-                            <input type="checkbox" checked={settings.has_back_cover} onChange={e => updateSettings({ has_back_cover: e.target.checked })} className="accent-primary w-4 h-4" />
-                            <span className="text-sm">{t('print.backCover')}</span>
-                        </label>
-                    </div>
-                </fieldset>
 
-                <div className="p-4 border-t border-border">
+                        <div className="flex flex-col gap-2">
+                            <h3 className={sectionHeadingClassName}>{t('print.size')}</h3>
+                            <div className={isPerfectBinding ? 'grid grid-cols-2 gap-2' : undefined}>
+                                <label className="flex min-w-0 flex-col gap-1">
+                                    <span className="text-xs text-muted-foreground">{t('print.paper')}</span>
+                                    <select
+                                        className={controlClassName}
+                                        value={settings.paper_size}
+                                        onChange={e => updateSettings({ paper_size: e.target.value as PrintSettings['paper_size'] })}
+                                    >
+                                        <option value="A5">A5</option>
+                                        <option value="A4">A4</option>
+                                        <option value="A3">A3</option>
+                                    </select>
+                                </label>
+                                {isPerfectBinding && (
+                                    <label className="flex min-w-0 flex-col gap-1">
+                                        <span className="text-xs text-muted-foreground">{t('print.orientation')}</span>
+                                        <select
+                                            className={controlClassName}
+                                            value={effectiveOrientation}
+                                            onChange={e => updateSettings({ paper_orientation: e.target.value as PrintSettings['paper_orientation'] })}
+                                        >
+                                            <option value="portrait">{t('print.portrait')}</option>
+                                            <option value="landscape">{t('print.landscape')}</option>
+                                        </select>
+                                    </label>
+                                )}
+                            </div>
+                            {isPerfectBinding ? (
+                                <label className="flex flex-col gap-1">
+                                    <span className="text-xs text-muted-foreground">{t('print.layout')}</span>
+                                    <select
+                                        className={controlClassName}
+                                        value={settings.layout_mode}
+                                        onChange={e => updateSettings({ layout_mode: e.target.value as PrintSettings['layout_mode'] })}
+                                    >
+                                        <option value="1-up">{t('print.oneUp')}</option>
+                                        <option value="2-up">{t('print.twoUp')}</option>
+                                    </select>
+                                </label>
+                            ) : (
+                                <p className="text-xs text-muted-foreground">{t('print.landscape')} · {t('print.twoUp')}</p>
+                            )}
+                        </div>
+
+                        <div className="flex flex-col gap-2">
+                            <h3 className={sectionHeadingClassName}>{t('print.margins')}</h3>
+                            <label className="flex flex-col gap-1">
+                                <span className="flex items-baseline justify-between gap-2">
+                                    <span className="text-sm">{t('print.hardwareMargin')}</span>
+                                    <span aria-hidden="true" className="whitespace-nowrap text-xs font-mono">{settings.hardware_margin_mm || 0} mm</span>
+                                </span>
+                                <input type="range" min="0" max="20" step="1" className="w-full accent-primary"
+                                    value={settings.hardware_margin_mm || 0}
+                                    aria-valuetext={`${settings.hardware_margin_mm || 0} mm`}
+                                    onChange={e => updateSettings({ hardware_margin_mm: parseFloat(e.target.value) })}
+                                />
+                            </label>
+                            {showBindingControls && (
+                                <label className="flex flex-col gap-1">
+                                    <span className="flex items-baseline justify-between gap-2">
+                                        <span className="text-sm">{t('print.bindingMargin')}</span>
+                                        <span aria-hidden="true" className="whitespace-nowrap text-xs font-mono">{settings.binding_margin_mm} mm</span>
+                                    </span>
+                                    <input type="range" min="10" max="30" step="1" className="w-full accent-primary"
+                                        value={settings.binding_margin_mm}
+                                        aria-valuetext={`${settings.binding_margin_mm} mm`}
+                                        onChange={e => updateSettings({ binding_margin_mm: parseFloat(e.target.value) })}
+                                    />
+                                </label>
+                            )}
+                            {hasCoverSpread && (
+                                <label className="flex flex-col gap-1">
+                                    <span className="flex items-baseline justify-between gap-2">
+                                        <span className="text-sm">{t('print.spineWidth')}</span>
+                                        <span aria-hidden="true" className="whitespace-nowrap text-xs font-mono">{settings.spine_mm} mm</span>
+                                    </span>
+                                    <input type="range" min="0" max="50" step="0.5" className="w-full accent-primary"
+                                        value={settings.spine_mm}
+                                        aria-valuetext={`${settings.spine_mm} mm`}
+                                        onChange={e => updateSettings({ spine_mm: parseFloat(e.target.value) })}
+                                    />
+                                </label>
+                            )}
+                        </div>
+
+                        <div className="flex flex-col gap-2">
+                            <h3 className={sectionHeadingClassName}>{t('print.contentOffset')}</h3>
+                            <div className={showBindingControls ? 'grid grid-cols-2 items-end gap-2' : undefined}>
+                                {showBindingControls && (
+                                    <label className="flex min-w-0 flex-col gap-1">
+                                        <span className="text-xs text-muted-foreground">{t('print.xAxis')} · {t('print.relativeToBinding')}</span>
+                                        <input type="number" step="1"
+                                            min={settings.auto_snap_content !== false ? 0 : undefined}
+                                            className={controlClassName}
+                                            value={settings.offset_x}
+                                            onChange={e => {
+                                                const offset = parseFloat(e.target.value) || 0;
+                                                updateSettings({ offset_x: settings.auto_snap_content !== false ? Math.max(0, offset) : offset });
+                                            }}
+                                        />
+                                    </label>
+                                )}
+                                <label className="flex min-w-0 flex-col gap-1">
+                                    <span className="text-xs text-muted-foreground">{t('print.yAxis')}</span>
+                                    <input type="number" step="1" className={controlClassName}
+                                        value={settings.offset_y}
+                                        onChange={e => updateSettings({ offset_y: parseFloat(e.target.value) || 0 })}
+                                    />
+                                </label>
+                            </div>
+                            {showBindingControls && (
+                                <label className="flex items-center gap-2 cursor-pointer">
+                                    <input type="checkbox" checked={settings.auto_snap_content !== false} onChange={e => updateSettings({ auto_snap_content: e.target.checked, offset_x: e.target.checked ? Math.max(0, settings.offset_x || 0) : settings.offset_x })} className="accent-primary w-4 h-4 shrink-0" />
+                                    <span className="text-sm">{t('print.avoidBinding')}</span>
+                                </label>
+                            )}
+                        </div>
+
+                        <div className="flex flex-col gap-2">
+                            <h3 className={sectionHeadingClassName}>{t('print.options')}</h3>
+                            {finalStoryIndex > 0 && (
+                                <label className="flex items-center gap-2 cursor-pointer">
+                                    <input type="checkbox" checked={settings.has_back_cover} onChange={e => updateSettings({ has_back_cover: e.target.checked })} className="accent-primary w-4 h-4 shrink-0" />
+                                    <span className="text-sm">{t('print.backCover')}</span>
+                                </label>
+                            )}
+                            {showSideTrim && (
+                                <div className="flex flex-col gap-1">
+                                    <label htmlFor="print-side-trim" className="text-sm">{t('print.sideTrim')}</label>
+                                    <select
+                                        id="print-side-trim"
+                                        className={controlClassName}
+                                        value={spineSideTrim ? 'spine' : 'outer'}
+                                        onChange={e => updateSettings({ side_trim: e.target.value as PrintSettings['side_trim'] })}
+                                        aria-describedby={spineSideTrim ? 'print-side-trim-hint' : undefined}
+                                    >
+                                        <option value="outer">{t('print.outerSideTrim')}</option>
+                                        <option value="spine">{t('print.spineSideTrim')}</option>
+                                    </select>
+                                    {spineSideTrim && (
+                                        <p id="print-side-trim-hint" className="text-xs text-muted-foreground">
+                                            {t('print.spineSideTrimHint')}{' '}
+                                            {t(effectiveOrientation === 'landscape' ? 'print.spineSideTrimFlipShort' : 'print.spineSideTrimFlipLong')}{' '}
+                                            {t('print.spineSideTrimCover')}
+                                        </p>
+                                    )}
+                                </div>
+                            )}
+                            <label className="flex items-center gap-2 cursor-pointer">
+                                <input type="checkbox" checked={settings.crop_marks} onChange={e => updateSettings({ crop_marks: e.target.checked })} className="accent-primary w-4 h-4 shrink-0" />
+                                <span className="text-sm">{t('print.cropMarks')}</span>
+                            </label>
+                            {settings.crop_marks && hasPrintedBack && (
+                                <label className="flex items-center gap-2 pl-6 cursor-pointer">
+                                    <input type="checkbox" checked={showReverseCropMarks} onChange={e => updateSettings({ double_sided: !e.target.checked })} className="accent-primary w-4 h-4 shrink-0" />
+                                    <span className="text-sm">{t('print.backCropMarks')}</span>
+                                </label>
+                            )}
+                        </div>
+                    </fieldset>
+                </div>
+
+                <div className="shrink-0 p-4 border-t border-border">
                     <button 
                         onClick={() => requestPdfExport ? requestPdfExport(() => { void generatePDF(); }) : void generatePDF()}
                         disabled={isExporting || !canExport}
@@ -623,9 +631,9 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
             </aside>
 
             {/* Main Preview Area */}
-            <main ref={previewRef} className="flex-1 p-8 overflow-y-auto bg-muted/50 flex flex-col items-center gap-12 pb-32">
+            <main ref={previewRef} aria-labelledby="print-preview-title" tabIndex={0} className="min-w-0 flex-1 p-8 overflow-auto bg-muted/50 flex flex-col items-center gap-12 pb-32 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
                 <div className="text-center space-y-1">
-                    <h1 className="text-xl font-bold">{t('print.previewTitle')}</h1>
+                    <h1 id="print-preview-title" className="text-xl font-bold">{t('print.previewTitle')}</h1>
                     <p className="text-sm text-muted-foreground">{t('print.previewDescription', { paper: settings.paper_size })}</p>
                 </div>
 
@@ -902,7 +910,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                              height: `${h}px`,
                                              backgroundColor: 'white'
                                          }}>
-                                        {spineTrimLayout ? renderSpineTrimSide(sheet.back, spineTrimLayout, settings.crop_marks && !settings.double_sided) : <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
+                                        {spineTrimLayout ? renderSpineTrimSide(sheet.back, spineTrimLayout, showReverseCropMarks) : <div className="flex-1 relative overflow-hidden" style={{ padding: `${hwMargin}px` }}>
                                             <div className="absolute inset-0 border border-gray-100 pointer-events-none" />
                                             
                                             {/* STRICT BOOK BLOCK CONTAINER (BACK SIDE INVERTS OFFSET_X) */}
@@ -990,7 +998,7 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                                         </div>}
 
                                     {/* Crop/Trim Lines (paper level, high z-index) */}
-                                    {!spineTrimLayout && settings.crop_marks && !settings.double_sided && (() => {
+                                    {!spineTrimLayout && showReverseCropMarks && (() => {
                                         const bbLeft = backLeft;
                                         const bbTopPos = backTop + settings.offset_y;
                                         const bbRight = bbLeft + scaledW;

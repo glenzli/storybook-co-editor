@@ -55,6 +55,9 @@ type StudioSessionProps = StudioDockProps & {
   onRevealConversation: () => void;
   onCopyArtwork: (target: ArtworkTarget) => void;
   onClearArtwork: (target: ArtworkTarget) => void;
+  showPageSelector: boolean;
+  selectPageId: (pageId: string) => void;
+  onEditCaption: (pageId: string, regionId: string) => void;
   registerConversationFlush: (workspaceId: string, flush: (mode: 'switch' | 'save-as') => Promise<() => void>) => () => void;
 };
 const COMPOSER_LIMIT = 8000;
@@ -123,7 +126,7 @@ function StudioSession(props: StudioSessionProps) {
   const [revealRequest, setRevealRequest] = useState(0);
   const [notificationPreview, setNotificationPreview] = useState<IllustrationNotificationPreview | null>(null);
   const [notificationUnavailable, setNotificationUnavailable] = useState(false);
-  const [directionDrafts, setDirectionDrafts] = useState<Record<string, StudioDirectionDraft>>({});
+  const [sceneDrafts, setSceneDrafts] = useState<Record<string, StudioDirectionDraft>>({});
   const [error, setError] = useState('');
   const { models } = props;
   const selection = models.agyEnabled && polishOverride ? polishOverride : models.selection;
@@ -156,9 +159,9 @@ function StudioSession(props: StudioSessionProps) {
   const regionBusy = (regionId?: string) => pageJobs.some(job => job.region?.id === regionId
     && (job.status === 'queued' || job.status === 'drawing' || job.status === 'applying'));
   const page = currentPage;
-  const getDirectionDraft = useCallback((pageId: string, field: 'text' | 'scene', regionId?: string): StudioDirectionDraftControl => {
-    const key = JSON.stringify([context.language, pageId, regionId, field]);
-    return { draft: directionDrafts[key] ?? null, setDraft: next => setDirectionDrafts(current => {
+  const getSceneDraft = useCallback((pageId: string, regionId?: string): StudioDirectionDraftControl => {
+    const key = JSON.stringify([context.language, pageId, regionId]);
+    return { draft: sceneDrafts[key] ?? null, setDraft: next => setSceneDrafts(current => {
       const previous = current[key] ?? null;
       const draft = typeof next === 'function' ? next(previous) : next;
       if (previous === draft) return current;
@@ -167,8 +170,8 @@ function StudioSession(props: StudioSessionProps) {
       else delete drafts[key];
       return drafts;
     }) };
-  }, [context.language, directionDrafts]);
-  const captureRestyleDraft: StudioIntent['restyleDraft'] = (pageId, regionId) => getDirectionDraft(pageId, 'scene', regionId).draft;
+  }, [context.language, sceneDrafts]);
+  const captureRestyleDraft: StudioIntent['restyleDraft'] = (pageId, regionId) => getSceneDraft(pageId, regionId).draft;
   const manualArtworkActions = (pageId: string, regionId?: string) => {
     const target = captureArtworkTarget({ workspace_id: workspaceId, state: project }, pageId, regionId);
     return target?.source ? {
@@ -193,9 +196,7 @@ function StudioSession(props: StudioSessionProps) {
   const visibleArtJob = [...pageJobs].reverse().find(job => renderedIllustrationAttemptCount(job) > 0 || (job.continuity || job.restyle
     ? job.status === 'queued' || job.status === 'drawing' || job.status === 'applying' || job.status === 'review' || job.status === 'failed'
     : job.status === 'review'));
-  const priorityRegionId = pinnedPageId === currentPage?.id ? pinnedRegionId ?? visibleArtJob?.region?.id : visibleArtJob?.region?.id;
   const imageRegions = currentPage?.regions?.filter(region => region.kind === 'image');
-  if (priorityRegionId) imageRegions?.sort((a, b) => Number(b.id === priorityRegionId) - Number(a.id === priorityRegionId));
   const currentPageHasBaseline = currentPage && (getIllustrationBaseline(board, currentPage.id)
     || imageRegions?.some(region => getIllustrationBaseline(board, currentPage.id, region.id)));
   const feedbackBaseline = pinnedPage && getIllustrationBaseline(board, pinnedPage.id, pinnedRegionId);
@@ -324,8 +325,9 @@ function StudioSession(props: StudioSessionProps) {
         if (request.focus) row.focus({ preventScroll: true });
         return;
       }
-      const region = request.regionId && [...scroller.querySelectorAll<HTMLElement>('[data-studio-region-art]')]
-        .find(item => item.dataset.studioPageArt === request.pageId && item.dataset.studioRegionArt === request.regionId);
+      const region = request.regionId && [...scroller.querySelectorAll<HTMLElement>('[data-studio-region-art], [data-studio-caption-preview]')]
+        .find(item => item.dataset.studioCaptionPreview === request.regionId
+          || (item.dataset.studioPageArt === request.pageId && item.dataset.studioRegionArt === request.regionId));
       if (region) { region.scrollIntoView({ block: 'nearest' }); return; }
     } else if (drawer === 'characters' && request?.kind === 'character') {
       pendingReveal.current = null;
@@ -472,13 +474,12 @@ function StudioSession(props: StudioSessionProps) {
     }
   };
 
-  const saveRegion = (pageId: string, regionId: string, field: 'text' | 'scene', value: string, base: string) => {
+  const saveRegionScene = (pageId: string, regionId: string, scene: string, base: string) => {
     try {
       const current = getProps().context();
       const region = getStudioRegion(current, pageId, regionId);
-      if (current.language !== context.language || !region || (field === 'text' ? region.kind !== 'text' || region.text !== base
-        : region.kind !== 'image' || region.scene !== base)) return false;
-      return applyLocal({ type: 'regions', pageId, edits: [{ id: region.id, kind: region.kind, action: 'update', [field]: value }] },
+      if (current.language !== context.language || region?.kind !== 'image' || region.scene !== base) return false;
+      return applyLocal({ type: 'regions', pageId, edits: [{ id: region.id, kind: 'image', action: 'update', scene }] },
         current.lastModified);
     } catch (error) {
       setError(localizeAppError(error));
@@ -618,7 +619,7 @@ function StudioSession(props: StudioSessionProps) {
 
   const choosePageBasis = useCallback((item: StudioPageContext, base?: IllustrationJob, region?: StudioImageRegionContext, draft?: StudioDirectionDraft) => {
     if (base && (!base.candidate || base.stale)) return;
-    const pending = draft ?? (region ? getDirectionDraft(item.id, 'scene', region.id).draft : getDirectionDraft(item.id, 'scene').draft);
+    const pending = draft ?? getSceneDraft(item.id, region?.id).draft;
     if (pending) {
       if (pending.base !== (region?.scene ?? item.scene)) { setError(t('studio.sceneChanged')); return; }
       if (!pending.text.trim()) { setError(t('studio.emptySceneDraftForDrawing')); return; }
@@ -643,7 +644,7 @@ function StudioSession(props: StudioSessionProps) {
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [board, context.language, getDirectionDraft, getProps, project.visible_images, setPicker, t]);
+  }, [board, context.language, getSceneDraft, getProps, project.visible_images, setPicker, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -661,7 +662,11 @@ function StudioSession(props: StudioSessionProps) {
     if (context.selectedPageId !== item.id) selectPage(item.index);
     const region = getStudioRegion(context, item.id, openRedrawRequest.regionId);
     if (openRedrawRequest.regionId && !region) { setError(t('studio.targetUnavailable')); return; }
-    if (region) getProps().onSelectRegion?.(item.id, region.id);
+    if (region) {
+      pendingReveal.current = { kind: 'page', pageId: item.id, language: context.language, regionId: region.id };
+      setRevealRequest(request => request + 1);
+      getProps().onSelectRegion?.(item.id, region.id);
+    }
     if (region?.kind === 'text') {
       setTarget({ target: { kind: 'region', pageId: item.id, id: region.id }, label: `${describeStudioPage(t, item)} · ${regionLabel(region, t)}` });
       textarea.current?.focus({ preventScroll: true });
@@ -1064,27 +1069,27 @@ function StudioSession(props: StudioSessionProps) {
           <div data-studio-page-panel hidden={activeDrawer !== 'story'}>
             <StudioStoryboardPanel context={context} page={currentPage}
               artworkFirst={Boolean(currentPage?.hasImage || currentPageHasBaseline || visibleArtJob)}
-              pageSource={currentPage && project.visible_images[currentPage.index]} selectPage={props.selectPage}
-              selectRegion={props.onSelectRegion} saveRegion={saveRegion}
-              sceneDraftRef={sceneDraft} getDraft={getDirectionDraft}
-              save={(pageId, field, value, base) => getProps().context().pages.find(page => page.id === pageId)?.[field] === base
-                && applyLocal({ type: 'edit', pageId, [field]: value })}>
+              pageSource={currentPage && project.visible_images[currentPage.index]} showPageSelector={props.showPageSelector}
+              selectPage={props.selectPageId} onEditCaption={props.onEditCaption}
+              sceneDraftRef={sceneDraft} getSceneDraft={getSceneDraft}
+              saveScene={(pageId, scene, base) => getProps().context().pages.find(page => page.id === pageId)?.scene === base
+                && applyLocal({ type: 'edit', pageId, scene })}>
               {page && (page.composed || pageJobs.some(job => job.region) ? imageRegions?.map(region =>
                 <PageIllustrations key={`${page.id}/${region.id}`} assets={assets} page={page} region={region} artwork={region.source}
                   {...manualArtworkActions(page.id, page.composed ? region.id : undefined)}
                   jobs={pageJobs.filter(job => job.region?.id === region.id)}
                   queue={queue} ready={drawingReady} busy={regionBusy(region.id)} selectedBaseId={baseJob?.id}
-                  sceneDraftControl={getDirectionDraft(page.id, 'scene', region.id)}
+                  sceneDraftControl={getSceneDraft(page.id, region.id)}
                   notificationPreview={visibleNotificationPreview?.regionId === region.id ? visibleNotificationPreview : undefined}
                   onFinishNotificationPreview={finishNotificationPreview}
                   focusFeedback={(base, draft) => choosePageBasis(page, base, region, draft)}
                   draw={(base, draft, autoRefine) => drawPage(base, region.id, draft, autoRefine)}
-                  saveScene={(value, base) => saveRegion(page.id, region.id, 'scene', value, base)}
+                  saveScene={(value, base) => saveRegionScene(page.id, region.id, value, base)}
                   selectRegion={() => props.onSelectRegion?.(page.id, region.id)} />)
               : <PageIllustrations key={page.id} assets={assets} page={page} artwork={artwork} jobs={pageJobs}
                 {...manualArtworkActions(page.id)}
                 queue={queue} ready={drawingReady} busy={regionBusy()} selectedBaseId={baseJob?.id}
-                sceneDraftControl={getDirectionDraft(page.id, 'scene')}
+                sceneDraftControl={getSceneDraft(page.id)}
                 notificationPreview={visibleNotificationPreview?.regionId === undefined ? visibleNotificationPreview : undefined}
                 onFinishNotificationPreview={finishNotificationPreview}
                 focusFeedback={base => choosePageBasis(page, base)} draw={(base, draft, autoRefine) => drawPage(base, undefined, draft, autoRefine)} />)}
@@ -1111,6 +1116,15 @@ function StudioSession(props: StudioSessionProps) {
       </div>
 
       <div className="studio-composer-area">
+        {(queue.notice || queue.paused) && <div className="studio-notice studio-illustration-notice" data-studio-queue-notice>
+          <div>
+            {queue.paused && <p role="status">{t('studio.drawingPaused')}</p>}
+            {queue.notice && <p className={queue.noticeSuccess ? 'studio-help' : 'studio-error-text'}
+              role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
+          </div>
+          {queue.paused && <button type="button" className="studio-button" data-studio-resume-book-illustration
+            disabled={!drawingReady} onClick={() => queue.resume()}>{t('studio.resumeDrawingForBook')}</button>}
+        </div>}
         {activeDrawer !== 'history' && chat.archive && (chat.archive.loadError || chat.archive.saveError || chat.archive.migrationWarning) && <div className="studio-notice" role="alert"
           data-studio-conversation-error>
           <span>{chat.archive.loadError || chat.archive.saveError ? t(chat.archive.loadError ? 'studio.loadConversationFailed' : 'studio.saveConversationFailed',

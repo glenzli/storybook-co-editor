@@ -25,10 +25,17 @@ import {
 } from './illustrationRefinement';
 
 type JobStatus = 'queued' | 'drawing' | 'applying' | 'review' | 'applied' | 'kept' | 'failed';
+type CandidatePreviewEvent = 'loaded' | 'failed' | 'reload';
+type CandidatePreviewState = { revision: number; status: 'ready' | 'unavailable' | 'reloading' };
 const SERVICE_ERRORS = new Set([
   'CODEX_LOGIN_REQUIRED', 'CODEX_ISOLATION_UNAVAILABLE', 'CODEX_MODEL_INVALID', 'CODEX_MODELS_UNAVAILABLE',
   'CODEX_NOT_FOUND', 'CODEX_TOOL_BLOCKED', 'CODEX_IMAGE_PERMISSION_REQUIRED', 'CODEX_IMAGE_OUTPUT_MISSING',
 ]);
+const PROMOTION_ASSET_ERRORS = new Set([
+  'CODEX_IMAGE_SOURCE_MISSING', 'CODEX_IMAGE_VARIANT_INVALID', 'CODEX_IMAGE_INVALID', 'CODEX_IMAGE_SIZE_INVALID',
+  'CODEX_IMAGE_DIMENSIONS_INVALID',
+]);
+class CandidateAssetError extends Error {}
 
 export interface IllustrationJob extends IllustrationUserInput {
   id: string;
@@ -59,8 +66,10 @@ export interface IllustrationJob extends IllustrationUserInput {
   autoProgress?: RefinementProgress;
   recordedAttemptCount?: number;
   status: JobStatus;
+  stopState?: 'stopping' | 'stopped';
   startedAt?: number;
   candidate?: string;
+  candidatePreviews?: Record<string, CandidatePreviewState>;
   proposedScene?: string;
   manualAdoptingAttempt?: number;
   manualAdoptedAttempt?: number;
@@ -101,6 +110,20 @@ type IllustrationCandidate = Pick<IllustrationVariant, 'candidate'>;
 type IllustrationAdoption = IllustrationCandidate & { manualAttempt?: number };
 type IllustrationPinSource = { filename: string; jobId?: string; attempt?: number };
 
+function previewBlocksCandidate(job: IllustrationJob, filename?: string) {
+  const status = filename && job.candidatePreviews?.[filename]?.status;
+  return status === 'unavailable' || status === 'reloading';
+}
+
+function hasCandidate(job: IllustrationJob, filename: string) {
+  return job.candidate === filename || job.autoProgress?.attempts?.some(attempt => attempt.candidate === filename);
+}
+
+function unavailableCandidatePreview(job: IllustrationJob, filename: string) {
+  const revision = job.candidatePreviews?.[filename]?.revision ?? 0;
+  return { ...job.candidatePreviews, [filename]: { revision, status: 'unavailable' as const } };
+}
+
 export function canAdoptReviewedAttempt(job: IllustrationJob, attempt: IllustrationAttempt) {
   return job.status === 'review' && !job.stale && attempt.status === 'reviewed' && attempt.decision === 'eligible'
     && job.autoProgress?.best?.attempt === attempt.attempt && job.candidate === attempt.candidate
@@ -139,7 +162,7 @@ interface RunningJob {
   cancelled: boolean;
   sent: boolean;
   phase: 'drawing' | 'applying';
-  stopReason?: 'stopped' | 'disconnected';
+  stopReason?: 'stopped' | 'disconnected' | 'requested';
 }
 
 function readStudioContext(props: Pick<StudioDockProps, 'context'>) {
@@ -291,6 +314,7 @@ function findCapturedReviewCandidate(jobs: IllustrationJob[], base: Illustration
     && item.region?.id === base.region?.id
     && item.workspaceId === base.workspaceId && item.language === base.language && item.variant === base.variant);
   return source?.candidate && source.candidate === base.candidate && source.proposedScene === base.proposedScene
+    && !previewBlocksCandidate(source, source.candidate)
     ? source : undefined;
 }
 
@@ -311,7 +335,8 @@ function refinementSourceAvailable(job: Omit<IllustrationJob, 'variant'>, jobs: 
   if (!candidateImage) return true;
   return jobs.some(source => source.id === candidateId && source.status === 'review'
     && source.workspaceId === job.workspaceId && source.language === job.language
-    && sameTarget(source, job.page.id, job.region?.id) && source.candidate === candidateImage);
+    && sameTarget(source, job.page.id, job.region?.id) && source.candidate === candidateImage
+    && !previewBlocksCandidate(source, candidateImage));
 }
 
 function drawingTargetMatches(job: Omit<IllustrationJob, 'variant'>, snapshot: IllustrationSnapshot, jobs: IllustrationJob[]) {
@@ -463,7 +488,11 @@ export async function promoteStudioIllustration(
     return { live: fresh, context: current };
   };
   await verify();
-  const filename = await invoke<string>('storyboard_promote', { workspaceId: job.workspaceId, filename: candidate });
+  const filename = await invoke<string>('storyboard_promote', { workspaceId: job.workspaceId, filename: candidate }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (PROMOTION_ASSET_ERRORS.has(message.split('|', 1)[0])) throw new CandidateAssetError(message);
+    throw error;
+  });
   if (filename !== candidate) throw new Error('CODEX_IMAGE_VARIANT_INVALID');
   const { live, context } = await verify();
   const actions: StudioAction[] = [];
@@ -737,8 +766,14 @@ export function useIllustrationQueue(
   const getJobOutcomes = useCallback((originRequestId: string) => {
     const jobs = jobOutcomes.current.get(originRequestId) ?? [];
     const current = readIllustrationSnapshot(getProps());
-    return jobs.map(job => job.status === 'review' && (!current || !illustrationTargetMatches(job, current))
-      ? { ...job, status: 'failed' as const, error: current ? targetError(job, current.context) : t('studio.staleImage') } : job);
+    return jobs.map((job): IllustrationJob => {
+      if (job.status === 'failed' && job.stopState === 'stopped' && !renderedIllustrationAttemptCount(job)) {
+        // Conversation receipts count a stopped request within the existing declined outcome.
+        return { ...job, status: 'kept', error: undefined };
+      }
+      return job.status === 'review' && (!current || !illustrationTargetMatches(job, current))
+        ? { ...job, status: 'failed', error: current ? targetError(job, current.context) : t('studio.staleImage') } : job;
+    });
   }, [getProps, t, targetError]);
   const getJobOutcome = useCallback((originRequestId: string) => {
     const outcomes = getJobOutcomes(originRequestId);
@@ -751,15 +786,16 @@ export function useIllustrationQueue(
     if (!context || project?.workspace_id !== context.workspaceId || context.lastModified !== project.state.last_modified) return [];
     return liveJobs.current.filter(job => (job.status === 'review' || isWorking(job))
       && illustrationTargetMatches(job, { project: project.state, context })
-      && (job.status !== 'review' || isStudioGeneratedImageFilename(job.candidate)));
+      && (job.status !== 'review' || (isStudioGeneratedImageFilename(job.candidate) && !previewBlocksCandidate(job, job.candidate))));
   }, [getProps]);
 
   const cancelDrawing = useCallback((reason: NonNullable<RunningJob['stopReason']> = 'stopped') => {
     const current = inflight.current;
-    if (current?.phase !== 'drawing' || current.cancelled) return;
+    if (current?.phase !== 'drawing' || current.cancelled) return false;
     current.cancelled = true;
     current.stopReason = reason;
     if (current.sent) void invoke('storyboard_cancel', { requestId: current.requestId }).catch(() => {});
+    return true;
   }, []);
 
   const pause = useCallback(() => {
@@ -801,10 +837,12 @@ export function useIllustrationQueue(
     const decisionRevision = getProps().getProjectSnapshot()?.state.last_modified;
     const next = liveJobs.current.map((item): IllustrationJob => {
       if (item.id === job.id) {
+        const candidatePreviews = { ...item.candidatePreviews };
+        delete candidatePreviews[candidate];
         const selection = manualAttempt === undefined ? stagedIllustration(job, adoption) : {
           candidate, proposedScene: undefined, manualAdoptingAttempt: undefined, manualAdoptedAttempt: manualAttempt, manualAdoptionError: undefined,
         };
-        return { ...item, ...selection, status: 'applied', decisionRevision, error: undefined };
+        return { ...item, ...selection, status: 'applied', candidatePreviews, stopState: undefined, decisionRevision, error: undefined };
       }
       if (samePage(item) && item.status !== 'applied' && item.status !== 'kept') {
         return { ...item, status: 'kept', decisionRevision, error: undefined, manualAdoptionError: undefined };
@@ -881,6 +919,7 @@ export function useIllustrationQueue(
     }
     const pageIndex = context.pages.find(page => page.id === queued.page.id)!.index;
     const job = { ...queued, selection: chosen, appearance: illustrationAppearance(queued, drawingSnapshot, pageIndex) };
+    const reviewedWorkflow = job.continuity ?? job.restyle ?? job.autoRefine;
     const current: RunningJob = { id: job.id, requestId: crypto.randomUUID(), cancelled: false, sent: false, phase: 'drawing' };
     inflight.current = current;
     updateJob(job.id, { status: 'drawing', startedAt: performance.now(), selection: chosen, appearance: job.appearance, error: undefined });
@@ -898,7 +937,6 @@ export function useIllustrationQueue(
         }
       };
       try {
-        const reviewedWorkflow = job.continuity ?? job.restyle ?? job.autoRefine;
         if (reviewedWorkflow) {
           const scene = job.refinement?.preparedScene ?? job.refinement?.scene ?? job.plannedScene ?? job.region?.scene ?? job.page.scene;
           const caption = illustrationCaption(job.page, job.region);
@@ -944,7 +982,7 @@ export function useIllustrationQueue(
             publish: (autoProgress: RefinementProgress) => {
               if (mounted.current && !current.cancelled) updateJob(job.id, { autoProgress }, 'drawing');
             },
-            stopped: () => current.stopReason,
+            stopped: () => current.stopReason === 'requested' ? 'stopped' as const : current.stopReason,
           };
           const restyle = job.restyle;
           const originalImage = job.original;
@@ -1026,10 +1064,12 @@ export function useIllustrationQueue(
         }
       } catch (error) {
         pauseForService(error);
+        const unavailable = error instanceof CandidateAssetError;
         updates = {
           status: candidate ? 'review' : 'failed',
           ...(candidate && stagedIllustration(job, candidate)),
-          error: localizeAppError(error),
+          ...(candidate && unavailable && { candidatePreviews: unavailableCandidatePreview(job, candidate.candidate) }),
+          error: unavailable ? undefined : localizeAppError(error),
         };
       } finally {
         if (inflight.current === current) inflight.current = null;
@@ -1037,7 +1077,10 @@ export function useIllustrationQueue(
           if (applied && candidate) {
             finishApplying(job, candidate);
             notifyCompletion(job.id, 'applied');
-          } else if (updates && (job.autoRefine || job.restyle || job.continuity || !current.cancelled)) {
+          } else if (current.stopReason === 'requested') {
+            // Keep reviewed results and drop any late plain result before the next job starts.
+            updateJob(job.id, { status: 'failed', ...(reviewedWorkflow && updates), stopState: 'stopped' }, 'drawing');
+          } else if (updates && (reviewedWorkflow || !current.cancelled)) {
             updateJob(job.id, updates, current.phase);
             if (updates.status === 'review') notifyCompletion(job.id, 'review');
           } else if (current.cancelled) updateJob(job.id, { status: 'queued', appearance: queued.appearance }, 'drawing');
@@ -1046,10 +1089,34 @@ export function useIllustrationQueue(
     })();
   }, [baselinePending, connected, finishApplying, getProps, jobs, notifyCompletion, paused, promote, replaceJobs, selection, snapshot.context.language, snapshot.project, t, targetError, updateJob]);
 
-  const retry = (previous: IllustrationJob) => {
+  const updateCandidatePreview = (displayed: IllustrationJob, filename: string, event: CandidatePreviewEvent) => {
+    const job = liveJobs.current.find(item => item.id === displayed.id);
+    if (!mounted.current || !job || !hasCandidate(job, filename)) return;
+    const isPromoted = (item: IllustrationJob) => item.status === 'applied' && item.candidate === filename;
+    if (isPromoted(job) !== isPromoted(displayed)) return;
+    const preview = job.candidatePreviews?.[filename];
+    const revision = preview?.revision ?? 0;
+    if (revision !== (displayed.candidatePreviews?.[filename]?.revision ?? 0)) return;
+
+    let next: CandidatePreviewState;
+    if (event === 'reload' && preview?.status === 'unavailable') {
+      next = { revision: revision + 1, status: 'reloading' };
+    } else if (event === 'loaded' && preview?.status === 'reloading') {
+      next = { revision, status: 'ready' };
+    } else if (event === 'failed' && preview?.status !== 'unavailable') {
+      next = { revision, status: 'unavailable' };
+    } else return;
+    updateJob(job.id, { candidatePreviews: { ...job.candidatePreviews, [filename]: next } });
+  };
+
+  const retry = (previous: IllustrationJob, unavailableCandidate?: string) => {
+    const redraw = unavailableCandidate !== undefined;
     const job = liveJobs.current.find(item => item.id === previous.id
-      && (item.status === 'failed' || (item.status === 'review' && previous.stale && item.candidate === previous.candidate)));
-    if (!job) return;
+      && (item.status === 'failed' || (item.status === 'review' && (redraw || previous.stale || item.stopState === 'stopped')
+        && item.candidate === previous.candidate)));
+    if (!mounted.current || !job || (redraw && (!hasCandidate(job, unavailableCandidate)
+      || job.candidatePreviews?.[unavailableCandidate]?.status !== 'unavailable'
+      || promoting.current.has(illustrationMutationKey(job.workspaceId, job.page.id, job.region?.id))))) return;
     const live = getProps();
     const current = readIllustrationSnapshot(live);
     const chosen = job.selection ?? selection;
@@ -1068,31 +1135,34 @@ export function useIllustrationQueue(
       setNotice({ text: t('studio.alreadyQueued') });
       return;
     }
-    const rebased = job.status === 'review' || !drawingTargetMatches(job, current, retained);
+    const rebased = (job.status === 'review' && previous.stale) || !drawingTargetMatches(job, current, retained);
     const latestPage = current.context.pages.find(item => item.id === job.page.id)!;
     const latestSource = current.project.visible_images[latestPage.index];
     const latestRegion = getStudioImageRegion(current.context, job.page.id, job.region?.id);
     const directionUnchanged = job.region ? latestRegion?.scene === job.region.scene : latestPage.scene === job.page.scene
       && !(latestSource.startsWith('blank://empty-') && latestSource !== job.pageSource);
-    const retainedDraft = job.continuity && illustrationTargetMatches(job, current) && refinementSourceAvailable(job, retained)
+    const retainedDraft = !redraw && job.continuity && illustrationTargetMatches(job, current) && refinementSourceAvailable(job, retained)
       ? job.refinement : undefined;
     const sceneDraft = directionUnchanged ? job.restyleDraft ?? job.continuity?.draft : undefined;
+    const capturedScene = !rebased || directionUnchanged ? job.plannedScene : undefined;
+    const candidateBasedRedraw = redraw && Boolean(job.refinement?.candidateImage);
     const next = captureJob(current.project, current.context, {
-      type: 'illustrate', pageId: job.page.id, regionId: job.region?.id, instructions: job.instructions, review: Boolean(job.restyle) || rebased || job.review,
+      type: 'illustrate', pageId: job.page.id, regionId: job.region?.id, instructions: job.instructions,
+      review: redraw || Boolean(job.restyle) || rebased || job.review,
       explicitUserInstructions: job.explicitUserInstructions, explicitUserClarification: job.explicitUserClarification,
-      proposedScene: sceneDraft?.text ?? (!rebased || directionUnchanged ? job.plannedScene : undefined),
+      proposedScene: sceneDraft?.text ?? (candidateBasedRedraw ? undefined : capturedScene),
       attachments: job.attachments, originRequestId: job.originRequestId, restyle: job.restyle,
       preparedSceneIsDraft: Boolean(sceneDraft), candidateId: retainedDraft?.candidateId,
       ...(job.continuity ? { autoRefine: { maxAttempts: job.continuity.maxAttempts } } : job.autoRefine && { autoRefine: job.autoRefine }),
     }, chosen);
-    if (!next || (job.continuity && !next.continuity && !job.baseline)) {
+    if (!next || (!redraw && job.continuity && !next.continuity && !job.baseline)) {
       updateJob(job.id, { error: t('studio.discardedImage') });
       return;
     }
     if (job.refinement) {
       // The old candidate and planned scene cannot be input to a retry after the basis changed.
       // A direction explicitly drafted by the user is still their requested direction.
-      next.refinement = retainedDraft ?? (rebased ? {
+      next.refinement = retainedDraft ?? (redraw || rebased ? {
         scene: next.region?.scene ?? next.page.scene,
         ...(directionUnchanged && job.refinement.preparedSceneIsDraft
           && { preparedScene: job.refinement.preparedScene, preparedSceneIsDraft: true }),
@@ -1100,22 +1170,27 @@ export function useIllustrationQueue(
       next.appearance = illustrationAppearance(next, current, next.page.index);
     }
     if (job.status === 'review' || renderedIllustrationAttemptCount(job) > 0) {
+      const retainRecommendation = redraw && job.status === 'review' && job.candidate !== unavailableCandidate
+        && !previewBlocksCandidate(job, job.candidate);
       // A new candidate must not inherit an obsolete candidate's ID or be reachable through an old pin.
-      replaceJobs([...retained.map(item => item.id === job.id ? { ...item, status: 'kept' as const,
+      replaceJobs([...retained.map(item => item.id === job.id && !retainRecommendation ? { ...item, status: 'kept' as const,
         decisionRevision: current.context.lastModified } : item), assignVariant({ ...next, retryRootId: job.retryRootId ?? job.id })]);
     } else {
       updateJob(job.id, { ...next, id: job.id, appearance: next.appearance, refinement: next.refinement,
-        restyleDraft: next.restyleDraft, candidate: undefined, proposedScene: undefined, continuity: next.continuity, stale: undefined, error: undefined,
+        restyleDraft: next.restyleDraft, candidate: undefined, proposedScene: undefined, continuity: next.continuity, stale: undefined, stopState: undefined, error: undefined,
         baseline: next.baseline, baselineInvalidated: undefined, autoRefine: next.autoRefine, autoProgress: undefined });
     }
     setNotice({ text: rebased ? t('studio.retryUsingLatestPage') : '', success: rebased });
-    setPausedForService(false);
-    setPaused(false);
+    if (job.stopState !== 'stopped') {
+      setPausedForService(false);
+      setPaused(false);
+    }
   };
 
   const accept = async (reviewed: IllustrationJob) => {
     const job = liveJobs.current.find(item => item.id === reviewed.id && item.status === 'review');
     if (!job?.candidate || job.candidate !== reviewed.candidate
+      || previewBlocksCandidate(job, job.candidate)
       || promoting.current.has(illustrationMutationKey(job.workspaceId, job.page.id, job.region?.id))) return false;
     if ((job.autoRefine || job.continuity || job.restyle) && (job.autoProgress?.best?.candidate !== job.candidate || !job.autoProgress.best.review)) return false;
     if (job.baseline && !hasPassedIllustrationBaseline(job.autoProgress, job.candidate)) return false;
@@ -1126,11 +1201,16 @@ export function useIllustrationQueue(
     const candidate = { candidate: job.candidate };
     updateJob(job.id, { status: 'applying', startedAt: performance.now(), error: undefined });
     try {
-      await promote(job, candidate);
+      await promote(job, candidate, false, () => liveJobs.current.some(item => item.id === job.id
+        && item.status === 'applying' && item.candidate === candidate.candidate));
       if (mounted.current) finishApplying(job, candidate);
       return true;
     } catch (error) {
-      if (mounted.current) updateJob(job.id, { status: 'review', error: localizeAppError(error) }, 'applying');
+      const active = liveJobs.current.find(item => item.id === job.id && item.status === 'applying' && item.candidate === candidate.candidate);
+      if (mounted.current && active) updateJob(job.id, { status: 'review',
+        ...(error instanceof CandidateAssetError
+          ? { candidatePreviews: unavailableCandidatePreview(active, candidate.candidate) } : { error: localizeAppError(error) }),
+      }, 'applying');
       return false;
     }
   };
@@ -1141,6 +1221,7 @@ export function useIllustrationQueue(
     const job = liveJobs.current.find(item => item.id === jobId);
     const selected = findAttempt(job);
     if (!mounted.current || !job || !selected || !isStudioGeneratedImageFilename(filename) || selected.status === 'reviewing'
+        || previewBlocksCandidate(job, filename)
         || job.autoProgress?.phase !== 'finished' || isWorking(job) || canAdoptReviewedAttempt(job, selected)
         || otherWorkAtIllustrationTarget(job, liveJobs.current)
         || promoting.current.has(illustrationMutationKey(job.workspaceId, job.page.id, job.region?.id))) return false;
@@ -1161,20 +1242,20 @@ export function useIllustrationQueue(
       if (mounted.current) finishApplying(job, adoption);
       return true;
     } catch (error) {
-      if (mounted.current) updateJob(job.id, { status: job.status, manualAdoptingAttempt: undefined,
-        manualAdoptionError: applyError(localizeAppError(error)) }, 'applying');
+      const active = liveJobs.current.find(item => item.id === job.id && item.status === 'applying'
+        && item.manualAdoptingAttempt === attemptNumber && findAttempt(item) === selected);
+      if (mounted.current && active) updateJob(job.id, { status: job.status, manualAdoptingAttempt: undefined,
+        ...(error instanceof CandidateAssetError
+          ? { candidatePreviews: unavailableCandidatePreview(active, filename) } : { manualAdoptionError: applyError(localizeAppError(error)) }),
+      }, 'applying');
       return false;
     }
   };
 
-  const stopAutoRefinement = (id: string) => {
-    const job = liveJobs.current.find(item => item.id === id && (item.autoRefine || item.restyle || item.continuity));
-    if (!job) return;
-    if (job.status === 'queued') {
-      updateJob(id, { status: 'failed', autoProgress: { phase: 'finished', attempt: 0, reason: 'stopped' } }, 'queued');
-    } else if (job.status === 'drawing' && inflight.current?.id === id) {
-      cancelDrawing('stopped');
-      updateJob(id, { autoProgress: { phase: 'planning', attempt: 0, ...job.autoProgress, stopping: true } }, 'drawing');
+  const stopJob = (id: string) => {
+    if (inflight.current?.id === id && liveJobs.current.some(job => job.id === id && job.status === 'drawing')
+      && cancelDrawing('requested')) {
+      updateJob(id, { stopState: 'stopping' }, 'drawing');
     }
   };
 
@@ -1232,7 +1313,7 @@ export function useIllustrationQueue(
             && item.language === displayed.language && sameTarget(item, pageId, regionId));
           const available = attempt === undefined ? job?.candidate === filename
             : job?.autoProgress?.attempts?.some(item => item.attempt === attempt && item.candidate === filename);
-          if (!job || !available || !isStudioGeneratedImageFilename(filename)) throw new Error(changed);
+          if (!job || !available || !isStudioGeneratedImageFilename(filename) || previewBlocksCandidate(job, filename)) throw new Error(changed);
           generated = job.status !== 'applied' || job.candidate !== filename;
         } else {
           const artwork = region ? region.source : page.hasImage ? current.project.visible_images[page.index] : undefined;
@@ -1286,7 +1367,7 @@ export function useIllustrationQueue(
     baselineFor: (pageId: string, regionId?: string) => getIllustrationBaseline(board, pageId, regionId),
     baselinePending: (pageId: string, regionId?: string) => baselinePending.includes(illustrationMutationKey(snapshot.context.workspaceId, pageId, regionId)),
     paused, pausedForService, notice: notice.text, noticeSuccess: notice.success, enqueue, refine, isReviewCandidate, prepareRequests, getReviewCandidate, getJobOutcome, getJobOutcomes, getPendingJobs,
-    pause, stopAutoRefinement, retry, accept, acceptRenderedAttempt, resolveNotifiedIllustration,
+    pause, stopJob, retry, updateCandidatePreview, accept, acceptRenderedAttempt, resolveNotifiedIllustration,
     resume: (useCurrentModel = false) => {
       if (useCurrentModel && selection.model) {
         const language = readStudioContext(getProps())?.language;

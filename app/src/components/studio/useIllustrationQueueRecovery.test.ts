@@ -636,6 +636,183 @@ describe('illustration queue recovery from a changed current page', () => {
   });
 });
 
+describe('stopping an individual illustration', () => {
+  it('discards a late response, lets another frame apply, and retries the exact stopped frame', async () => {
+    const { render, pageId, context, apply } = setup(false);
+    const originRequestId = 'two-frame-request';
+    apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    apply.mockClear();
+    let finishStopped!: (result: { filename: string }) => void;
+    let finishPromotion!: (filename: string) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishStopped = resolve; }))
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce({ filename: candidateB })
+      .mockImplementationOnce(() => new Promise(resolve => { finishPromotion = resolve; }));
+    expect(render().enqueue([
+      { type: 'illustrate', pageId, regionId: 'image-1', instructions: 'Draw a lantern', originRequestId },
+      { type: 'illustrate', pageId, regionId: 'image-2', instructions: 'Draw the path', originRequestId },
+    ], selection)).toBe(2);
+
+    const drawing = await waitForJob(render, queue => queue.jobs[0]?.status === 'drawing' && transport.invoke.mock.calls.length === 1);
+    const [first, second] = drawing.jobs;
+    const { requestId } = transport.invoke.mock.calls[0][1];
+    expect(transport.invoke.mock.lastCall).toMatchObject(['storyboard_illustrate', { regionTarget: { regionId: 'image-1' } }]);
+    drawing.stopJob(second.id);
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    drawing.stopJob(first.id);
+    drawing.stopJob(first.id);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_cancel', { requestId });
+    const stopping = render();
+    expect(stopping.paused).toBe(false);
+    expect(stopping.jobs[0]).toMatchObject({ status: 'drawing', stopState: 'stopping' });
+    expect(stopping.jobs[1].status).toBe('queued');
+    stopping.dismiss(first);
+    expect(render().jobs[0].id).toBe(first.id);
+
+    finishStopped({ filename: candidateA });
+    const applying = await waitForJob(render, queue => queue.jobs[1]?.status === 'applying' && transport.invoke.mock.calls.length === 4);
+    expect(applying.jobs[0]).toMatchObject({ status: 'failed', stopState: 'stopped' });
+    expect(applying.jobs[0].candidate).toBeUndefined();
+    expect(transport.invoke.mock.calls[2]).toMatchObject(['storyboard_illustrate', { regionTarget: { regionId: 'image-2' } }]);
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_promote', { workspaceId, filename: candidateB });
+    applying.stopJob(first.id);
+    applying.stopJob(second.id);
+    expect(transport.invoke).toHaveBeenCalledTimes(4);
+    finishPromotion(candidateB);
+    const completed = await waitForJob(render, queue => queue.jobs[1]?.status === 'applied');
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'regionArtwork', pageId, regionId: 'image-2', filename: candidateB }], expect.any(String));
+    expect(notifications.notifyIllustrationReady).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expect.objectContaining({ jobId: second.id }));
+    expect(completed.getJobOutcomes(originRequestId)).toMatchObject([
+      { id: first.id, status: 'kept', recordedAttemptCount: 0 }, { id: second.id, status: 'applied', candidate: candidateB },
+    ]);
+
+    transport.invoke.mockResolvedValueOnce({ filename: candidateC }).mockResolvedValueOnce(candidateC);
+    completed.pause();
+    completed.retry(completed.jobs[0]);
+    const paused = render();
+    expect(paused.paused).toBe(true);
+    expect(paused.jobs[0]).toMatchObject({ id: first.id, status: 'queued' });
+    expect(transport.invoke).toHaveBeenCalledTimes(4);
+    paused.resume();
+    const retried = await waitForJob(render, queue => queue.jobs[0]?.status === 'applied');
+    expect(retried.jobs[0]).toMatchObject({ id: first.id, candidate: candidateC });
+    expect(retried.jobs[0].stopState).toBeUndefined();
+    expect(apply).toHaveBeenLastCalledWith([{ type: 'regionArtwork', pageId, regionId: 'image-1', filename: candidateC }], expect.any(String));
+    expect(retried.getJobOutcomes(originRequestId)).toMatchObject([
+      { id: first.id, status: 'applied', candidate: candidateC }, { id: second.id, status: 'applied', candidate: candidateB },
+    ]);
+  });
+});
+
+describe('unavailable illustration assets', () => {
+  it('reloads an ordinary preview without model calls and ignores callbacks from the old load', async () => {
+    const { render, pageId, getProject, apply, prepareGeneration } = setup(false);
+    const before = getProject();
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the lantern.', review: true }], selection)).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    const [job] = ready.jobs;
+    ready.updateCandidatePreview(job, candidateA, 'failed');
+    const missing = render();
+    expect(missing.jobs[0].candidatePreviews).toEqual({ [candidateA]: { revision: 0, status: 'unavailable' } });
+    expect(missing.getReviewCandidate(pageId, job.id)).toBeUndefined();
+    expect(missing.getPendingJobs()).toEqual([]);
+    expect(await missing.accept(job)).toBe(false);
+    expect(await missing.setIllustrationBaseline(pageId, undefined, { jobId: job.id, filename: candidateA })).toBe(false);
+
+    missing.updateCandidatePreview(missing.jobs[0], candidateA, 'reload');
+    missing.updateCandidatePreview(missing.jobs[0], candidateA, 'reload');
+    ready.updateCandidatePreview(job, candidateA, 'loaded');
+    ready.updateCandidatePreview(job, candidateA, 'failed');
+    const reloading = render();
+    expect(reloading.jobs[0].candidatePreviews).toEqual({ [candidateA]: { revision: 1, status: 'reloading' } });
+    expect(await reloading.accept(job)).toBe(false);
+    reloading.updateCandidatePreview(reloading.jobs[0], candidateA, 'loaded');
+    const restored = render();
+    expect(restored.getReviewCandidate(pageId, job.id)?.candidate).toBe(candidateA);
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(getProject()).toBe(before);
+    expect(apply).not.toHaveBeenCalled();
+
+    prepareGeneration.mockRejectedValueOnce('CODEX_IMAGE_INVALID');
+    expect(await restored.accept(restored.jobs[0])).toBe(false);
+    const retryable = render();
+    expect(retryable.jobs[0]).toMatchObject({ status: 'review', error: 'CODEX_IMAGE_INVALID',
+      candidatePreviews: { [candidateA]: { revision: 1, status: 'ready' } } });
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+
+    transport.invoke.mockResolvedValueOnce(candidateA);
+    expect(await retryable.accept(retryable.jobs[0])).toBe(true);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenCalledExactlyOnceWith([{ type: 'artwork', pageId, filename: candidateA }], before.last_modified);
+  });
+
+  it('redraws a lost reviewed frame from the latest confirmed source and retains request provenance', async () => {
+    const { render, pageId, getProject, context, chooseModel, apply } = setup();
+    const regionId = 'image-1';
+    const originRequestId = 'frame-edit';
+    const scene = 'A lantern on a narrow bridge.';
+    const feedback = 'Make the flame blue.';
+    apply([{ type: 'layout', pageId, preset: 'columns' },
+      { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'neighbor.png', scene: 'The far bank.' }], context().lastModified);
+
+    mockContinuousResult(candidateA);
+    expect(render().refine(pageId, 'Draw a draft.', undefined, undefined, undefined, { regionId })).toBe(true);
+    const base = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateA));
+    mockContinuousResult(candidateB, scene);
+    const explicitUserClarification = 'The stone bridge should stay.';
+    expect(base.refine(pageId, feedback, base.jobs[0], scene, [attached], { regionId, originRequestId,
+      explicitUserInstructions: feedback, explicitUserClarification, preparedSceneIsDraft: true, autoRefine: { maxAttempts: 1 } })).toBe(true);
+    const ready = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateB));
+    const previous = ready.jobs.find(job => job.candidate === candidateB)!;
+    expect(transport.invoke.mock.calls[4]).toMatchObject(['storyboard_refine_page', { request: { candidateImage: candidateA } }]);
+
+    const before = getProject();
+    apply.mockClear();
+    let rejectPromote!: (error: string) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPromote = reject; }));
+    const promoting = ready.accept(previous);
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_promote', { workspaceId, filename: candidateB }));
+    expect(await ready.accept(previous)).toBe(false);
+    rejectPromote('CODEX_IMAGE_SOURCE_MISSING');
+    expect(await promoting).toBe(false);
+    const missing = render();
+    const lost = missing.jobs.find(job => job.id === previous.id)!;
+    expect(lost).toMatchObject({ status: 'review', candidatePreviews: { [candidateB]: { revision: 0, status: 'unavailable' } } });
+    expect(await missing.accept(lost)).toBe(false);
+    expect(missing.getReviewCandidate(pageId, lost.id, regionId)).toBeUndefined();
+    expect(missing.getReviewCandidate(pageId, base.jobs[0].id, regionId)?.candidate).toBe(candidateA);
+    expect(transport.invoke).toHaveBeenCalledTimes(7);
+    expect(getProject()).toBe(before);
+    expect(apply).not.toHaveBeenCalled();
+
+    apply([{ type: 'regionArtwork', pageId, regionId, filename: 'latest-approved.png' }], context().lastModified);
+    const latest = getProject();
+    apply.mockClear();
+    chooseModel({ model: 'new-picker-selection', effort: 'max' });
+    mockContinuousResult(candidateC, scene);
+    missing.retry(lost, candidateB);
+    missing.retry(lost, candidateB);
+    const redrawn = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
+    const candidate = redrawn.jobs.find(job => job.candidate === candidateC)!;
+    expect(redrawn.jobs.find(job => job.id === lost.id)).toMatchObject({ status: 'kept', autoProgress: previous.autoProgress });
+    expect(candidate).toMatchObject({ retryRootId: lost.id, workspaceId, language: 'en-US', region: { id: regionId },
+      review: true, originRequestId, instructions: feedback, attachments: [attached], explicitUserInstructions: feedback, explicitUserClarification,
+      selection, continuity: { maxAttempts: 1, draft: { base: lost.region!.scene, text: scene } } });
+    const recoveryCalls = transport.invoke.mock.calls.slice(7);
+    expect(recoveryCalls.map(([command]) => command)).toEqual(['storyboard_check_illustration', 'storyboard_refine_page', 'storyboard_check_illustration']);
+    expect(recoveryCalls[0][1].request).toMatchObject({ mode: 'plan', pageId, regionId, originalImage: 'latest-approved.png',
+      ...selection, explicitUserInstructions: feedback, explicitUserClarification });
+    expect(recoveryCalls[1][1].request).toMatchObject({ sourceImage: 'latest-approved.png', candidateImage: undefined, feedback,
+      preparedScene: scene, attachments: [attached], regionTarget: { regionId } });
+    expect(JSON.stringify(recoveryCalls)).not.toContain(candidateA);
+    expect(JSON.stringify(recoveryCalls)).not.toContain(candidateB);
+    expect(getProject()).toBe(latest);
+    expect(getPageComposition(getProject(), pageId)?.image_regions[1]).toMatchObject({ source: 'neighbor.png', scene: 'The far bank.' });
+    expect(apply).not.toHaveBeenCalled();
+  });
+});
+
 const refinementChecks = [
   { id: 'check-1', requirement: 'Keep the lantern shape', required: true },
   { id: 'check-2', requirement: 'Place it on the left', required: true },
@@ -719,17 +896,54 @@ describe('optional illustration refinement', () => {
     const drawing = await waitForJob(render, queue => queue.jobs.some(job => job.autoProgress?.attempt === 2) && transport.invoke.mock.calls.length === 4);
     expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
     const requestId = transport.invoke.mock.calls[3][1].request.requestId;
-    if (mode === 'stop') drawing.stopAutoRefinement(drawing.jobs[0].id);
-    else { connect(false); render(); }
+    if (mode === 'stop') {
+      drawing.stopJob(drawing.jobs[0].id);
+      expect(render().jobs[0]).toMatchObject({ status: 'drawing', stopState: 'stopping' });
+    } else {
+      connect(false);
+      render();
+    }
     const ready = await waitForJob(render, queue => queue.jobs.some(job => job.status === 'review'));
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_cancel', { requestId });
     expect(ready.jobs[0]).toMatchObject({ candidate: candidateA, autoProgress: { phase: 'finished', attempt: 2,
-      reason: mode === 'stop' ? 'stopped' : 'disconnected' } });
+      reason: mode === 'stop' ? 'stopped' : 'disconnected', attempts: [{ candidate: candidateA, status: 'reviewed' }] } });
+    expect(ready.jobs[0].stopState).toBe(mode === 'stop' ? 'stopped' : undefined);
+    expect(ready.paused).toBe(false);
     expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(mode === 'stop' ? 0 : 1);
     connect(true);
     ready.resume();
     render();
     expect(transport.invoke).toHaveBeenCalledTimes(5);
+  });
+
+  it('retries a stopped reviewed run while retaining its original candidate and review', async () => {
+    const { render, pageId, apply } = setup(false);
+    const originRequestId = 'reviewed-request';
+    let finishSecondRender!: (result: { filename: string; scene: string }) => void;
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks })
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(refinementReview('fix'))
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRender = resolve; })).mockResolvedValueOnce(undefined);
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Change the position', originRequestId,
+      autoRefine: { maxAttempts: 2 } }], selection)).toBe(1);
+    const drawing = await waitForJob(render, queue => queue.jobs[0]?.autoProgress?.attempt === 2 && transport.invoke.mock.calls.length === 4);
+    const { id } = drawing.jobs[0];
+    drawing.stopJob(id);
+    finishSecondRender({ filename: candidateB, scene: 'The lantern sits on the left.' });
+    const stopped = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    expect(stopped.jobs[0]).toMatchObject({ id, candidate: candidateA, stopState: 'stopped', autoProgress: { attempts: [
+      { status: 'reviewed', candidate: candidateA }, { status: 'interrupted', candidate: candidateB, reason: 'stopped' },
+    ] } });
+    expect(stopped.getJobOutcome(originRequestId)).toMatchObject({ id, status: 'review', candidate: candidateA, recordedAttemptCount: 2 });
+    expect(transport.invoke).toHaveBeenCalledTimes(5);
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks }).mockResolvedValueOnce({ filename: candidateC })
+      .mockResolvedValueOnce(refinementReview('pass'));
+
+    stopped.retry(stopped.jobs[0]);
+    const retried = await waitForJob(render, queue => queue.jobs.some(job => job.candidate === candidateC));
+    expect(retried.jobs[0]).toMatchObject({ id, status: 'kept', candidate: candidateA, stopState: 'stopped',
+      autoProgress: stopped.jobs[0].autoProgress });
+    expect(retried.jobs[1]).toMatchObject({ status: 'review', candidate: candidateC, retryRootId: id });
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it('does not resume a paid request after a workspace session is discarded', async () => {
@@ -1193,7 +1407,7 @@ describe('image-only manual adoption of rendered attempts', () => {
     expect(stopped.getPendingJobs()).toEqual([]);
     connect(false);
     const offline = render();
-    transport.invoke.mockRejectedValueOnce('CODEX_IMAGE_VARIANT_INVALID');
+    transport.invoke.mockRejectedValueOnce('CODEX_IMAGE_WRITE_FAILED');
     await expect(offline.acceptRenderedAttempt(job.id, 1, candidateB)).resolves.toBe(false);
     const failed = render();
     expect(failed.jobs[0]).toMatchObject({ status: 'failed', manualAdoptionAvailable: true,
@@ -1215,6 +1429,40 @@ describe('image-only manual adoption of rendered attempts', () => {
     expect(render().jobs[0]).toMatchObject({ manualAdoptedAttempt: 1, continuity: { draft },
       autoProgress: { attempts: [{ attempt: 1, status: 'interrupted' }] } });
     expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'CODEX_IMAGE_VARIANT_INVALID', 'CODEX_IMAGE_INVALID', 'CODEX_IMAGE_SIZE_INVALID', 'CODEX_IMAGE_DIMENSIONS_INVALID',
+  ])('isolates a rejected manual attempt (%s) and keeps the reviewed recommendation adoptable', async code => {
+    const { render, pageId, apply, getProject } = setup(false);
+    const originRequestId = 'review-with-lost-attempt';
+    transport.invoke.mockResolvedValueOnce({ checks: refinementChecks })
+      .mockResolvedValueOnce({ filename: candidateA }).mockResolvedValueOnce(refinementReview('fix'))
+      .mockResolvedValueOnce({ filename: candidateB, scene: 'The lantern sits on the left.' }).mockResolvedValueOnce({ ...refinementReview('pass'),
+        comparison: { verdict: 'better', reason: 'The lantern now satisfies the check on position.' } });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the river lantern.', originRequestId,
+      autoRefine: { maxAttempts: 2 } }], selection)).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    const [job] = ready.jobs;
+    expect(job.autoProgress?.best?.candidate).toBe(candidateB);
+    const before = getProject();
+    transport.invoke.mockRejectedValueOnce(code);
+    expect(await ready.acceptRenderedAttempt(job.id, 1, candidateA)).toBe(false);
+    const unavailable = render();
+    expect(unavailable.jobs[0]).toMatchObject({ status: 'review',
+      candidatePreviews: { [candidateA]: { revision: 0, status: 'unavailable' } },
+      autoProgress: job.autoProgress });
+    expect(unavailable.jobs[0].candidatePreviews?.[candidateB]).toBeUndefined();
+    expect(unavailable.getReviewCandidate(pageId, job.id)?.candidate).toBe(candidateB);
+    expect(await unavailable.acceptRenderedAttempt(job.id, 1, candidateA)).toBe(false);
+    expect(transport.invoke).toHaveBeenCalledTimes(6);
+    expect(getProject()).toBe(before);
+    expect(apply).not.toHaveBeenCalled();
+
+    transport.invoke.mockResolvedValueOnce(candidateB);
+    expect(await unavailable.accept(unavailable.jobs[0])).toBe(true);
+    expect(getProject().visible_images[1]).toBe(candidateB);
+    expect(render().jobs[0].candidatePreviews?.[candidateA]?.status).toBe('unavailable');
   });
 
   it('keeps the earlier identical render and lets the duplicate be adopted as an image only', async () => {

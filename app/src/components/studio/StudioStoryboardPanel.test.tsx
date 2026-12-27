@@ -14,7 +14,7 @@ vi.mock('../../i18n', () => ({ localizeAppError: String }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 describe('selected-page inspector identity', () => {
-  it('shows every composed caption and the independent scene beside each image panel', () => {
+  it('gives every composed caption a read-only preview and an edit action for its own frame', () => {
     const pageId = 'p1';
     let project: ProjectState = {
       project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
@@ -37,41 +37,55 @@ describe('selected-page inspector identity', () => {
     const baselineFor: Queue['baselineFor'] = () => undefined;
     const queue = { notice: '', baselineFor, baselinePending: () => false } as unknown as Queue;
     const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
-      selectPage={vi.fn()} save={vi.fn()} saveRegion={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>
+      showPageSelector={false} selectPage={vi.fn()} onEditCaption={vi.fn()} saveScene={vi.fn()}
+      sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>
       {page.regions?.filter(region => region.kind === 'image').map(region => <PageIllustrations
         key={region.id} assets={createWorkspaceAssets('http://127.0.0.1:18648', 'book')} page={page} region={region} artwork={region.source} jobs={[]} queue={queue} ready busy={false}
         saveScene={vi.fn()} draw={vi.fn()} focusFeedback={vi.fn()} />)}
     </StudioStoryboardPanel>);
-    expect(markup.match(/<textarea\b/g)).toHaveLength(3);
+    expect(markup).not.toContain('<textarea');
     expect(markup.match(/data-studio-illustration-direction-preview/g)).toHaveLength(2);
     expect(markup.match(/data-studio-edit-illustration-direction="true" aria-expanded="false"/g)).toHaveLength(2);
     for (const content of ['Caption one', 'Caption two', 'Caption three', 'Trees in daylight.', 'A roof at night.', 'Forest', 'Cottage']) {
       expect(markup).toContain(content);
     }
     expect(markup).not.toContain('Old overall direction');
-    expect(markup).toContain('data-studio-region-field="text-3"');
+    for (const id of ['text-1', 'text-2', 'text-3']) {
+      expect(markup).toContain(`data-studio-caption-preview="${id}"`);
+      expect(markup).toContain(`data-studio-edit-caption="${id}"`);
+    }
+    expect(markup).toContain('aria-label="studio.editCaption · Final caption"');
     expect(markup).toContain('data-studio-region-art="image-1"');
     expect(markup).toContain('data-studio-region-art="image-2"');
     expect(markup).toContain('http://127.0.0.1:18648/workspaces/book/images/first.png');
-    expect(markup).toContain('layout.textNumber');
+    expect(markup).toContain('layout.caption');
   });
-  it('shows caption and scene fields on all print-only pages', () => {
+  it('previews legacy cover title and byline, opening title, and body text with their existing targets', () => {
     const project: ProjectState = {
       project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
       visible_images: ['cover.png', 'blank://old-title', 'blank://ordinary-print'], trashed_images: [], default_language: 'en-US',
-      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nBook\n[Title]\nTitle caption\n[1]\nBody caption') },
+      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nBook\n[Author]\nWriter\n[Title]\nTitle caption\n[1]\nBody caption') },
       page_settings: { '1': { print_only: true }, '2': { print_only: true } },
       storyboard: { page_ids: ['cover', 'title', 'print-page'], scenes: { title: 'Title direction', 'print-page': 'Print direction' }, source: '', style: '', references: [] },
     };
     const context = buildStudioContext({ workspace_id: 'book', state: project }, 'en-US', 'title');
     const renderPage = (index: number) => renderToStaticMarkup(<StudioStoryboardPanel context={context} page={context.pages[index]}
-      selectPage={vi.fn()} save={vi.fn()} sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>null</StudioStoryboardPanel>);
-    expect(renderPage(1)).toContain('Title caption');
-    expect(renderPage(1)).toContain('Title direction');
-    expect(renderPage(1).match(/<textarea\b/g)).toHaveLength(1);
-    expect(renderPage(2)).toContain('Body caption');
-    expect(renderPage(2)).toContain('Print direction');
-    expect(renderPage(2).match(/<textarea\b/g)).toHaveLength(1);
+      showPageSelector={false} selectPage={vi.fn()} onEditCaption={vi.fn()} saveScene={vi.fn()}
+      sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>{null}</StudioStoryboardPanel>);
+    const cover = renderPage(0);
+    expect(cover).toContain('aria-label="studio.editCaption · rightSidebar.coverTitle"');
+    expect(cover).toContain('data-studio-edit-caption="text-1"');
+    expect(cover).toContain('aria-label="studio.editCaption · rightSidebar.author"');
+    expect(cover).toContain('data-studio-edit-caption="author"');
+    expect(cover).toContain('Writer');
+    const title = renderPage(1);
+    expect(title).toContain('Title caption');
+    expect(title).toContain('Title direction');
+    expect(title).not.toContain('<textarea');
+    const printOnly = renderPage(2);
+    expect(printOnly).toContain('Body caption');
+    expect(printOnly).toContain('Print direction');
+    expect(printOnly).not.toContain('<textarea');
   });
 
   it('gives the fields and artwork separate page- and language-specific keys and previews the exact scene', () => {
@@ -87,18 +101,59 @@ describe('selected-page inspector identity', () => {
     for (const [language, pageId] of [['en-US', 'cover'], ['en-US', 'page-1'], ['en-US', 'page-2'], ['zh-CN', 'page-2'], ['en-US', 'page-1']]) {
       const context = buildStudioContext({ workspace_id: 'book', state: project }, language, pageId);
       const page = context.pages.find(item => item.id === pageId)!;
-      const rendered = StudioStoryboardPanel({ context, page, selectPage: vi.fn(), save: vi.fn(), sceneDraftRef,
+      const rendered = StudioStoryboardPanel({ context, page, showPageSelector: false, selectPage: vi.fn(), onEditCaption: vi.fn(),
+        saveScene: vi.fn(), sceneDraftRef,
         children: <div key={`${language}/${pageId}`} data-test-artwork /> }) as ReactElement<{ children: ReactNode[] }>;
       const siblings = rendered.props.children.filter(isValidElement);
       expect(siblings.map(child => child.key).filter(Boolean)).toEqual([`fields/${language}/${pageId}`, `art/${language}/${pageId}`]);
       const markup = renderToStaticMarkup(rendered);
       expect(markup.match(/class="studio-page-fields"/g)).toHaveLength(1);
-      expect(markup.match(/<textarea\b/g)).toHaveLength(1);
+      expect(markup).not.toContain('<textarea');
       expect(markup).toContain('data-studio-illustration-direction="@page"');
       expect(markup).toContain('data-studio-edit-illustration-direction="true" aria-expanded="false"');
       expect(markup).toContain(page.scene);
       for (const other of context.pages.filter(item => item.id !== pageId)) expect(markup).not.toContain(other.scene);
     }
+  });
+
+  it('uses a heading beside thumbnails and a single stable-ID page selector when they are collapsed', () => {
+    const project: ProjectState = {
+      project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
+      visible_images: ['cover.png', 'first.png', 'second.png'], trashed_images: [], default_language: 'en-US',
+      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nBook\n[1]\nFirst\n[2]\nSecond') },
+      storyboard: { page_ids: ['cover-id', 'first-id', 'second-id'], scenes: {}, source: '', style: '', references: [] },
+    };
+    const context = buildStudioContext({ workspace_id: 'book', state: project }, 'en-US', 'second-id');
+    const render = (showPageSelector: boolean) => renderToStaticMarkup(<StudioStoryboardPanel context={context} page={context.pages[2]}
+      showPageSelector={showPageSelector} selectPage={vi.fn()} onEditCaption={vi.fn()} saveScene={vi.fn()}
+      sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}>{null}</StudioStoryboardPanel>);
+    expect(render(false)).toContain('data-studio-page-heading');
+    expect(render(false)).not.toContain('<select');
+    const collapsed = render(true);
+    expect(collapsed.match(/<select\b/g)).toHaveLength(1);
+    expect(collapsed).toContain('aria-label="studio.selectPage"');
+    expect(collapsed).toMatch(/<option value="second-id" selected="">studio.page<\/option>/);
+    expect(collapsed).toContain('<option value="cover-id">studio.cover</option>');
+  });
+
+  it('does not invent a caption target on a composed page with zero text regions', () => {
+    const project: ProjectState = {
+      project_name: 'Book', last_modified: 'revision', canvas_width: 512, canvas_height: 512,
+      visible_images: ['cover.png', 'first.png'], trashed_images: [], default_language: 'en-US',
+      languages: { 'en-US': createProjectLanguage('en-US', '[Cover]\nBook') },
+      storyboard: { page_ids: ['cover', 'artwork'], scenes: {}, source: '', style: '', references: [] },
+      page_compositions: { artwork: { preset: 'free', text_regions: [], image_regions: [
+        { id: 'art-1', name: 'Image 1', rect: { x: 0, y: 0, width: 0.5, height: 1 }, fit: 'cover', scene: '', source: 'first.png' },
+      ] } },
+    };
+    const context = buildStudioContext({ workspace_id: 'book', state: project }, 'en-US', 'artwork');
+    expect(context.pages[1].composed).toBe(true);
+    const markup = renderToStaticMarkup(<StudioStoryboardPanel context={context} page={context.pages[1]}
+      showPageSelector={false} selectPage={vi.fn()} onEditCaption={vi.fn()} saveScene={vi.fn()}
+      sceneDraftRef={createRef<() => StudioDirectionDraft | null>()}><div data-test-artwork /></StudioStoryboardPanel>);
+    expect(markup).toContain('data-test-artwork');
+    expect(markup).not.toContain('data-studio-edit-caption');
+    expect(markup).not.toContain('data-studio-caption-preview');
   });
 
   it('offers an explicit edit action for an empty scene and shows a bounded, read-only unsaved draft', () => {

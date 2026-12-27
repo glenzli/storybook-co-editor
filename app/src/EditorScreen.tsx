@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json';
-import { useContext, useEffect, useState, useMemo, useRef, useCallback, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react';
+import { useContext, useEffect, useLayoutEffect, useState, useMemo, useRef, useCallback, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
@@ -356,6 +356,17 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
   const inspectorRegionId = canvasTool && selectedComposition
     ? regionForCanvasTool(canvasTool, compositionRegions(selectedComposition), selectedRegionId) : selectedRegionId;
+  const editorWorkspace = useRef<HTMLDivElement>(null);
+  const captionFocus = useRef<{ workspaceId: string; language: string; pageId: string; regionId: string } | null>(null);
+  useLayoutEffect(() => {
+    const request = captionFocus.current;
+    if (!request) return;
+    captionFocus.current = null;
+    if (activeTab !== 'edit' || activeCanvasTool !== 'text' || request.workspaceId !== activeWorkspaceId
+      || request.language !== resolvedContentLanguage || request.pageId !== selectedPageId || request.regionId !== inspectorRegionId) return;
+    const field = editorWorkspace.current?.querySelector<HTMLTextAreaElement>('[data-canvas-inspector="text"] [data-region-textarea]');
+    if (field?.dataset.regionTextarea === request.regionId) field.focus();
+  }, [activeCanvasTool, activeTab, activeWorkspaceId, inspectorRegionId, resolvedContentLanguage, selectedPageId]);
   const getInspectorRegionId = useCallback((state: ProjectState) => {
     const pageId = getSelectedPageId(state);
     const selection = getSelectedRegionId(state);
@@ -620,6 +631,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     selectRegionId(selectedPageId, region.id);
     setIsRightOpen(true);
     setRightWorkspace({ tool: region.kind, active: 'tool' });
+  };
+  const openCaptionEditor = (pageId: string, regionId: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || pageId !== selectedPageId || pageId !== getSelectedPageId(snapshot.state)) return;
+    const region = getPageComposition(snapshot.state, pageId, resolvedContentLanguage)?.text_regions.find(item => item.id === regionId);
+    if (!region) return;
+    captionFocus.current = { workspaceId: snapshot.workspace_id, language: resolvedContentLanguage, pageId, regionId };
+    openRegionTool({ ...region, kind: 'text' });
   };
   const closeCanvasTool = () => {
     setRightWorkspace({ tool: null, active: 'conversation' });
@@ -1059,12 +1078,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       else if (action === 'redo') redo();
       else {
         const previous = action === 'previousPage';
-        setSelectedIdx(index => {
-          const next = index === null ? null : previous
-            ? (index > 0 ? index - 1 : index) : (index < images.length - 1 ? index + 1 : index);
-          if (next !== null) setTimeout(() => document.getElementById(`sidebar-item-${next}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 10);
-          return next;
-        });
+        setSelectedIdx(index => index === null ? null : previous
+          ? Math.max(0, index - 1) : Math.min(images.length - 1, index + 1));
       }
     };
     window.addEventListener('keydown', handler, { capture: true });
@@ -1178,9 +1193,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       />
 
       {/* Main Area */}
-      <div className={`${activeTab === 'edit' ? 'flex' : 'hidden'} flex-1 overflow-hidden relative`}>
+      <div ref={editorWorkspace} className={`${activeTab === 'edit' ? 'flex' : 'hidden'} flex-1 overflow-hidden relative`}>
           {/* Left Sidebar: Pages/Thumbnails */}
           <LeftSidebar
+            active={activeTab === 'edit'}
             isLeftOpen={isLeftOpen}
             setIsLeftOpen={setIsLeftOpen}
             workspaceId={activeWorkspaceId}
@@ -1409,6 +1425,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 onCopyArtwork={target => { void handleCopyArtwork(target); }}
                 onClearArtwork={handleClearArtwork}
                 selectPage={setSelectedIdx}
+                selectPageId={selectPageId}
+                showPageSelector={!isLeftOpen}
+                onEditCaption={openCaptionEditor}
                 undo={undo}
                 canUndo={canUndo}
                 getProjectSnapshot={getProjectSnapshot}

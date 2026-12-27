@@ -56,6 +56,12 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts
   if (key.startsWith('studio.artworkPreview.')) {
     return studio.artworkPreview[field as keyof typeof studio.artworkPreview].replace('{{scale}}', String(opts?.scale));
   }
+  if (key === 'studio.stopIllustration') return studio.stopIllustration;
+  if (key === 'studio.stoppingIllustration') return studio.stoppingIllustration;
+  if (key === 'studio.stoppedIllustration') return studio.stoppedIllustration;
+  if (key === 'studio.candidateUnavailable') return studio.candidateUnavailable;
+  if (key === 'studio.reloadCandidatePreview') return studio.reloadCandidatePreview;
+  if (key === 'studio.redrawCandidate') return studio.redrawCandidate;
   return labels[key.replace('studio.autoRefine.', '') as keyof typeof labels] ?? key;
 } }) }));
 
@@ -152,8 +158,8 @@ describe('working illustration order', () => {
     const context: StudioContext = { workspaceId, lastModified: 'revision', language: 'en-US', selectedPageId: page.id,
       canvasWidth: 640, canvasHeight: 480, author: '', style: '', referenceCount: 0, characters: [], pages: [page] };
     const render = (artworkFirst: boolean) => renderToStaticMarkup(<StudioStoryboardPanel context={context} page={page}
-      artworkFirst={artworkFirst} selectPage={vi.fn()} save={vi.fn()} sceneDraftRef={{ current: null }}
-      getDraft={(_pageId, field) => ({ draft: field === 'scene' ? draft : null, setDraft: vi.fn() })}>
+      artworkFirst={artworkFirst} showPageSelector={false} selectPage={vi.fn()} onEditCaption={vi.fn()}
+      saveScene={vi.fn()} sceneDraftRef={{ current: null }} getSceneDraft={() => ({ draft, setDraft: vi.fn() })}>
       <div data-illustration-workflow />
     </StudioStoryboardPanel>);
     const illustrated = render(true);
@@ -161,6 +167,34 @@ describe('working illustration order', () => {
     expect(illustrated.indexOf('data-illustration-workflow')).toBeLessThan(illustrated.indexOf('data-studio-storyboard-fields'));
     const firstFill = render(false);
     expect(firstFill.indexOf('data-illustration-workflow')).toBeGreaterThan(firstFill.indexOf('data-studio-storyboard-fields'));
+  });
+
+  it.each(['en-US', 'zh-CN'] as const)('renders one exact illustration Stop and no book-level actions in %s', lang => {
+    language.selected = lang;
+    const studio = (lang === 'en-US' ? enUS : zhCN).studio;
+    const drawing: IllustrationJob = { id: 'drawing-job', page, workspaceId, language: lang, status: 'drawing', instructions: '', variant: 1 };
+    const waiting: IllustrationJob = { ...drawing, id: 'waiting-job', status: 'queued', variant: 2 };
+    const queue = { ...emptyQueue, paused: true, notice: 'Book-level service notice' };
+    const render = (job: IllustrationJob) => renderToStaticMarkup(<PageIllustrations page={page} assets={assets}
+      artwork="stored.png" jobs={[job, waiting]} queue={queue} ready busy={false} focusFeedback={vi.fn()} draw={vi.fn()} />);
+
+    const markup = render(drawing);
+    expect(markup.match(/data-studio-stop-illustration=/g)).toHaveLength(1);
+    expect(markup).toContain('data-studio-stop-illustration="drawing-job"');
+    expect(markup).toContain(studio.stopIllustration);
+    expect(markup).not.toContain('Book-level service notice');
+    expect(markup).not.toContain('studio.resumeIllustration');
+    expect(markup).not.toContain('studio.paused');
+    const stopping = render({ ...drawing, stopState: 'stopping' });
+    expect(stopping).toContain(`data-studio-illustration-stop-state="stopping">${studio.stoppingIllustration}`);
+    expect(stopping).toContain('disabled="" data-studio-stop-illustration="drawing-job"');
+
+    const stopped = render({ ...drawing, status: 'failed', stopState: 'stopped' });
+    expect(stopped).toContain(`data-studio-illustration-stop-state="stopped">${studio.stoppedIllustration}`);
+    expect(stopped).toContain('data-studio-retry-current-page');
+    expect(stopped).toContain('studio.dismissVersion');
+    expect(stopped).not.toContain('data-studio-stop-illustration');
+    expect(render({ ...drawing, status: 'applying' })).not.toContain('data-studio-stop-illustration');
   });
 
   it('places an existing image frame’s reviewing card above its long unsaved direction', () => {
@@ -332,9 +366,36 @@ describe('rendered illustration attempts', () => {
       autoProgress: { phase: 'reviewing', attempt: 1, attempts: [{ attempt: 1, candidate: 'working.png', status: 'reviewing' }] } };
     const card = renderCard([reviewing]);
     expect(card).toMatch(/data-studio-open-artwork-preview="true"[^>]*><img src="[^"]+\/generated-images\/working\.png"/);
-    expect(card).toContain('data-studio-stop-restyle');
+    expect(card).toContain(`data-studio-stop-illustration="${reviewing.id}"`);
     expect(card).not.toContain('data-studio-adopt-image');
     expect(card).not.toContain('data-studio-adopt-attempt');
+  });
+
+  it.each(['en-US', 'zh-CN'] as const)('offers the same localized asset recovery on plain and reviewed cards in %s', lang => {
+    language.selected = lang;
+    const studio = (lang === 'en-US' ? enUS : zhCN).studio;
+    const first = rejected(1);
+    const second = rejected(2);
+    const missing: IllustrationJob = { ...job, status: 'review', candidate: first.candidate,
+      candidatePreviews: { [first.candidate]: { revision: 3, status: 'unavailable' } } };
+    const reviewed = { ...missing, autoProgress: { ...job.autoProgress!, preferred: first, attempts: [first, second] } };
+    const plain = { ...missing, restyle: undefined, autoProgress: undefined };
+    for (const candidate of [plain, reviewed]) {
+      const card = renderCard([candidate]);
+      expect(card).toContain(assets.generated(first.candidate) + '?preview=3');
+      expect(card).toContain(`role="alert" data-studio-candidate-unavailable="true">${studio.candidateUnavailable}`);
+      expect(card).toContain(`data-studio-reload-candidate-preview="true">${studio.reloadCandidatePreview}`);
+      expect(card).toContain(`data-studio-redraw-candidate="true">${studio.redrawCandidate}`);
+    }
+    const reviewWithTransientFailure = { ...reviewed, candidatePreviews: undefined, error: 'Could not save this image.' };
+    expect(renderCard([reviewWithTransientFailure]))
+      .toContain('role="alert" data-studio-adopt-image-error="true">Could not save this image.');
+    expect(renderCard([reviewWithTransientFailure])).not.toContain('data-studio-redraw-candidate');
+    const process = (attempt: number) => renderToStaticMarkup(<IllustrationProcessDialog assets={assets}
+      job={reviewed} runs={[reviewed]} initialAttempt={attempt} close={vi.fn()} queue={emptyQueue} />);
+    expect(process(1)).toContain('data-studio-reload-candidate-preview');
+    expect(process(2)).toContain(assets.generated(second.candidate));
+    expect(process(2)).not.toContain('data-studio-reload-candidate-preview');
   });
 
   it.each(['en-US', 'zh-CN'] as const)('offers a local image-only choice and exact modal action in %s', lang => {

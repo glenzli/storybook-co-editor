@@ -40,7 +40,7 @@ function activeDirectionDraft(stored: StudioDirectionDraft | null, value: string
 }
 
 export function DirectionField({ value, label, placeholder, conflict, saveLabel, maxLength, fitContents, minRows = 1, draftRef, draftControl, save,
-  regionId, onFocus }: DirectionFieldProps) {
+  onFocus }: DirectionFieldProps) {
   const id = useId();
   const { t } = useTranslation();
   const [localDraft, setLocalDraft] = useState<StudioDirectionDraft | null>(null);
@@ -54,7 +54,7 @@ export function DirectionField({ value, label, placeholder, conflict, saveLabel,
     if (storedDraft?.text === value) setDraft(current => current?.text === value ? null : current);
   }, [setDraft, storedDraft, value]);
   const field = <textarea id={id} value={text} rows={fitContents ? minRows : 2} placeholder={placeholder} maxLength={maxLength}
-    data-studio-region-field={regionId} onFocus={onFocus}
+    onFocus={onFocus}
     onChange={event => {
       const next = event.target.value;
       setDraft(next === value ? null : { base: draft?.base ?? value, text: next });
@@ -439,48 +439,56 @@ export function StudioStylePanel({ assets, style, references, presetSample, deta
   );
 }
 
-export function StudioStoryboardPanel({ context, page, pageSource, selectPage, selectRegion, save, saveRegion, sceneDraftRef, getDraft, artworkFirst, children }: {
+export function StudioStoryboardPanel({ context, page, pageSource, showPageSelector, selectPage, onEditCaption, saveScene,
+  sceneDraftRef, getSceneDraft, artworkFirst, children }: {
   context: StudioContext;
   page?: StudioPageContext;
   pageSource?: string;
-  selectPage: (index: number) => void;
-  selectRegion?: (pageId: string, regionId: string) => void;
-  save: (pageId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
-  saveRegion?: (pageId: string, regionId: string, field: 'text' | 'scene', value: string, base: string) => boolean;
+  showPageSelector: boolean;
+  selectPage: (pageId: string) => void;
+  onEditCaption: (pageId: string, regionId: string) => void;
+  saveScene: (pageId: string, value: string, base: string) => boolean;
   sceneDraftRef: Ref<() => StudioDirectionDraft | null>;
-  getDraft?: (pageId: string, field: 'text' | 'scene', regionId?: string) => StudioDirectionDraftControl;
+  getSceneDraft?: (pageId: string) => StudioDirectionDraftControl;
   artworkFirst?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
   if (context.pages.length === 0) return <p className="studio-help">{t('studio.storyEmpty')}</p>;
+  const captions = page?.regions?.filter(region => region.kind === 'text')
+    .filter(region => page.composed || region.role !== 'author' || region.text.trim()) ?? [];
   const artwork = page && <Fragment key={`art/${context.language}/${page.id}`}>{children}</Fragment>;
   return (
     <div className="studio-page-panel">
-      <div className="studio-page-tabs" role="group" aria-label={t('studio.thisPage')}>
-        {context.pages.map(item => (
-          <button key={item.id} type="button" className="studio-button" aria-current={item.id === page?.id ? 'page' : undefined}
-            onClick={() => selectPage(item.index)}>{describeStudioPage(t, item)}</button>
-        ))}
-      </div>
+      {showPageSelector ? (
+        <select className="studio-page-select" data-studio-page-select aria-label={t('studio.selectPage')}
+          value={page?.id ?? ''} onChange={event => selectPage(event.currentTarget.value)}>
+          {!page && <option value="" disabled>{t('studio.selectPage')}</option>}
+          {context.pages.map(item => <option key={item.id} value={item.id}>{describeStudioPage(t, item)}</option>)}
+        </select>
+      ) : page ? <h3 className="studio-page-heading" data-studio-page-heading>{describeStudioPage(t, page)}</h3>
+        : <p className="studio-help">{t('rightSidebar.selectPage')}</p>}
       {artworkFirst && artwork}
-      {page && (
+      {page && (!page.composed || captions.length > 0) && (
         <div className="studio-page-fields" data-studio-storyboard-fields key={`fields/${context.language}/${page.id}${pageSource?.startsWith('blank://empty-') ? '/empty' : ''}`}>
-          {page.composed ? page.regions?.filter(region => region.kind === 'text').map(region => (
-            <DirectionField key={region.id} regionId={region.id} value={region.text}
-              label={`${t('studio.caption')} · ${regionLabel(region, t)}`} conflict={t('studio.captionChanged')}
-              draftControl={getDraft?.(page.id, 'text', region.id)}
-              saveLabel={t('studio.saveCaption')} save={(value, base) => saveRegion?.(page.id, region.id, 'text', value, base) ?? false}
-              onFocus={() => selectRegion?.(page.id, region.id)} maxLength={8000} fitContents />
-          )) : <>
-            <DirectionField value={page.text} label={t('studio.caption')} conflict={t('studio.captionChanged')}
-              draftControl={getDraft?.(page.id, 'text')}
-              saveLabel={t('studio.saveCaption')} save={(value, base) => save(page.id, 'text', value, base)} maxLength={8000} fitContents />
+          {captions.map(region => {
+            const label = regionLabel(region, t, page.role);
+            return <div key={region.id} className="studio-caption-preview" data-studio-caption-preview={region.id}>
+              <div className="studio-field-heading">
+                <span className="studio-field-label">{label}</span>
+                <button type="button" className="studio-rail-button" data-studio-edit-caption={region.id}
+                  aria-label={`${t('studio.editCaption')} · ${label}`} aria-controls="canvas-tool-panel"
+                  onClick={() => onEditCaption(page.id, region.id)}>{t('studio.editCaption')}</button>
+              </div>
+              <p className="studio-caption-excerpt">{region.text.trim() || t('studio.emptyCaption')}</p>
+            </div>;
+          })}
+          {!page.composed && (
             <IllustrationDirectionField value={page.scene} label={t('studio.scene')} placeholder={t('studio.sceneHint')}
-              draftControl={getDraft?.(page.id, 'scene')}
+              draftControl={getSceneDraft?.(page.id)}
               conflict={t('studio.sceneChanged')} saveLabel={t('studio.saveScene')}
-              save={(value, base) => save(page.id, 'scene', value, base)} maxLength={4000} fitContents draftRef={sceneDraftRef} />
-          </>}
+              save={(value, base) => saveScene(page.id, value, base)} maxLength={4000} fitContents draftRef={sceneDraftRef} />
+          )}
         </div>
       )}
       {!artworkFirst && artwork}

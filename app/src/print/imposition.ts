@@ -88,7 +88,20 @@ export interface ImposedSheet {
   back?: { left: number | null; right: number | null };
 }
 
-export function calculateImposition(total: number, settings: PrintSettings): ImposedSheet[] {
+export function countSaddleBodyPages(sheets: readonly ImposedSheet[]): { bodyPages: number; blankPages: number } {
+  let bodyPages = 0;
+  let blankPages = 0;
+  for (const { isCover, front, back } of sheets) {
+    if (isCover || !back) continue;
+    const emptySlots = [front.left, front.right, back.left, back.right].filter(page => page === null).length;
+    bodyPages += 4 - emptySlots;
+    blankPages += emptySlots;
+  }
+  return { bodyPages, blankPages };
+}
+
+/** The final source page may precede generated publication matter in the export. */
+export function calculateImposition(total: number, settings: PrintSettings, finalStoryExportIndex = total - 1): ImposedSheet[] {
   if (total === 0) return [];
   const sheets: ImposedSheet[] = [];
 
@@ -104,10 +117,11 @@ export function calculateImposition(total: number, settings: PrintSettings): Imp
     return sheets;
   }
 
-  const backCoverIndex = settings.has_back_cover ? total - 1 : null;
+  const backCoverIndex = settings.has_back_cover && finalStoryExportIndex > 0 && finalStoryExportIndex < total
+    ? finalStoryExportIndex : null;
   const innerPages: number[] = [];
-  for (let index = 1; index < (settings.has_back_cover ? total - 1 : total); index += 1) {
-    innerPages.push(index);
+  for (let index = 1; index < total; index += 1) {
+    if (index !== backCoverIndex) innerPages.push(index);
   }
 
   sheets.push({

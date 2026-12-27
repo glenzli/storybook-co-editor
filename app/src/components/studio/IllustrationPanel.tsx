@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Eraser, ImagePlus, Images, Maximize2, Minimize2, Pause, Pin, PinOff, Play, RefreshCw, Square, Workflow, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, Copy, Eraser, ImagePlus, Images, Maximize2, Minimize2, Pin, PinOff, RefreshCw, Square, Workflow, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { MAX_ILLUSTRATION_ATTEMPTS, type IllustrationAutoRefine, type StudioImageRegionContext, type StudioPageContext } from '../../storyboard/contract';
@@ -197,7 +197,10 @@ export function ArtworkPreview({ src, label, showLabel = false, onLoad, onError,
         close={() => {
           setOpened(null);
           if (notified) onFinishNotificationPreview?.(notified.request, false);
-        }} fail={notified ? () => onFinishNotificationPreview?.(notified.request, true) : undefined} />}
+        }} fail={() => {
+          onError?.();
+          if (notified) onFinishNotificationPreview?.(notified.request, true);
+        }} />}
     </figure>
   );
 }
@@ -207,21 +210,24 @@ function refinementCompletion(progress?: RefinementProgress) {
   return progress?.reason === 'passed' && progress.checklist?.every(check => !check.required) ? 'finished' : progress?.reason;
 }
 
-function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boolean }) {
+function JobStatus({ job }: { job: IllustrationJob }) {
   const { t } = useTranslation();
   const inProgress = job.status === 'drawing' || job.status === 'applying';
   const auto = (job.autoRefine || job.restyle || job.continuity) && job.autoProgress;
-  const autoLabel = auto && job.status !== 'applying' && (auto.stopping ? 'stopping' : refinementCompletion(auto) ?? auto.phase);
+  const autoLabel = auto && job.status !== 'applying' && (refinementCompletion(auto) ?? auto.phase);
+  const stopState = job.status === 'applying' || (job.stopState === 'stopping' && job.status !== 'drawing') ? undefined : job.stopState;
   const rendered = !inProgress && renderedIllustrationAttemptCount(job);
-  const label = job.stale ? t('studio.staleVersion') : rendered ? t('studio.illustrationAttempts.rendered', { count: rendered })
+  const label = job.stale ? t('studio.staleVersion') : stopState ? t(stopState === 'stopping' ? 'studio.stoppingIllustration' : 'studio.stoppedIllustration')
+    : rendered ? t('studio.illustrationAttempts.rendered', { count: rendered })
     : autoLabel ? t(job.restyle && autoLabel === 'planning' ? 'studio.restyle.planning'
     : job.continuity ? `studio.continuous.status.${autoLabel}` : `studio.autoRefine.${autoLabel}`, {
     attempt: auto?.attempt, limit: auto?.editScope === 'split' ? 1 : job.restyle?.maxAttempts ?? job.continuity?.maxAttempts ?? job.autoRefine?.maxAttempts,
-  }) : t(paused ? 'studio.paused' : statusKeys[job.status]);
+  }) : t(statusKeys[job.status]);
   return <>
     {inProgress ? <span className="studio-spinner" aria-hidden="true" />
       : job.status === 'applied' ? <Check size={15} aria-hidden="true" /> : <Images size={15} aria-hidden="true" />}
-    <span className="studio-help studio-job-status" role={inProgress || auto ? 'status' : undefined}
+    <span className="studio-help studio-job-status" role={inProgress || auto || stopState ? 'status' : undefined}
+      data-studio-illustration-stop-state={stopState}
       data-studio-auto-refine-phase={job.autoRefine ? auto?.phase ?? 'queued' : undefined}
       data-studio-auto-refine-attempt={job.autoRefine ? auto?.attempt ?? 0 : undefined}
       data-studio-restyle-phase={job.restyle ? auto?.phase ?? 'queued' : undefined}
@@ -232,6 +238,14 @@ function JobStatus({ job, paused = false }: { job: IllustrationJob; paused?: boo
     </span>
     {inProgress && job.startedAt !== undefined && <StudioElapsedTime key={job.startedAt} startedAt={job.startedAt} />}
   </>;
+}
+
+function IllustrationStopButton({ job, stop }: { job: IllustrationJob; stop: (id: string) => void }) {
+  const { t } = useTranslation();
+  return job.status === 'drawing' && <button type="button" className="studio-button" disabled={job.stopState === 'stopping'}
+    data-studio-stop-illustration={job.id} onClick={() => stop(job.id)}>
+    <Square size={12} aria-hidden="true" />{t('studio.stopIllustration')}
+  </button>;
 }
 
 export function AutoRefinementFeedback({ job, attempt, showChecklist = false }: {
@@ -354,6 +368,47 @@ function defaultIllustrationAttempt(job: IllustrationJob, attempts: Illustration
     ?? attempts.find(item => item.status === 'reviewed') ?? attempts[0];
 }
 
+type CandidatePreviewQueue = Pick<ReturnType<typeof useIllustrationQueue>, 'updateCandidatePreview' | 'retry'>;
+
+function useCandidatePreview(job: IllustrationJob, filename: string | undefined, image = '', queue?: CandidatePreviewQueue) {
+  const preview = filename ? job.candidatePreviews?.[filename] : undefined;
+  const src = image && preview?.revision ? `${image}?preview=${preview.revision}` : image;
+  const key = `${job.id}/${src ?? ''}`;
+  const [loaded, setLoaded] = useState<string | null>(null);
+  const blocked = preview?.status === 'unavailable' || preview?.status === 'reloading';
+  return {
+    src, key, blocked, ready: loaded === key && !blocked,
+    onLoad: () => {
+      setLoaded(key);
+      if (filename) queue?.updateCandidatePreview(job, filename, 'loaded');
+    },
+    onError: () => {
+      setLoaded(value => value === key ? null : value);
+      if (filename) queue?.updateCandidatePreview(job, filename, 'failed');
+    },
+  };
+}
+
+function CandidatePreviewRecovery({ job, filename, queue, canRedraw, onRedraw }: {
+  job: IllustrationJob; filename: string; queue?: CandidatePreviewQueue; canRedraw: boolean; onRedraw?: () => void;
+}) {
+  const { t } = useTranslation();
+  const unavailable = job.candidatePreviews?.[filename]?.status === 'unavailable';
+  const adoptionError = job.status === 'review' && !job.stale && job.candidate === filename ? job.error : undefined;
+  return <>
+    {adoptionError && <p className="studio-error-text" role="alert" data-studio-adopt-image-error>{adoptionError}</p>}
+    {unavailable && <>
+      <p className="studio-error-text" role="alert" data-studio-candidate-unavailable>{t('studio.candidateUnavailable')}</p>
+      {queue && <div className="studio-actions">
+        <button type="button" className="studio-button" data-studio-reload-candidate-preview
+          onClick={() => queue.updateCandidatePreview(job, filename, 'reload')}>{t('studio.reloadCandidatePreview')}</button>
+        {(job.status === 'review' || job.status === 'failed') && <button type="button" className="studio-button" disabled={!canRedraw}
+          data-studio-redraw-candidate onClick={() => { queue.retry(job, filename); onRedraw?.(); }}>{t('studio.redrawCandidate')}</button>}
+      </div>}
+    </>}
+  </>;
+}
+
 interface AttemptActions {
   ready: boolean;
   busy: boolean;
@@ -414,7 +469,7 @@ function ManualIllustrationAttemptAction({ job, attempt, imageReady, adopt }: {
   </>;
 }
 
-export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, close, actions, adoptAttempt, pin }: {
+export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, close, actions, adoptAttempt, pin, queue }: {
   assets: WorkspaceAssets;
   job: IllustrationJob;
   runs: IllustrationJob[];
@@ -423,11 +478,11 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
   actions?: AttemptActions;
   adoptAttempt?: AdoptRenderedAttempt;
   pin?: PinArtwork;
+  queue?: CandidatePreviewQueue;
 }) {
   const { t } = useTranslation();
   const dialog = useRef<HTMLDialogElement>(null);
   const [selection, setSelection] = useState({ jobId: job.id, attempt: initialAttempt });
-  const [loaded, setLoaded] = useState<string | null>(null);
   const [showStart, setShowStart] = useState(false);
   const comparisonId = useId();
   const selectedJob = runs.find(run => run.id === selection.jobId) ?? job;
@@ -441,13 +496,13 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
   const beforeLabel = t(compareWithBaseline ? 'studio.illustrationBaseline.label' : reference ? 'studio.illustrationBaseline.startingArtwork'
     : startingDraft ? 'studio.continuous.previousDraft' : 'studio.illustrationAttempts.original');
   const image = attempt && attemptImage(assets, selectedJob, attempt);
+  const preview = useCandidatePreview(selectedJob, attempt?.candidate, image, queue);
   const title = t('studio.illustrationAttempts.process');
   const finished = refinementCompletion(selectedJob.autoProgress);
   useLayoutEffect(() => {
     if (dialog.current && !dialog.current.open) dialog.current.showModal();
   }, []);
-  if (!attempt || !image) return null;
-  const loadKey = `${selectedJob.id}/${attempt.attempt}/${image}`;
+  if (!attempt || !preview.src) return null;
   const number = t('studio.illustrationAttempts.number', { number: attempt.attempt });
   const checks = selectedJob.autoProgress?.checklist;
   const noted = attempt.status === 'reviewed' && checks && (checks.findIndex(check => attempt.regressed.includes(check.requirement)));
@@ -478,7 +533,7 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
         <span className="studio-help" data-studio-illustration-attempt-verdict={attemptVerdict(selectedJob, attempt)}>
           {t(`studio.illustrationAttempts.status.${attemptVerdict(selectedJob, attempt)}`)}
         </span>
-        {pin && <PinAttemptButton pin={pin} disabled={loaded !== loadKey} attempt={attempt.attempt}
+        {pin && <PinAttemptButton pin={pin} disabled={!preview.ready} attempt={attempt.attempt}
           onClick={() => pin.apply(selectedJob, attempt.candidate, attempt.attempt)} />}
       </div>
       {reference && start && <button type="button" className="studio-rail-button w-fit" aria-pressed={showStart}
@@ -488,9 +543,11 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
       <div id={comparisonId} className="studio-comparison-images studio-illustration-process-images" data-studio-illustration-process-comparison
         data-studio-process-comparison-source={before && (compareWithBaseline ? 'baseline' : 'start')}>
         {before && <ArtworkPreview key={`before/${before}`} src={before} label={beforeLabel} showLabel />}
-        <ArtworkPreview key={loadKey} src={image} label={number} showLabel onLoad={() => setLoaded(loadKey)}
-          onError={() => setLoaded(value => value === loadKey ? null : value)} />
+        <ArtworkPreview key={preview.key} src={preview.src} label={number} showLabel disabled={!preview.ready}
+          onLoad={preview.onLoad} onError={preview.onError} />
       </div>
+      <CandidatePreviewRecovery job={selectedJob} filename={attempt.candidate} queue={queue}
+        canRedraw={Boolean(actions?.ready && !actions.busy)} onRedraw={() => dialog.current?.close()} />
       <details data-studio-illustration-attempt-review>
         <summary>{t(keptArtwork ? 'studio.illustrationBaseline.reviewKeptArtwork' : 'studio.autoRefine.feedback')}</summary>
         {finished && <p className="studio-help">{t(selectedJob.continuity ? `studio.continuous.status.${finished}` : `studio.autoRefine.${finished}`)}</p>}
@@ -499,9 +556,9 @@ export function IllustrationProcessDialog({ assets, job, runs, initialAttempt, c
         {attempt.status === 'interrupted' && selectedJob.error && <p className="studio-help">{selectedJob.error}</p>}
         <AutoRefinementFeedback job={selectedJob} attempt={attempt} showChecklist />
       </details>
-      {selectedJob.id === job.id && actions && <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={loaded === loadKey}
+      {selectedJob.id === job.id && actions && <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={preview.ready}
         continueEdit={() => { dialog.current?.close(); actions.continueEdit(); }} />}
-      {adoptAttempt && <ManualIllustrationAttemptAction job={selectedJob} attempt={attempt} imageReady={loaded === loadKey} adopt={adoptAttempt} />}
+      {adoptAttempt && <ManualIllustrationAttemptAction job={selectedJob} attempt={attempt} imageReady={preview.ready} adopt={adoptAttempt} />}
     </div>
   </dialog>;
 }
@@ -523,13 +580,11 @@ function IllustrationAttemptsCard({ assets, job, runs, queue, ready, busy, focus
   const { t } = useTranslation();
   const [selected, setSelected] = useState<number | null>(null);
   const [processOpen, setProcessOpen] = useState(false);
-  const [loaded, setLoaded] = useState<{ image: string; ready: boolean } | null>(null);
   const attempts = job.autoProgress?.attempts ?? [];
   const notified = notificationPreview && attempts.find(attempt => attempt.candidate === notificationPreview.image);
   const attempt = notified ?? attempts.find(item => item.attempt === selected) ?? defaultIllustrationAttempt(job, attempts);
-  if (!attempt) return null;
-  const image = attemptImage(assets, job, attempt);
-  const imageReady = loaded?.image === image && loaded.ready;
+  const preview = useCandidatePreview(job, attempt?.candidate, attempt && attemptImage(assets, job, attempt), queue);
+  if (!attempt || !preview.src) return null;
   const status = attemptVerdict(job, attempt);
   const title = t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant });
   const number = t('studio.illustrationAttempts.number', { number: attempt.attempt });
@@ -546,19 +601,15 @@ function IllustrationAttemptsCard({ assets, job, runs, queue, ready, busy, focus
     data-studio-manual-adopted-attempt={job.manualAdoptedAttempt}>
     <div className="studio-queue-job">
       <strong>{title}</strong><JobStatus job={job} />
-      {job.status === 'drawing' && <button type="button" className="studio-button" disabled={job.autoProgress?.stopping}
-        data-studio-stop-auto-refine={Boolean(job.autoRefine) || undefined} data-studio-stop-restyle={Boolean(job.restyle) || undefined}
-        data-studio-stop-continuous={Boolean(job.continuity) || undefined} onClick={() => queue.stopAutoRefinement(job.id)}>
-        <Square size={12} aria-hidden="true" />{t('studio.autoRefine.stop')}
-      </button>}
+      <IllustrationStopButton job={job} stop={queue.stopJob} />
       {!working && <button type="button" className="studio-icon-button" title={t('studio.dismissVersion', { version: title })}
         aria-label={t('studio.dismissVersion', { version: title })} onClick={() => queue.dismiss(job)}><X size={14} aria-hidden="true" /></button>}
     </div>
     <BaselineHoldNotice job={job} />
     <div className="studio-illustration-attempt-preview" data-studio-illustration-attempt-preview={attempt.attempt}>
-      <ArtworkPreview src={image} label={number} notificationPreview={notified ? notificationPreview : undefined}
-        onFinishNotificationPreview={onFinishNotificationPreview}
-        onLoad={() => setLoaded({ image, ready: true })} onError={() => setLoaded({ image, ready: false })} />
+      <ArtworkPreview key={preview.key} src={preview.src} label={number} notificationPreview={notified ? notificationPreview : undefined}
+        onFinishNotificationPreview={onFinishNotificationPreview} disabled={!preview.ready}
+        onLoad={preview.onLoad} onError={preview.onError} />
       <div className="studio-illustration-attempt-controls">
         <div className="studio-illustration-attempt-picker">
           {attempts.length > 1 ? <select value={attempt.attempt} aria-label={t('studio.illustrationAttempts.choose')}
@@ -573,19 +624,20 @@ function IllustrationAttemptsCard({ assets, job, runs, queue, ready, busy, focus
             <Workflow size={16} aria-hidden="true" />
           </button>
         </div>
-        {loaded?.image === image && !loaded.ready ? <span className="studio-help">{t('studio.candidateLoadFailed')}</span> : null}
-        {(job.status === 'failed' || job.stale) && <button type="button" className="studio-rail-button" disabled={!ready || busy}
+        {!preview.blocked && (job.status === 'failed' || job.stale || (job.status === 'review' && job.stopState === 'stopped'))
+          && <button type="button" className="studio-rail-button" disabled={!ready || busy}
           data-studio-retry-current-page onClick={() => queue.retry(job)}>{t('studio.retry')}</button>}
       </div>
     </div>
-    <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={imageReady} />
-    <ManualIllustrationAttemptAction job={job} attempt={attempt} imageReady={imageReady} adopt={adoptAttempt} />
+    <CandidatePreviewRecovery job={job} filename={attempt.candidate} queue={queue} canRedraw={ready && !busy} />
+    <IllustrationAttemptActions {...actions} job={job} attempt={attempt} imageReady={preview.ready} />
+    <ManualIllustrationAttemptAction job={job} attempt={attempt} imageReady={preview.ready} adopt={adoptAttempt} />
     {processOpen && <IllustrationProcessDialog assets={assets} job={job} runs={runs} initialAttempt={attempt.attempt}
-      close={() => setProcessOpen(false)} actions={actions} adoptAttempt={adoptAttempt} pin={pin} />}
+      close={() => setProcessOpen(false)} actions={actions} adoptAttempt={adoptAttempt} pin={pin} queue={queue} />}
   </li>;
 }
 
-function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, retry, pin,
+function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine, busy, selected, refine, another, accept, keep, queue, pin,
   notificationPreview, onFinishNotificationPreview }: NotificationPreviewProps & {
   assets: WorkspaceAssets;
   job: IllustrationJob;
@@ -599,18 +651,17 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
   another: () => void;
   accept: () => void;
   keep: () => void;
-  retry: () => void;
+  queue: CandidatePreviewQueue;
   pin: PinArtwork;
 }) {
   const { t } = useTranslation();
-  const [candidateState, setCandidateState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [comparing, setComparing] = useState(false);
-  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const preview = useCandidatePreview(job, image, assets.generated(image), queue);
   const label = t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant });
   const previousDraft = job.continuity ? job.refinement?.candidateImage : undefined;
   const before = previousDraft ? assets.generated(previousDraft) : artwork ? assets.image(artwork) : undefined;
   const showComparison = comparing && Boolean(before);
-  const candidateReady = candidateState === 'ready' && !job.stale;
+  const candidateReady = preview.ready && !job.stale;
   const direction = job.proposedScene ?? job.region?.scene ?? job.page.scene;
   return (
     <li className="studio-queue-row studio-candidate" data-studio-job={job.id} data-studio-candidate={job.variant}
@@ -626,27 +677,20 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
       </div>
       {job.stale && <>
         <p className="studio-error-text" role="status">{job.error || t('studio.staleImage')}</p>
-        <div className="studio-actions">
+        {!preview.blocked && <div className="studio-actions">
           <button type="button" className="studio-button studio-button--primary" disabled={!canDraw}
-            data-studio-retry-current-page onClick={retry}><RefreshCw size={14} />{t('studio.retryLatestPage')}</button>
-        </div>
+            data-studio-retry-current-page onClick={() => queue.retry(job)}><RefreshCw size={14} />{t('studio.retryLatestPage')}</button>
+        </div>}
       </>}
       <div className="studio-comparison">
         <div className="studio-comparison-images">
           {showComparison && before && <ArtworkPreview src={before} label={t(previousDraft ? 'studio.continuous.previousDraft' : 'studio.before')} showLabel />}
-          <ArtworkPreview key={`${image}/${previewAttempt}`} src={assets.generated(image)} label={label} showLabel={showComparison}
+          <ArtworkPreview key={preview.key} src={preview.src} label={label} showLabel={showComparison}
             notificationPreview={notificationPreview} onFinishNotificationPreview={onFinishNotificationPreview}
-            disabled={candidateState !== 'ready'} onLoad={() => setCandidateState('ready')} onError={() => setCandidateState('failed')} />
+            disabled={!preview.ready} onLoad={preview.onLoad} onError={preview.onError} />
         </div>
       </div>
-      {candidateState === 'failed' && <div className="studio-actions">
-        <p className="studio-error-text" role="alert">{t('studio.candidateLoadFailed')}</p>
-        <button type="button" className="studio-button" onClick={() => {
-          setCandidateState('loading');
-          setPreviewAttempt(attempt => attempt + 1);
-        }}>{t('studio.retry')}</button>
-      </div>}
-      {job.error && !job.stale && <p className="studio-error-text" role="status">{job.error}</p>}
+      <CandidatePreviewRecovery job={job} filename={image} queue={queue} canRedraw={canDraw} />
       <AutoRefinementFeedback job={job} />
       <div className="studio-candidate-details">
         <details>
@@ -656,7 +700,7 @@ function IllustrationCandidate({ assets, job, image, artwork, canDraw, canRefine
         {before && <button type="button" className="studio-rail-button" aria-pressed={showComparison} data-studio-compare-image
           onClick={() => setComparing(value => !value)}>{t('studio.compare')}</button>}
       </div>
-      <div className="studio-actions"><PinAttemptButton pin={pin} disabled={candidateState !== 'ready'}
+      <div className="studio-actions"><PinAttemptButton pin={pin} disabled={!preview.ready}
         onClick={() => pin.apply(job, image)} /></div>
       {!job.stale && <div className="studio-actions">
         <button type="button" className="studio-button studio-button--primary" disabled={!candidateReady || busy} data-studio-adopt-image onClick={accept}>
@@ -818,8 +862,6 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
       </div>}
       {artwork && <IllustrationLocks key={artwork} locks={locks} disabled={busy}
         save={next => queue.setIllustrationLocks(page.id, region?.id, artwork, next)} />}
-      {queue.notice && <p className={queue.noticeSuccess ? 'studio-help' : 'studio-error-text'}
-        role={queue.noticeSuccess ? 'status' : 'alert'}>{queue.notice}</p>}
       {outstanding.length > 0 && <ol className="studio-queue-list">
         {outstanding.map(job => renderedIllustrationAttemptCount(job) > 0 ? attemptCard(job) : job.status === 'review' && job.candidate ? (
           <IllustrationCandidate key={`${job.id}/${job.candidate}`} assets={assets} job={job} image={job.candidate} artwork={artwork}
@@ -829,26 +871,17 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
             onFinishNotificationPreview={onFinishNotificationPreview}
             canDraw={canDraw} canRefine={ready} busy={busy} selected={selectedBaseId === job.id}
             refine={() => requestFeedback(job)} another={() => requestDrawing(job)} accept={() => void adopt(job)} keep={() => queue.keep(job)}
-            retry={() => queue.retry(job)} />
+            queue={queue} />
         ) : (
           <li key={job.id} className="studio-queue-row" data-studio-job={job.id} data-studio-image-model={job.selection?.model} data-studio-image-provider="codex"
             data-studio-restyle={Boolean(job.restyle) || undefined} data-studio-continuous-edit={Boolean(job.continuity) || undefined}
             data-status={job.status} tabIndex={-1}>
             <div className="studio-queue-job">
               <strong>{t(job.restyle ? 'studio.restyle.candidate' : 'studio.candidateVersion', { number: job.variant })}</strong>
-              <JobStatus job={job} paused={job.status === 'queued' && queue.paused} />
-              {(job.autoRefine || job.restyle || job.continuity) && (job.status === 'queued' || job.status === 'drawing') && <button type="button" className="studio-button"
-                data-studio-stop-auto-refine={Boolean(job.autoRefine) || undefined} data-studio-stop-restyle={Boolean(job.restyle) || undefined}
-                data-studio-stop-continuous={Boolean(job.continuity) || undefined}
-                disabled={job.autoProgress?.stopping} onClick={() => queue.stopAutoRefinement(job.id)}>
-                <Square size={12} aria-hidden="true" />{t('studio.autoRefine.stop')}
-              </button>}
-              {!job.autoRefine && !job.restyle && !job.continuity && job.status === 'drawing' && !queue.paused && <button type="button" className="studio-button" onClick={queue.pause}>
-                <Pause size={14} />{t('studio.pauseIllustration')}
-              </button>}
-              {job.status === 'queued' && queue.paused && <button type="button" className="studio-button" disabled={!ready}
-                onClick={() => queue.resume()}><Play size={14} />{t('studio.resumeIllustration')}</button>}
-              {job.status === 'failed' && !job.autoRefine && <button type="button" className="studio-button" disabled={!canDraw}
+              <JobStatus job={job} />
+              <IllustrationStopButton job={job} stop={queue.stopJob} />
+              {job.status === 'failed' && (!job.autoRefine || job.stopState === 'stopped') && <button type="button" className="studio-button" disabled={!canDraw}
+                data-studio-retry-current-page
                 onClick={() => queue.retry(job)}><RefreshCw size={14} />{t('studio.retry')}</button>}
               {(job.status === 'queued' || job.status === 'failed') && <button type="button" className="studio-icon-button"
                 title={t('studio.dismissVersion', { version: t('studio.candidateVersion', { number: job.variant }) })}

@@ -91,7 +91,6 @@ export type RefinementOutcome = StopReason | 'passed' | 'limit' | 'blocked' | 'e
 export interface RefinementProgress {
   phase: 'planning' | 'drawing' | 'reviewing' | 'finished';
   attempt: number;
-  stopping?: boolean;
   reason?: RefinementOutcome;
   best?: ReviewedVariant;
   /** The retained preview when no render qualifies for regular adoption. */
@@ -135,14 +134,21 @@ export function readIllustrationEditRect(value: unknown): RegionRect | undefined
   return { x, y, width, height };
 }
 
+function normalizedEdgesOverlap(start: number, end: number): boolean {
+  // An end computed from the origin and span can round past a shared decimal edge.
+  return end - start > end * Number.EPSILON;
+}
+
 function readIllustrationLocalEdits(value: unknown): IllustrationLocalEdit[] {
   if (!Array.isArray(value) || value.length < 2 || value.length > 4) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
   const edits: IllustrationLocalEdit[] = [];
   for (const item of value) {
     if (!record(item) || !boundedText(item.instruction, 500) || !item.instruction.trim()) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
     const rect = readIllustrationEditRect(item.rect);
-    if (!rect || edits.some(({ rect: other }) => rect.x < other.x + other.width && other.x < rect.x + rect.width
-      && rect.y < other.y + other.height && other.y < rect.y + rect.height)) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
+    if (!rect || edits.some(({ rect: other }) => (
+      normalizedEdgesOverlap(Math.max(rect.x, other.x), Math.min(rect.x + rect.width, other.x + other.width))
+      && normalizedEdgesOverlap(Math.max(rect.y, other.y), Math.min(rect.y + rect.height, other.y + other.height))
+    ))) throw new Error(INVALID_ILLUSTRATION_CHECK_REPLY);
     edits.push({ rect, instruction: item.instruction });
   }
   return edits;

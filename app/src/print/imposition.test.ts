@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PrintSettings } from '../project/model';
-import { calculateImposition, calculateSpineTrimLayout, supportsSideTrim } from './imposition';
+import { calculateImposition, calculateSpineTrimLayout, countSaddleBodyPages, supportsSideTrim } from './imposition';
 
 const baseSettings: PrintSettings = {
   paper_size: 'A4',
@@ -30,6 +30,23 @@ describe('calculateImposition', () => {
     });
   });
 
+  it('leaves the back cover blank when the front cover is the only source page', () => {
+    const cover = { id: 'sheet-cover', isCover: true, front: { left: null, right: 0 } };
+
+    expect(calculateImposition(1, baseSettings)).toEqual([cover]);
+    expect(calculateImposition(2, baseSettings, 0)).toEqual([
+      cover,
+      { id: 'sheet-saddle-1', front: { left: null, right: 1 }, back: { left: null, right: null } },
+    ]);
+  });
+
+  it('keeps generated publication matter in the body when it follows the configured back cover', () => {
+    expect(calculateImposition(3, baseSettings, 1)).toEqual([
+      { id: 'sheet-cover', isCover: true, front: { left: 1, right: 0 } },
+      { id: 'sheet-saddle-1', front: { left: null, right: 2 }, back: { left: null, right: null } },
+    ]);
+  });
+
   it('pads saddle signatures without exposing sentinel page indexes', () => {
     const sheets = calculateImposition(6, baseSettings);
     expect(sheets[1]).toEqual({
@@ -37,6 +54,13 @@ describe('calculateImposition', () => {
       front: { left: 4, right: 1 },
       back: { left: 2, right: 3 },
     });
+  });
+
+  it('counts saddle padding on the inner sheets apart from the cover spread', () => {
+    expect(countSaddleBodyPages(calculateImposition(6, baseSettings))).toEqual({ bodyPages: 4, blankPages: 0 });
+    expect(countSaddleBodyPages(calculateImposition(4, baseSettings))).toEqual({ bodyPages: 2, blankPages: 2 });
+    expect(countSaddleBodyPages(calculateImposition(6, { ...baseSettings, has_back_cover: false }))).toEqual({ bodyPages: 5, blankPages: 3 });
+    expect(countSaddleBodyPages(calculateImposition(2, baseSettings))).toEqual({ bodyPages: 0, blankPages: 0 });
   });
 
   it('keeps one-up perfect binding in sequential front/back pairs', () => {

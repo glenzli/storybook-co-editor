@@ -125,6 +125,21 @@ describe('disjoint illustration edits', () => {
     expect(plan.checklist).toEqual([checks[0], { ...checklist[1], dimension: 'structure', source: 'scene' }]);
   });
 
+  it.each(['x', 'y'] as const)('distinguishes touching and overlapping decimal patches on %s', async axis => {
+    const adjacent = [
+      { ...localEdits[0], rect: { x: .1, y: .1, width: .2, height: .2 } },
+      { ...localEdits[1], rect: { x: .2, y: .2, width: .2, height: .2, [axis]: .3 } },
+    ];
+    const reply = (localEdits: typeof adjacent) => ({ ...prepared, continuityPlan: { ...prepared.continuityPlan, localEdits } });
+    transport.invoke.mockReset().mockResolvedValueOnce(reply(adjacent)).mockResolvedValueOnce(reply([...adjacent].reverse()));
+    await expect(planIllustrationContinuity(request)).resolves.toMatchObject({ localEdits: adjacent });
+    await expect(planIllustrationContinuity(request)).resolves.toMatchObject({ localEdits: [...adjacent].reverse() });
+
+    const overlapping = [adjacent[0], { ...adjacent[1], rect: { ...adjacent[1].rect, [axis]: .2999 } }];
+    transport.invoke.mockResolvedValueOnce(reply(overlapping));
+    await expect(planIllustrationContinuity(request)).rejects.toThrow('STUDIO_ILLUSTRATION_CHECK_INVALID_REPLY');
+  });
+
   it('rejects ambiguous, unbounded, and overlapping scopes', async () => {
     transport.invoke.mockReset();
     const overlapping = [{ ...localEdits[0] }, { ...localEdits[1], rect: { ...localEdits[0].rect, x: .2 } }];

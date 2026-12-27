@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Archive, ChevronLeft, ChevronRight, LayoutTemplate } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
@@ -10,6 +10,7 @@ import { PageThumbnailItem } from './PageThumbnailItem';
 import type { StudioBlankPageProps } from './studio/StudioBlankPage';
 
 interface LeftSidebarProps {
+  active: boolean;
   isLeftOpen: boolean;
   setIsLeftOpen: (open: boolean) => void;
   workspaceId: string | null;
@@ -34,12 +35,14 @@ interface LeftSidebarProps {
 }
 
 export function LeftSidebar({
-  isLeftOpen, setIsLeftOpen, workspaceId, pageIds, selectedIdx, selectPageId,
+  active, isLeftOpen, setIsLeftOpen, workspaceId, pageIds, selectedIdx, selectPageId,
   handleExportImage, handleCopyToClipboard, handleOpenTrash, handleClearPageArtwork,
   handleCopyArtwork, handlePasteArtwork, handleImportArtwork, getPageMenuInfo,
   isImporting, isCopying, pageSettings, hasTitle, backCoverIndex, storyPages, storyPlaceholders,
 }: LeftSidebarProps) {
   const { t } = useTranslation();
+  const sidebarId = useId();
+  const thumbnails = useRef<HTMLDivElement>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => parseInt(localStorage.getItem('leftSidebarWidth') || '256', 10));
   const [resizing, setResizing] = useState(false);
   const resizingRef = useRef(false);
@@ -51,9 +54,31 @@ export function LeftSidebar({
   const menuTarget = contextMenu && contextMenu.workspaceId === workspaceId && contextIndex >= 0 && artworkCurrent
     ? { ...contextMenu, index: contextIndex } : null;
   const pageMenuInvalid = Boolean(contextMenu && (!menuTarget || !isLeftOpen));
+  const selectedPageId = selectedIdx === null ? undefined : pageIds[selectedIdx];
+  const toggleLabel = t(isLeftOpen ? 'sidebar.collapse' : 'sidebar.expand');
 
   useEffect(() => { localStorage.setItem('leftSidebarWidth', String(sidebarWidth)); }, [sidebarWidth]);
   useEffect(() => { if (pageMenuInvalid) setContextMenu(null); }, [pageMenuInvalid, setContextMenu]);
+
+  useLayoutEffect(() => {
+    const scroller = thumbnails.current;
+    if (!active || !isLeftOpen || !selectedPageId || !scroller) return;
+    const item = scroller.querySelector('[data-page-thumbnail-select][aria-current="page"]')?.closest('[data-page-thumbnail-id]');
+    if (!item) return;
+    const revealSelectedPage = () => {
+      const viewport = scroller.getBoundingClientRect();
+      const page = item.getBoundingClientRect();
+      const top = page.top - viewport.top;
+      const bottom = Math.min(page.bottom, page.top + scroller.clientHeight) - viewport.bottom;
+      if (top < 0) scroller.scrollTop += top;
+      else if (bottom > 0) scroller.scrollTop += bottom;
+    };
+    revealSelectedPage();
+    // The sidebar width changes over its opening transition and when resized.
+    const resize = new ResizeObserver(revealSelectedPage);
+    resize.observe(scroller);
+    return () => resize.disconnect();
+  }, [active, isLeftOpen, selectedIdx, selectedPageId, workspaceId]);
 
   useEffect(() => {
     const move = (event: MouseEvent) => {
@@ -91,7 +116,7 @@ export function LeftSidebar({
   };
 
   return <>
-    <aside data-page-sidebar
+    <aside id={sidebarId} data-page-sidebar aria-label={t('sidebar.pages')} inert={!isLeftOpen}
       className={`storybook-pages-sidebar relative overflow-hidden border-r border-border bg-card flex flex-col z-20 shadow-xl ${!resizing ? 'transition-all duration-300 ease-in-out' : ''}`}
       style={{ width: isLeftOpen ? sidebarWidth : 0 }}>
       <div data-pages-toolbar className="storybook-pages-header relative flex h-11 w-full shrink-0 items-center justify-between gap-2 border-b border-border px-3">
@@ -106,7 +131,7 @@ export function LeftSidebar({
           </button>
         </div>
       </div>
-      <div className="flex-1 overflow-y-auto p-4 space-y-4 w-full relative">
+      <div ref={thumbnails} className="relative min-h-0 w-full flex-1 space-y-4 overflow-y-auto p-4">
         {pageIds.length === 0 ? <p className="mt-10 text-center text-sm text-muted-foreground">{t('sidebar.noPages')}</p>
           : pageIds.map((pageId, index) => <PageThumbnailItem key={pageId} pageId={pageId} idx={index}
             isSelected={selectedIdx === index} onSelect={selectPageId} onContextMenu={onContextMenu}
@@ -129,9 +154,11 @@ export function LeftSidebar({
       importDisabled={isImporting} onDismiss={() => setContextMenu(null)} onCopyPage={handleCopyToClipboard} onExportPage={handleExportImage} />}
 
     <button type="button" onClick={() => setIsLeftOpen(!isLeftOpen)}
-      title={t(isLeftOpen ? 'sidebar.collapse' : 'sidebar.expand')} style={{ left: isLeftOpen ? sidebarWidth : 0 }}
+      aria-controls={sidebarId} aria-expanded={isLeftOpen} aria-label={toggleLabel}
+      title={toggleLabel} style={{ left: isLeftOpen ? sidebarWidth : 0 }}
       className={`absolute top-1/2 -translate-y-1/2 z-30 bg-card border border-border rounded-r-md shadow-md p-1 hover:bg-muted ${!resizing ? 'transition-all duration-300' : ''}`}>
-      {isLeftOpen ? <ChevronLeft size={20} className="text-muted-foreground" /> : <ChevronRight size={20} className="text-muted-foreground" />}
+      {isLeftOpen ? <ChevronLeft size={20} className="text-muted-foreground" aria-hidden="true" />
+        : <ChevronRight size={20} className="text-muted-foreground" aria-hidden="true" />}
     </button>
   </>;
 }
