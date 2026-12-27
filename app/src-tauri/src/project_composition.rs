@@ -440,37 +440,6 @@ fn story_tags(script: &str) -> Vec<StoryTag<'_>> {
         .collect()
 }
 
-/// Open one body slot before an existing page, preserving the raw caption blocks.
-fn shift_body_tags_for_insertion(script: &str, index: usize) -> Result<String, String> {
-    let tags = story_tags(script);
-    let has_title = tags.iter().any(|tag| tag.is_title());
-    let mut result = script.to_owned();
-    for tag in tags.into_iter().rev() {
-        let Ok(number) = tag.label.parse::<u64>() else {
-            continue;
-        };
-        if number == 0 || !tag.page_index(has_title).is_some_and(|page| page >= index) {
-            continue;
-        }
-        if number >= MAX_SLOT - u64::from(has_title) {
-            return Err("INVALID_STORY_PAGE_NUMBER".into());
-        }
-        result.replace_range(
-            tag.start + 1..tag.start + 1 + tag.label.len(),
-            &(number + 1).to_string(),
-        );
-    }
-    Ok(result)
-}
-
-fn move_last_page_field<T>(fields: &mut HashMap<String, T>, index: usize) {
-    let target = (index + 1).to_string();
-    fields.remove(&target);
-    if let Some(value) = fields.remove(&index.to_string()) {
-        fields.insert(target, value);
-    }
-}
-
 pub(super) fn story_has_title(script: &str) -> bool {
     story_tags(script).into_iter().any(StoryTag::is_title)
 }
@@ -819,53 +788,6 @@ impl ProjectState {
             .values()
             .map(|content| content.script.as_str())
             .chain(self.global_script.as_deref())
-    }
-
-    /// The older append-image command must keep a configured back cover last.
-    pub(crate) fn insert_generated_image_page(
-        &mut self,
-        filename: String,
-    ) -> Result<usize, String> {
-        let count = self.visible_images.len();
-        let before_back = self.print_settings.has_back_cover && count > 1;
-        let index = if before_back { count - 1 } else { count };
-        if before_back {
-            if index == 1 && self.scripts().any(story_has_title) {
-                return Err("PAGE_REGION_TARGET_REQUIRED".into());
-            }
-            let language_scripts = self
-                .languages
-                .iter()
-                .map(|(tag, language)| {
-                    shift_body_tags_for_insertion(&language.script, index)
-                        .map(|script| (tag.clone(), script))
-                })
-                .collect::<Result<HashMap<_, _>, _>>()?;
-            let global = self
-                .global_script
-                .as_deref()
-                .map(|script| shift_body_tags_for_insertion(script, index))
-                .transpose()?;
-            for (tag, script) in language_scripts {
-                let language = self.languages.get_mut(&tag).expect("existing language");
-                language.script = script;
-                move_last_page_field(&mut language.page_text_overrides, index);
-            }
-            self.global_script = global;
-            if let Some(overrides) = &mut self.page_text_overrides {
-                move_last_page_field(overrides, index);
-            }
-            move_last_page_field(&mut self.image_adjustments, index);
-            move_last_page_field(&mut self.page_settings, index);
-        }
-        let mut ids = crate::storyboard_assets::project_page_ids(self);
-        ids.insert(index, format!("page-{}", uuid::Uuid::new_v4()));
-        self.storyboard
-            .get_or_insert_with(Default::default)
-            .page_ids = ids;
-        self.visible_images.insert(index, filename);
-        self.normalize_artwork_trash();
-        Ok(index)
     }
 
     pub fn has_page_composition(&self, page_id: &str) -> bool {
@@ -1949,51 +1871,6 @@ mod tests {
             &state.trashed_images[state.trashed_images.len() - 2..],
             ["body.png", "right.png"]
         );
-    }
-
-    #[test]
-    fn legacy_generated_append_inserts_before_back_and_remaps_all_physical_page_owners() {
-        let mut state = book();
-        state.print_settings.has_back_cover = true;
-        state.language_mut(None).unwrap().script =
-            "[封面]\r\n绘本\n[扉页]\n标题\n[1]\n封底\n[1.2]\n第二框\n[3]\n未配图".into();
-        state.global_script =
-            Some("[Cover]\nTitle\n[Title]\nHalf\n[1]\nBack\n[2]\nUnplaced".into());
-        state.page_settings.insert(
-            "2".into(),
-            crate::project_model::PageSettings {
-                print_only: true,
-                hide_text: true,
-            },
-        );
-        state.image_adjustments.insert(
-            "2".into(),
-            serde_json::from_value(json!({"brightness": 12})).unwrap(),
-        );
-        state.trashed_images.push("new.png".into());
-        let index = state.insert_generated_image_page("new.png".into()).unwrap();
-        assert_eq!(index, 2);
-        assert_eq!(state.visible_images[3], "body.png");
-        assert_eq!(state.storyboard.as_ref().unwrap().page_ids[3], "body");
-        assert_eq!(
-            state.storyboard.as_ref().unwrap().scenes["body"],
-            "Original scene"
-        );
-        assert!(state.is_back_cover(3) && !state.is_back_cover(2));
-        assert!(state.page_settings["3"].print_only && state.page_settings["3"].hide_text);
-        assert!(!state.page_settings.contains_key("2"));
-        assert!(
-            state.image_adjustments.contains_key("3") && !state.image_adjustments.contains_key("2")
-        );
-        assert_eq!(
-            state.story_script(None).unwrap(),
-            "[封面]\r\n绘本\n[扉页]\n标题\n[2]\n封底\n[2.2]\n第二框\n[4]\n未配图"
-        );
-        assert_eq!(
-            state.global_script.as_deref().unwrap(),
-            "[Cover]\nTitle\n[Title]\nHalf\n[2]\nBack\n[3]\nUnplaced"
-        );
-        assert!(!state.trashed_images.contains(&"new.png".to_owned()));
     }
 
     fn assert_rect(actual: RegionRect, expected: RegionRect) {

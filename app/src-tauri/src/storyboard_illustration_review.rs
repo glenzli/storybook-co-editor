@@ -70,7 +70,7 @@ const CONTINUITY_PLAN_INSTRUCTIONS: &str = concat!(
     "Keep the authored storyboard language in scene. If authoredSceneLanguageExcerpt is supplied, it identifies that language only. Use it even when originalScene is a proposal in another language. Without the excerpt, preserve the language of nonempty originalScene. Use the edition language only for a new scene with no language evidence. Change the authored storyboard language only when the editor explicitly requests that change. Before returning, check that the scene is written in the correct language regardless of the caption or checklist language. ",
     "Use the selected starting draft when present, otherwise approved artwork. Retain compatible visible facts and express important continuity as concrete checks for traits, poses, props, counts or positions. Include a genuine lock's ID in confirmedLockIds only if the same starting image visibly satisfies the lock. ",
     "Set editStrategy explicitly. Use local when all requested departures occupy confidently located small areas in the actual starting artwork. Use full for blank artwork or a legitimately whole-image request, such as a new viewpoint or whole-image style. Use hold when a small edit cannot be confidently located or isolated, when preserving requirements conflict with the available starting artwork outside the proposed boxes, or when the starting art already satisfies a preservation-only request. A request for small local edits never becomes full because the details are distant or uncertain. ",
-    "For local, use editRect for one bounded area (localEdits=null). For two to four independent details far apart, use separate localEdits (editRect=null); never enclose the gap or other subjects in one larger rectangle. Each item has a rect and its own instruction, up to 500 UTF-16 units, naming only the requested visual departure inside that crop. Give separate grounded request checks for each distinct visual obligation when the editor wording supports it. Rectangles must not overlap. Coordinates are normalized from the starting image's top left; each side 0.015 to 0.60, area at most 0.25, all edges in bounds. Leave room inside to blend. Set both rectangle fields to null for full or hold. ",
+    "For local, use editRect for one bounded area (localEdits=null), including nearby changes that would otherwise require overlapping rectangles. For two to four independent details far apart, use separate localEdits (editRect=null); never enclose the gap or other subjects in one larger rectangle. Each item has a rect and its own instruction, up to 500 UTF-16 units, naming only the requested visual departure inside that crop. Give separate grounded request checks for each distinct visual obligation when the editor wording supports it. Rectangles may share an edge but must not overlap. Coordinates are normalized from the starting image's top left; each side 0.015 to 0.60, area at most 0.25, all edges in bounds. Leave room inside to blend. Set both rectangle fields to null for full or hold. ",
     "For local, include a check for repair texture and edges adjoining the source, assessed against the adjacent source pixels. For full-frame work with style guidance, include a separate check of actual style treatment. Follow maxNewChecks and prioritize grounded change checks ahead of preservation and advisory checks when space is limited. Use at most 18 retained and new checks combined, each at most 500 UTF-16 units. Classify checks as structure or style. Mark nonvisual editor conditions as editor. The scene is limited to 4000 UTF-16 units."
 );
 
@@ -2944,6 +2944,14 @@ mod tests {
             response["localEdits"]
         );
         assert!(report["continuityPlan"].get("editRect").is_none());
+
+        response["localEdits"][0]["rect"] = json!({"x":0.1,"y":0.15,"width":0.2,"height":0.15});
+        response["localEdits"][1]["rect"] = json!({"x":0.3,"y":0.15,"width":0.2,"height":0.15});
+        let report = serde_json::to_value(parse(&response).unwrap()).unwrap();
+        assert_eq!(
+            report["continuityPlan"]["localEdits"],
+            response["localEdits"]
+        );
 
         response["localEdits"][1]["rect"] = response["localEdits"][0]["rect"].clone();
         assert!(parse(&response).is_err());
