@@ -1,6 +1,6 @@
 import { createWorkspaceAssets } from '../../project/instance';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { clearPageArtwork, deletePage, insertBlankPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
+import { clearPageArtwork, deletePage, insertBlankPage, insertStoryPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
 import { migrateProjectState } from '../../project/migrate';
 import type { ProjectState } from '../../project/model';
@@ -99,7 +99,7 @@ const mockContinuousResult = (filename: string, scene = originalScene) => transp
   .mockResolvedValueOnce(continuityPlan(scene)).mockResolvedValueOnce({ filename, scene })
   .mockResolvedValueOnce({ ...passingContinuity, adoptableScene: scene });
 
-function setup(artwork = true, scene = originalScene, text = 'A small light.', independentPages = false) {
+function setup(artwork = true, scene = originalScene, text = 'A small light.') {
   let project = applyStudioBatch({
     project_name: 'Lantern', last_modified: 'revision-0', canvas_width: 640, canvas_height: 480,
     visible_images: [], trashed_images: [], default_language: 'en-US',
@@ -108,7 +108,6 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.', i
     { text, scene }, { text: 'The path home.', scene: 'A winding path.' },
   ] }]).state;
   const [, pageId, otherPageId] = project.storyboard!.page_ids;
-  const parallelPages = independentPages ? new Map([[pageId, true], [otherPageId, true]]) : undefined;
   if (artwork) project = applyStudioBatch(project, 'en-US', [{ type: 'artwork', pageId, filename: 'approved.png' }]).state;
   let revision = 0;
   let language = 'en-US';
@@ -125,7 +124,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.', i
   });
   const prepareGeneration = vi.fn<StudioDockProps['prepareGeneration']>(async (workspace, expected) => {
     expect(workspace).toBe(workspaceId);
-    expect(expected).toBe(project.last_modified);
+    if (expected !== undefined) expect(expected).toBe(project.last_modified);
     return { workspaceId };
   });
   const getProps = (): StudioDockProps => ({
@@ -139,7 +138,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.', i
     undo: vi.fn(), canUndo: false, registerStudioTools: vi.fn(),
   });
   function QueueSession() {
-    return useIllustrationQueue(getProps, selectedModel, connected, { project, context: context() }, parallelPages);
+    return useIllustrationQueue(getProps, selectedModel, connected, { project, context: context() });
   }
   const render = () => {
     hooks.begin();
@@ -161,26 +160,30 @@ async function waitForJob(render: () => ReturnType<typeof useIllustrationQueue>,
   return queue;
 }
 
-it('draws independent pages in parallel and stops only the selected job', async () => {
-  const { render, pageId, otherPageId, getProject, apply } = setup(false, originalScene, 'A small light.', true);
+it('runs candidate jobs on nine pages together and stops only the selected job', async () => {
+  const { render, pageId, getProject, update, apply } = setup(false);
+  for (let index = 0; index < 7; index++) update(insertStoryPage(getProject(), null, 'en-US').updates);
+  const pageIds = getProject().storyboard!.page_ids.slice(1);
+  expect(pageIds).toHaveLength(9);
   const draws = new Map<string, { requestId: string; finish: (filename: string) => void }>();
   transport.invoke.mockImplementation((command: string, wire: { pageId: string; requestId: string }) => {
     if (command === 'storyboard_cancel') return Promise.resolve();
     expect(command).toBe('storyboard_illustrate');
     return new Promise(resolve => draws.set(wire.pageId, { requestId: wire.requestId, finish: filename => resolve({ filename }) }));
   });
-  render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the lantern.', review: true }], selection);
-  render().enqueue([{ type: 'illustrate', pageId: otherPageId, instructions: 'Draw the path.', review: true }], selection);
-  const running = await waitForJob(render, queue => draws.size === 2 && queue.jobs.every(job => job.status === 'drawing'));
+  for (const target of pageIds) {
+    expect(render().enqueue([{ type: 'illustrate', pageId: target, instructions: 'Draw this scene.', review: true }], selection)).toBe(1);
+  }
+  const running = await waitForJob(render, queue => draws.size === pageIds.length && queue.jobs.every(job => job.status === 'drawing'));
+  expect(running.enqueue([{ type: 'illustrate', pageId, instructions: 'Draw this scene again.', review: true }], selection)).toBe(0);
   running.stopJob(running.jobs.find(job => job.page.id === pageId)!.id);
   expect(transport.invoke).toHaveBeenCalledWith('storyboard_cancel', { requestId: draws.get(pageId)!.requestId });
-  draws.get(otherPageId)!.finish(candidateB);
+  expect(transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_cancel')).toHaveLength(1);
+  for (const target of pageIds.slice(1).reverse()) draws.get(target)!.finish(candidateB);
   draws.get(pageId)!.finish(candidateA);
   const ended = await waitForJob(render, queue => queue.jobs.every(job => job.status !== 'drawing'));
-  expect(ended.jobs).toEqual(expect.arrayContaining([
-    expect.objectContaining({ page: expect.objectContaining({ id: pageId }), status: 'failed', stopState: 'stopped' }),
-    expect.objectContaining({ page: expect.objectContaining({ id: otherPageId }), status: 'review', candidate: candidateB }),
-  ]));
+  expect(ended.jobs.find(job => job.page.id === pageId)).toMatchObject({ status: 'failed', stopState: 'stopped' });
+  expect(ended.jobs.filter(job => job.status === 'review' && job.candidate === candidateB).map(job => job.page.id)).toEqual(pageIds.slice(1));
   expect(getProject().visible_images).not.toContain(candidateB);
   expect(apply).not.toHaveBeenCalled();
 });
@@ -416,6 +419,72 @@ describe('illustration locks and exact request evidence', () => {
 });
 
 describe('illustration queue recovery from a changed current page', () => {
+  it('retries stale admission without invalidating the drawing because another page saved', async () => {
+    const { render, pageId, otherPageId, context, apply } = setup(false);
+    const originalRevision = context().lastModified;
+    transport.invoke.mockImplementationOnce(() => {
+      apply([{ type: 'edit', pageId: otherPageId, text: 'A parallel caption edit.' }], context().lastModified);
+      return Promise.reject('STALE_PROJECT_STATE');
+    }).mockResolvedValueOnce({ filename: candidateA });
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the scene.', review: true }], selection)).toBe(1);
+    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
+    expect(ready.jobs[0].candidate).toBe(candidateA);
+    expect(transport.invoke.mock.calls.map(([, request]) => request.expectedLastModified)).toEqual([originalRevision, context().lastModified]);
+  });
+
+  it('continues verifying a second frame after the first frame is adopted', async () => {
+    const { render, pageId, context, getProject, apply } = setup();
+    apply([{ type: 'layout', pageId, preset: 'columns' },
+      { type: 'regionArtwork', pageId, regionId: 'image-2', filename: 'neighbor.png', scene: 'The far bank.' }], context().lastModified);
+    const pendingDraws = new Map<string, (image: { filename: string; scene: string }) => void>();
+    transport.invoke.mockImplementation((command: string, args) => {
+      if (command === 'storyboard_cancel') return Promise.resolve();
+      if (command === 'storyboard_promote') return Promise.resolve(args.filename);
+      if (command === 'storyboard_check_illustration') {
+        return Promise.resolve(args.request.mode === 'plan' ? continuityPlan() : passingContinuity);
+      }
+      expect(command).toBe('storyboard_refine_page');
+      return new Promise(resolve => pendingDraws.set(args.request.regionTarget.regionId, resolve));
+    });
+    const queue = render();
+    expect(queue.refine(pageId, 'Change the lantern.', undefined, undefined, undefined, { regionId: 'image-1' })).toBe(true);
+    expect(queue.refine(pageId, 'Change the far bank.', undefined, undefined, undefined, { regionId: 'image-2' })).toBe(true);
+    await waitForJob(render, () => pendingDraws.size === 2);
+    pendingDraws.get('image-1')!({ filename: candidateA, scene: originalScene });
+    const first = await waitForJob(render, live => live.jobs.some(job => job.candidate === candidateA));
+    expect(await first.accept(first.jobs.find(job => job.candidate === candidateA)!)).toBe(true);
+    const adoptedRevision = context().lastModified;
+    pendingDraws.get('image-2')!({ filename: candidateB, scene: originalScene });
+    const second = await waitForJob(render, live => live.jobs.some(job => job.candidate === candidateB));
+    expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: expect.objectContaining({
+      mode: 'review', regionId: 'image-2', expectedLastModified: adoptedRevision,
+    }) });
+    expect(await second.accept(second.jobs.find(job => job.candidate === candidateB)!)).toBe(true);
+    expect(getPageComposition(getProject(), pageId)?.image_regions.map(region => region.source)).toEqual([candidateA, candidateB]);
+  });
+
+  it.each(['pages', 'frames'] as const)('merges concurrent candidate adoption across different %s', async targetType => {
+    const { render, pageId, context, getProject, apply, update } = setup(false);
+    if (targetType === 'frames') apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    else for (let page = 0; page < 4; page++) update(insertStoryPage(getProject(), null, 'en-US').updates);
+    const targets = targetType === 'frames' ? [{ pageId, regionId: 'image-1' }, { pageId, regionId: 'image-2' }]
+      : getProject().storyboard!.page_ids.slice(1).map(pageId => ({ pageId }));
+    const filenames = targets.map((_, index) => `codex-${String(index + 1).repeat(64)}.png`);
+    filenames.forEach(filename => transport.invoke.mockResolvedValueOnce({ filename }));
+    for (const target of targets) {
+      expect(render().enqueue([{ type: 'illustrate', ...target, instructions: 'Draw the scene.', review: true }], selection)).toBe(1);
+    }
+    const review = await waitForJob(render, live => live.jobs.filter(job => job.status === 'review').length === targets.length);
+    transport.invoke.mockImplementation((command: string, args) => {
+      expect(command).toBe('storyboard_promote');
+      return Promise.resolve(args.filename);
+    });
+    expect(await Promise.all(review.jobs.map(job => review.accept(job)))).toEqual(targets.map(() => true));
+    const sources = targetType === 'frames' ? getPageComposition(getProject(), pageId)?.image_regions.map(region => region.source)
+      : getProject().visible_images.slice(1);
+    expect(sources).toEqual(filenames);
+  });
+
   it('queues, refines and adopts independent regions without invalidating the sibling candidate', async () => {
     const { render, pageId, context, getProject, apply } = setup();
     apply([{ type: 'layout', pageId, preset: 'columns' }, { type: 'regions', pageId, edits: [
@@ -425,14 +494,20 @@ describe('illustration queue recovery from a changed current page', () => {
     ] }], context().lastModified);
     const firstRegion = getStudioImageRegion(context(), pageId, 'image-1')!;
     const secondRegion = getStudioImageRegion(context(), pageId, 'image-2')!;
-    mockContinuousResult(candidateA, 'A new lantern.').mockResolvedValueOnce({ filename: candidateB });
+    transport.invoke.mockImplementation((command: string, args) => {
+      if (command === 'storyboard_illustrate') return Promise.resolve({ filename: candidateB });
+      if (command === 'storyboard_refine_page') return Promise.resolve({ filename: candidateA, scene: 'A new lantern.' });
+      if (command === 'storyboard_check_illustration') return Promise.resolve(args.request.mode === 'plan'
+        ? continuityPlan('A new lantern.') : { ...passingContinuity, adoptableScene: 'A new lantern.' });
+      return Promise.resolve();
+    });
     const prepared = render().prepareRequests([
       { type: 'illustrate', pageId, regionId: firstRegion.id, instructions: 'Change the lantern', scene: 'A new lantern.', review: true },
       { type: 'illustrate', pageId, regionId: secondRegion.id, instructions: 'Paint the moon', scene: 'A bright moon.', review: true },
     ], selection);
     expect(prepared?.()).toBe(2);
     const completed = await waitForJob(render, live => live.jobs.filter(job => job.status === 'review').length === 2);
-    expect(transport.invoke.mock.calls.filter(([command]) => command !== 'storyboard_check_illustration')).toEqual([
+    expect(transport.invoke.mock.calls.filter(([command]) => command !== 'storyboard_check_illustration')).toEqual(expect.arrayContaining([
       ['storyboard_refine_page', { request: expect.objectContaining({ pageId, sourceImage: 'approved.png',
         regionTarget: { pageId, regionId: 'image-1', source: 'approved.png', rect: firstRegion.rect, scene: 'A blue lantern.' },
         width: Math.round(640 * firstRegion.rect.width), height: Math.round(480 * firstRegion.rect.height) }) }],
@@ -440,11 +515,11 @@ describe('illustration queue recovery from a changed current page', () => {
         regionTarget: { pageId, regionId: 'image-2', source: undefined, rect: secondRegion.rect, scene: 'A silver moon.' },
         references: expect.arrayContaining(['approved.png']),
         width: Math.round(640 * secondRegion.rect.width), height: Math.round(480 * secondRegion.rect.height) })],
-    ]);
+    ]));
     const first = completed.jobs.find(job => job.region?.id === 'image-1')!;
     const second = completed.jobs.find(job => job.region?.id === 'image-2')!;
     expect(notifications.notifyIllustrationReady.mock.calls.map(([, notice]) => [notice.jobId, notice.region?.id, notice.status]))
-      .toEqual([[first.id, 'image-1', 'review'], [second.id, 'image-2', 'review']]);
+      .toEqual(expect.arrayContaining([[first.id, 'image-1', 'review'], [second.id, 'image-2', 'review']]));
     transport.invoke.mockResolvedValueOnce(candidateA);
     await completed.accept(first);
     expect(notifications.notifyIllustrationReady).toHaveBeenCalledTimes(2);
@@ -668,37 +743,41 @@ describe('stopping an individual illustration', () => {
     apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
     apply.mockClear();
     let finishStopped!: (result: { filename: string }) => void;
+    let finishOther!: (result: { filename: string }) => void;
     let finishPromotion!: (filename: string) => void;
-    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishStopped = resolve; }))
-      .mockResolvedValueOnce(undefined).mockResolvedValueOnce({ filename: candidateB })
-      .mockImplementationOnce(() => new Promise(resolve => { finishPromotion = resolve; }));
+    transport.invoke.mockImplementation((command: string, args) => {
+      if (command === 'storyboard_illustrate') return new Promise(resolve => {
+        if (args.regionTarget.regionId === 'image-1') finishStopped = resolve;
+        else finishOther = resolve;
+      });
+      if (command === 'storyboard_promote') return new Promise(resolve => { finishPromotion = resolve; });
+      return Promise.resolve();
+    });
     expect(render().enqueue([
       { type: 'illustrate', pageId, regionId: 'image-1', instructions: 'Draw a lantern', originRequestId },
       { type: 'illustrate', pageId, regionId: 'image-2', instructions: 'Draw the path', originRequestId },
     ], selection)).toBe(2);
 
-    const drawing = await waitForJob(render, queue => queue.jobs[0]?.status === 'drawing' && transport.invoke.mock.calls.length === 1);
+    const drawing = await waitForJob(render, queue => queue.jobs.every(job => job.status === 'drawing') && transport.invoke.mock.calls.length === 2);
     const [first, second] = drawing.jobs;
     const { requestId } = transport.invoke.mock.calls[0][1];
-    expect(transport.invoke.mock.lastCall).toMatchObject(['storyboard_illustrate', { regionTarget: { regionId: 'image-1' } }]);
-    drawing.stopJob(second.id);
-    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    expect(transport.invoke.mock.calls[1]).toMatchObject(['storyboard_illustrate', { regionTarget: { regionId: 'image-2' } }]);
     drawing.stopJob(first.id);
     drawing.stopJob(first.id);
-    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(transport.invoke).toHaveBeenCalledTimes(3);
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_cancel', { requestId });
     const stopping = render();
     expect(stopping.paused).toBe(false);
     expect(stopping.jobs[0]).toMatchObject({ status: 'drawing', stopState: 'stopping' });
-    expect(stopping.jobs[1].status).toBe('queued');
+    expect(stopping.jobs[1].status).toBe('drawing');
     stopping.dismiss(first);
     expect(render().jobs[0].id).toBe(first.id);
 
     finishStopped({ filename: candidateA });
+    finishOther({ filename: candidateB });
     const applying = await waitForJob(render, queue => queue.jobs[1]?.status === 'applying' && transport.invoke.mock.calls.length === 4);
     expect(applying.jobs[0]).toMatchObject({ status: 'failed', stopState: 'stopped' });
     expect(applying.jobs[0].candidate).toBeUndefined();
-    expect(transport.invoke.mock.calls[2]).toMatchObject(['storyboard_illustrate', { regionTarget: { regionId: 'image-2' } }]);
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_promote', { workspaceId, filename: candidateB });
     applying.stopJob(first.id);
     applying.stopJob(second.id);
@@ -1123,7 +1202,7 @@ describe('continuous illustration edits', () => {
   });
 
   it('keeps true ambiguity at zero draws and rejects a stale preview plan even with a pin', async () => {
-    const { render, pageId, apply, context, update } = setup();
+    const { render, pageId, apply, context } = setup();
     apply([{ type: 'illustrationBaseline', pageId, reference: pinnedReference }], context().lastModified);
     apply.mockClear();
     const holdPlan = { ...widePlan, continuityPlan: { ...widePlan.continuityPlan, editStrategy: 'hold' } };
@@ -1149,7 +1228,8 @@ describe('continuous illustration edits', () => {
     const next = await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');
     next.tryFullFramePreview(next.jobs[0]);
     await waitForJob(render, () => transport.invoke.mock.calls.length === 5);
-    update({ project_name: 'Revision moved during the preview plan' });
+    apply([{ type: 'edit', pageId, scene: 'A different scene during the preview plan.' }], context().lastModified);
+    apply.mockClear();
     resolvePlan(widePlan);
     const stale = await waitForJob(render, queue => Boolean(queue.jobs[0]?.error?.includes('studio.staleImage')));
     expect(stale.jobs[0]).toMatchObject({ status: 'failed', autoProgress: { attempt: 0, reason: 'error', attempts: [] } });
@@ -1542,8 +1622,8 @@ describe('conversation restyles', () => {
     expect(context().pages.find(page => page.id === otherPageId)?.scene).toBe('An unrelated direction change.');
   });
 
-  it('uses the exact populated region and stops before a new paid step when the revision changes', async () => {
-    const { render, pageId, otherPageId, apply, context } = setup();
+  it('uses the exact populated region and stops before a new paid step when that region changes', async () => {
+    const { render, pageId, apply, context } = setup();
     const regionId = 'image-1';
     apply([{ type: 'style', style: 'Dry chalk.' }, { type: 'layout', pageId, preset: 'columns' }], context().lastModified);
     const frozenRevision = context().lastModified;
@@ -1559,7 +1639,7 @@ describe('conversation restyles', () => {
     expect(transport.invoke).toHaveBeenLastCalledWith('storyboard_check_illustration', { request: expect.objectContaining({
       mode: 'plan', expectedLastModified: frozenRevision, originalImage: 'approved.png', regionId, restyle: request.restyle,
     }) });
-    apply([{ type: 'edit', pageId: otherPageId, scene: 'Updated while analyzing the first frame.' }], context().lastModified);
+    apply([{ type: 'regions', pageId, edits: [{ id: regionId, kind: 'image', action: 'update', scene: 'Changed while analyzing this frame.' }] }], context().lastModified);
     apply.mockClear();
     finishPlanning({ checks: restyleChecks, restylePlan: frozenRestylePlan });
     const ended = await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');

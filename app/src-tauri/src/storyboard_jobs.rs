@@ -9,8 +9,6 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
-const MAX_JOBS: usize = 8;
-
 #[derive(Default)]
 pub struct StoryboardJobs {
     active: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
@@ -41,7 +39,7 @@ impl StoryboardJobs {
             .active
             .lock()
             .map_err(|_| "STORYBOARD_REQUEST_FAILED")?;
-        if active.contains_key(request_id) || active.len() >= MAX_JOBS {
+        if active.contains_key(request_id) {
             return Err("STORYBOARD_REQUEST_BUSY".to_string());
         }
         let (sender, receiver) = oneshot::channel();
@@ -145,6 +143,25 @@ impl Drop for TaskDirectory {
 mod tests {
     use super::*;
     use std::future::pending;
+
+    #[test]
+    fn more_than_eight_requests_can_run_with_independent_cancellation() {
+        let jobs = StoryboardJobs::default();
+        let ids: Vec<_> = (0..12).map(|index| format!("request-{index}")).collect();
+        let mut running: Vec<_> = ids.iter().map(|id| jobs.begin(id).unwrap()).collect();
+        let (job, mut cancelled) = running.remove(0);
+        jobs.cancel(&ids[0]);
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(matches!(jobs.begin(&ids[0]), Err(error) if error == "STORYBOARD_REQUEST_BUSY"));
+        for (_, receiver) in &mut running {
+            assert_eq!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+        drop(job);
+        assert!(jobs.begin(&ids[0]).is_ok());
+    }
 
     #[tokio::test]
     async fn cancellation_and_project_switch_end_a_pending_task() {

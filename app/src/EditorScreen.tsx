@@ -77,7 +77,7 @@ import { applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getPageComposition, newPageR
 import { reconcileExternalProject } from './project/reconcile';
 import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
-import type { StudioActivity } from './storyboard/contract';
+import type { StudioActivity, StudioPageActivity } from './storyboard/contract';
 import type { WorkspaceAssets } from './project/instance';
 import { loadPreviewImage } from './editor/imagePreview';
 import { StudioDock } from './components/studio/StudioDock';
@@ -257,6 +257,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     setRightWorkspace({ tool: null, active: 'conversation' });
   }
   const [studioActivity, setStudioActivity] = useState<StudioActivity>('idle');
+  const [pageActivity, setPageActivity] = useState<ReadonlyMap<string, StudioPageActivity>>(() => new Map());
   const showConversation = useCallback(() => {
     setActiveTab('edit');
     setIsRightOpen(true);
@@ -1206,6 +1207,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             setIsLeftOpen={setIsLeftOpen}
             workspaceId={activeWorkspaceId}
             pageIds={pageIds}
+            pageActivity={pageActivity}
             selectedIdx={selectedIdx}
             selectPageId={selectPageId}
             handleExportImage={handleExportImage}
@@ -1424,6 +1426,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                   request={conversationRequests.scriptDraft} onCursorChange={setSelectedIdx} onSwitchLanguage={setActiveContentLanguage}
                   contentLanguage={resolvedContentLanguage} />}
                 onActivityChange={setStudioActivity}
+                onPageActivityChange={setPageActivity}
                 models={models}
                 polishModel={aiSettings.agyEnabled ? aiSettings.polishModel : null}
                 onSettings={() => openSettings('ai')}

@@ -40,7 +40,7 @@ interface ProjectContextType {
     activeWorkspaceId: string | null;
     projectState: ProjectState | null;
     getProjectSnapshot: () => ProjectInfo | null;
-    prepareGeneration: (workspaceId: string, expectedLastModified: string) => Promise<{ workspaceId: string }>;
+    prepareGeneration: (workspaceId: string, expectedLastModified?: string) => Promise<{ workspaceId: string }>;
     registerConversationFlush: (workspaceId: string, flush: ConversationFlush) => () => void;
     recentProjects: RecentProject[];
     createNewProject: (options: NewStorybookOptions) => Promise<void>;
@@ -177,17 +177,17 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         return task;
     }, [acceptNativeUpdate]);
 
-    const prepareGeneration = useCallback(async (workspaceId: string, expectedLastModified: string) => {
+    const prepareGeneration = useCallback(async (workspaceId: string, expectedLastModified?: string) => {
         const verifySnapshot = () => {
             const snapshot = getProjectSnapshot();
             if (changingWorkspace.current || snapshot?.workspace_id !== workspaceId) throw new Error('PROJECT_CHANGED');
-            if (snapshot.state.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
+            if (expectedLastModified !== undefined && snapshot.state.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
         };
 
         verifySnapshot();
         const published = await synchronize(workspaceId);
         verifySnapshot();
-        if (published.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
+        if (expectedLastModified !== undefined && published.last_modified !== expectedLastModified) throw new Error('STALE_PROJECT_STATE');
         return { workspaceId };
     }, [getProjectSnapshot, synchronize]);
 

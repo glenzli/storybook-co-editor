@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
 import { useEditorMenu } from '../editor/editorMenus';
 import type { ProjectState } from '../project/model';
+import type { StudioPageActivity } from '../storyboard/contract';
 import type { StoryPage } from '../utils/storyPageRenderer';
 import { PageImageContextMenu, type PageImageMenuInfo, type PageImageMenuTarget } from './PageImageContextMenu';
 import { PageThumbnailItem } from './PageThumbnailItem';
@@ -15,6 +16,7 @@ interface LeftSidebarProps {
   setIsLeftOpen: (open: boolean) => void;
   workspaceId: string | null;
   pageIds: string[];
+  pageActivity: ReadonlyMap<string, StudioPageActivity>;
   selectedIdx: number | null;
   selectPageId: (id: string) => void;
   handleExportImage: (target: PageImageMenuTarget) => void;
@@ -35,7 +37,7 @@ interface LeftSidebarProps {
 }
 
 export function LeftSidebar({
-  active, isLeftOpen, setIsLeftOpen, workspaceId, pageIds, selectedIdx, selectPageId,
+  active, isLeftOpen, setIsLeftOpen, workspaceId, pageIds, pageActivity, selectedIdx, selectPageId,
   handleExportImage, handleCopyToClipboard, handleOpenTrash, handleClearPageArtwork,
   handleCopyArtwork, handlePasteArtwork, handleImportArtwork, getPageMenuInfo,
   isImporting, isCopying, pageSettings, hasTitle, backCoverIndex, storyPages, storyPlaceholders,
@@ -135,7 +137,7 @@ export function LeftSidebar({
         {pageIds.length === 0 ? <p className="mt-10 text-center text-sm text-muted-foreground">{t('sidebar.noPages')}</p>
           : pageIds.map((pageId, index) => <PageThumbnailItem key={pageId} pageId={pageId} idx={index}
             isSelected={selectedIdx === index} onSelect={selectPageId} onContextMenu={onContextMenu}
-            hasTitle={hasTitle} isBackCover={index === backCoverIndex} storyPage={storyPages[index]}
+            hasTitle={hasTitle} isBackCover={index === backCoverIndex} storyPage={storyPages[index]} activity={pageActivity.get(pageId)}
             storyPlaceholder={storyPlaceholders?.[index]} printOnly={pageSettings?.[String(index)]?.print_only === true} />)}
       </div>
       <div className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-primary/50 active:bg-primary z-50 transition-colors"

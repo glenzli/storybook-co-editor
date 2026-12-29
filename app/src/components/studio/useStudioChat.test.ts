@@ -235,6 +235,88 @@ describe('Persistent Studio conversation entry points', () => {
     expect(editor.getProps().context().pages.find(page => page.id === pageId)?.text).toBe('Keep the manual edit.');
   });
 
+  it.each([
+    { scope: 'a different page', samePage: false, change: 'caption', status: 'applied' },
+    { scope: 'the same page', samePage: true, change: 'caption', status: 'failed' },
+    { scope: 'a storyboard edit on one page', samePage: false, change: 'scene', status: 'applied' },
+    { scope: 'a book-wide edit', samePage: false, change: 'style', status: 'failed' },
+  ])('checks a late book reply against $scope while a page conversation also runs', async ({ samePage, change, status }) => {
+    const archive = mockArchive();
+    const workspaceId = 'mixed-conversations';
+    const editor = setup(true, false, 2, undefined, { workspaceId });
+    const { pageId, otherPageId } = editor;
+    const independentId = samePage ? pageId : otherPageId;
+    const independent = editor.mountChat({ workspaceId, pageId: independentId });
+    let finishBook: (() => void) | undefined;
+    const bookActions = change === 'style' ? [{ type: 'style', style: 'A new style.' }]
+      : change === 'scene' ? [{ type: 'editScenes', edits: [{ pageId, scene: revisedScene }] }]
+        : [{ type: 'edit', pageId, text: 'Book edit.' }, { type: 'select', pageId }];
+    archive.setResponse(async wire => {
+      if (wire.pageScope) return { threadId: wire.threadId, reply: 'Updated the independent page.',
+        actions: [{ type: 'edit', pageId: independentId, text: 'Independent edit.' }] };
+      return new Promise(resolve => {
+        finishBook = () => resolve({ threadId: wire.threadId, reply: 'Book response', actions: bookActions,
+          ...(change === 'scene' && { target: { kind: 'page', id: pageId } }) });
+      });
+    });
+    await Promise.all([editor.chat.retryArchive(), independent.retryArchive()]);
+    const pendingBook = editor.chat.send({ message: 'Finish later.' });
+    await vi.waitFor(() => expect(finishBook).toBeDefined());
+    editor.choosePage(independentId);
+    await independent.send({ message: 'Update the independent page first.' });
+    finishBook!();
+    await pendingBook;
+
+    const book = archive.books.get(workspaceId)!;
+    expect(book.records.get(book.activeId!)!.turns).toMatchObject([{ status }]);
+    expect(book.records.get(book.pages.get(independentId)!)!.turns).toMatchObject([{ status: 'applied' }]);
+    const current = editor.getProps().context();
+    expect(current.selectedPageId).toBe(independentId);
+    expect(current.pages.find(page => page.id === independentId)?.text).toBe('Independent edit.');
+    expect(current.pages.find(page => page.id === pageId)).toMatchObject({
+      text: samePage ? 'Independent edit.' : change === 'caption' ? 'Book edit.' : caption,
+      scene: change === 'scene' ? revisedScene : scene,
+    });
+    expect(current.style).toBe(direction);
+  });
+
+  it.each(['image-1', 'image-2'])('checks the planned image region after artwork in %s changes', async changedRegion => {
+    const { chat, pageId, apply, enqueue, getProps } = setup(true);
+    const { context } = getProps();
+    apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
+    const target = { kind: 'region', pageId, id: 'image-2' } as const;
+    let respond!: (reply: unknown) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+    const edit = chat.send({ message: 'Redraw the second frame.', target });
+    await vi.waitFor(() => expect(respond).toBeDefined());
+    apply([{ type: 'regionArtwork', pageId, regionId: changedRegion, filename: 'changed-art.png', scene: 'A newly adopted scene.' }],
+      context().lastModified);
+    respond({ threadId: 'thread-1', reply: 'A candidate for the second frame.', target,
+      actions: [{ type: 'illustrate', pageId, regionId: 'image-2', instructions: 'Redraw the second frame.', review: true }] });
+    await edit;
+    if (changedRegion === 'image-1') {
+      expect(enqueue).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ regionId: 'image-2' })], selection);
+    } else expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('resends a rejected native admission after an unrelated page saves', async () => {
+    const { chat, pageId, otherPageId, apply, getProps } = setup(true);
+    const { context } = getProps();
+    const before = context().lastModified;
+    transport.invoke.mockImplementationOnce(() => {
+      apply([{ type: 'edit', pageId: otherPageId, text: 'A parallel edit.' }], context().lastModified);
+      return Promise.reject('STUDIO_CHAT_SNAPSHOT_MOVED');
+    }).mockResolvedValueOnce({ threadId: 'thread-1', reply: 'Updated both pages independently.',
+      actions: [{ type: 'edit', pageId, text: 'The requested edit.' }] });
+    await chat.send({ message: 'Change this caption.' });
+    const [first, second] = transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat').map(([, request]) => request);
+    expect(first.context.lastModified).toBe(before);
+    expect(second.context.lastModified).not.toBe(before);
+    expect(second.requestId).toBe(first.requestId);
+    expect(context().pages.find(page => page.id === pageId)?.text).toBe('The requested edit.');
+    expect(context().pages.find(page => page.id === otherPageId)?.text).toBe('A parallel edit.');
+  });
+
   it('loads the active history, saves before native calls, continues across models, creates a second conversation and isolates books', async () => {
     const archive = mockArchive();
     const first = setup(true, false, 2, undefined, { workspaceId: 'book-a' });

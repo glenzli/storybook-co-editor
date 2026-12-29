@@ -281,6 +281,7 @@ describe('page illustration candidate and scene', () => {
     expect(transport.invoke).toHaveBeenNthCalledWith(1, 'storyboard_refine_page', {
       request: {
         workspaceId: workspace, requestId: 'first', pageId: job.page.id, ...selection, language: 'en-US', width: 320, height: 240,
+        expectedLastModified: snapshot().context.lastModified,
         references: ['watercolor.png', 'cover.png'], characters: [], scene, caption, style,
         feedback: 'Move the lantern above the river.', sourceImage: 'adopted.png', candidateImage: undefined,
       },

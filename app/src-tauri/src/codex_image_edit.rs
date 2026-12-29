@@ -4,7 +4,8 @@ use crate::codex_app_server::{
 use crate::local_image_import::prepare_image;
 use crate::project_manager::ProjectManager;
 use crate::project_model::{
-    IllustrationBaseline, ProjectState, RegionRect, Storyboard, StoryboardCharacter,
+    has_story_title, region_text_key, story_region_text, IllustrationBaseline, ProjectState,
+    RegionRect, Storyboard, StoryboardCharacter,
 };
 use crate::project_operations;
 use crate::project_storage;
@@ -54,6 +55,7 @@ const MAX_LOCAL_PATCH_INSTRUCTION_UNITS: usize = 500;
 const LOCAL_PATCH_RECEIPT_PREFIX: &[u8] = b"local-patches-v1:";
 const MAX_STORYBOARD_DIRECTION_UNITS: usize = 8_000;
 const INVALID_SCENE_RESPONSE: &str = "CODEX_INVALID_RESPONSE";
+pub(crate) const ILLUSTRATION_TARGET_CHANGED: &str = "ILLUSTRATION_TARGET_CHANGED";
 
 pub(crate) const PINNED_ARTWORK_INSTRUCTIONS: &str = concat!(
     "The editor-pinned baseline artwork is the lasting visual anchor for this target. Keep its camera, framing, placements and negative space, story facts, recognizable people or characters, distinct hands and contact, expressions, poses, and interactions. An image labeled with several roles shows identical pixels for those roles. ",
@@ -406,6 +408,98 @@ impl IllustrationCandidateTarget<'_> {
             .storyboard
             .as_ref()?
             .illustration_baseline(self.page_id, self.region_id)
+    }
+
+    /// The inputs shared by rendering and visual review. Other image frames are
+    /// deliberately absent, including the full-page preview of a composed page.
+    pub(crate) fn artwork_basis(self, state: &ProjectState) -> Result<String, String> {
+        let ids = storyboard_assets::project_page_ids(state);
+        let index = ids
+            .iter()
+            .position(|id| id == self.page_id)
+            .ok_or("PAGE_NOT_FOUND")?;
+        let language = Some(self.language);
+        let script = state.story_script(language)?;
+        let page = state
+            .page_composition(self.page_id, language)
+            .ok_or("PAGE_NOT_FOUND")?;
+        let approved = scoped_artwork(state, self)?;
+        let region = self
+            .region_id
+            .and_then(|id| page.image_regions.iter().find(|region| region.id == id));
+        let board = state.storyboard.as_ref();
+        let edition = state.language(language);
+        let region_overrides = edition
+            .map(|edition| &edition.region_text_overrides)
+            .or(state.region_text_overrides.as_ref());
+        let captions: Vec<_> = page
+            .text_regions
+            .iter()
+            .map(|region| {
+                let text = story_region_text(script, index, region.slot).unwrap_or_default();
+                let style = region_overrides.and_then(|overrides| {
+                    overrides.get(&region_text_key(self.page_id, &region.id))
+                });
+                json!([region, text, style])
+            })
+            .collect();
+        let title = index == 1 && has_story_title(script);
+        let text_style = if index == 0 {
+            edition
+                .map(|edition| &edition.cover_text_settings)
+                .or(state.cover_text_settings.as_ref())
+        } else if title {
+            edition
+                .map(|edition| &edition.title_text_settings)
+                .or(state.title_text_settings.as_ref())
+        } else {
+            edition
+                .map(|edition| &edition.inner_text_settings)
+                .or(state.inner_text_settings.as_ref())
+        };
+        let author_style = (index == 0)
+            .then(|| {
+                edition
+                    .map(|edition| &edition.author_text_settings)
+                    .or(state.author_text_settings.as_ref())
+            })
+            .flatten();
+        let continuity = board.zip(approved.as_deref()).and_then(|(board, image)| {
+            board.illustration_continuity_for_image(self.page_id, self.region_id, image)
+        });
+        let value = json!({
+            "target": [Some(self.page_id), self.region_id, Some(self.language)],
+            "canvas": [state.canvas_width, state.canvas_height],
+            "approved": approved, "region": region,
+            "scene": self.region_id.is_none().then(|| board.and_then(|board| board.scenes.get(self.page_id))).flatten(),
+            "captions": captions, "textStyle": text_style, "authorStyle": author_style,
+            "pageText": state.page_text_override(language, index)?,
+            "pageSettings": state.page_settings.get(&index.to_string()),
+            "role": [index == 0, title, state.is_back_cover(index)],
+            "style": board.map(|board| board.style.as_str()),
+            "styleReferences": board.map(Storyboard::effective_style_references),
+            "characters": board.map(|board| &board.characters),
+            "continuity": continuity, "baseline": self.baseline(state),
+        });
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(value.to_string().as_bytes())
+        ))
+    }
+
+    pub(crate) fn require_artwork_basis(
+        self,
+        state: &ProjectState,
+        expected: &str,
+    ) -> Result<(), String> {
+        if self
+            .artwork_basis(state)
+            .is_ok_and(|current| current == expected)
+        {
+            Ok(())
+        } else {
+            Err(ILLUSTRATION_TARGET_CHANGED.into())
+        }
     }
 
     fn receipt(self, directory: &Path, filename: &str) -> PathBuf {
@@ -2021,6 +2115,7 @@ pub async fn storyboard_illustrate(
     region_target: Option<StoryboardRegionTarget>,
     explicit_user_instructions: Option<String>,
     explicit_user_clarification: Option<String>,
+    expected_last_modified: Option<String>,
 ) -> Result<CodexImageEditResult, String> {
     validate_model_choice(&model, effort.as_deref())?;
     if instructions.trim().is_empty() || instructions.len() > 96_000 || language.len() > 80 {
@@ -2040,6 +2135,12 @@ pub async fn storyboard_illustrate(
     }
     let workspace = project_storage::get_workspace_dir_for_active(&app, &workspace_id)?;
     let state = project_storage::load_state(&workspace)?;
+    if expected_last_modified
+        .as_ref()
+        .is_some_and(|expected| *expected != state.last_modified)
+    {
+        return Err("STALE_PROJECT_STATE".into());
+    }
     validate_illustration_target(
         &state,
         &language,
@@ -2056,7 +2157,10 @@ pub async fn storyboard_illustrate(
         .map(|target| PinnedDrawing::from_project(&state, target))
         .transpose()?
         .flatten();
-    let pinned_revision = pinned.as_ref().map(|_| state.last_modified.clone());
+    let pinned_basis = target
+        .filter(|_| pinned.is_some())
+        .map(|target| target.artwork_basis(&state).map(|basis| (target, basis)))
+        .transpose()?;
     let references = current_illustration_references(state.storyboard.as_ref(), &references);
     let mut prompt = storyboard_image_prompt(
         &language,
@@ -2106,10 +2210,8 @@ pub async fn storyboard_illustrate(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     project_operations::require_workspace(&manager, &workspace_id)?;
-    if let Some(expected) = pinned_revision {
-        if project_storage::load_state(&workspace)?.last_modified != expected {
-            return Err("STALE_PROJECT_STATE".into());
-        }
+    if let Some((target, basis)) = pinned_basis {
+        target.require_artwork_basis(&project_storage::load_state(&workspace)?, &basis)?;
     }
     save_illustration_candidate(&app, &workspace, &request_id, target, bytes, usage)
 }
@@ -2207,7 +2309,7 @@ impl StoryboardRestyleDrawRequest {
 fn prepare_restyle_draw(
     workspace: &Path,
     request: &StoryboardRestyleDrawRequest,
-) -> Result<(String, Vec<Value>), String> {
+) -> Result<(String, Vec<Value>, String), String> {
     let state = project_storage::load_state(workspace)?;
     let target = request.target();
     let sources = resolve_restyle_sources(
@@ -2274,13 +2376,13 @@ fn prepare_restyle_draw(
             },
             PinnedReferenceRoles::TargetStyle(&sources.style_references),
         )?;
-        return Ok((prompt, images));
+        return Ok((prompt, images, sources.artwork_basis));
     }
 
     // A pre-pin style transfer has only its selected target samples.
     let mut style_images = Vec::new();
     append_restyle_style_images(workspace, &mut style_images, &sources.style_references)?;
-    Ok((prompt, style_images))
+    Ok((prompt, style_images, sources.artwork_basis))
 }
 
 async fn draw_restyle(
@@ -2291,7 +2393,7 @@ async fn draw_restyle(
     emit_progress(app, &request.request_id, "preparing-request");
     let prepare_request = request.clone();
     let prepare_workspace = workspace.clone();
-    let (prompt, images) = tauri::async_runtime::spawn_blocking(move || {
+    let (prompt, images, basis) = tauri::async_runtime::spawn_blocking(move || {
         prepare_restyle_draw(&prepare_workspace, &prepare_request)
     })
     .await
@@ -2319,9 +2421,9 @@ async fn draw_restyle(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     project_operations::require_workspace(&manager, &request.workspace_id)?;
-    if project_storage::load_state(&workspace)?.last_modified != request.expected_last_modified {
-        return Err("STALE_PROJECT_STATE".into());
-    }
+    request
+        .target()
+        .require_artwork_basis(&project_storage::load_state(&workspace)?, &basis)?;
     let candidate = save_illustration_candidate(
         app,
         &workspace,
@@ -3513,7 +3615,7 @@ struct PageRefinementInput {
     local: Option<LocalIllustrationEdit>,
     style: String,
     pinned: Option<PinnedDrawing>,
-    pinned_revision: Option<String>,
+    artwork_basis: Option<String>,
 }
 
 fn prepare_page_refinement(
@@ -3528,7 +3630,11 @@ fn prepare_page_refinement(
         .map(|target| PinnedDrawing::from_project(&state, target))
         .transpose()?
         .flatten();
-    let pinned_revision = pinned.as_ref().map(|_| state.last_modified.clone());
+    let artwork_basis = request
+        .target()
+        .filter(|_| request.expected_last_modified.is_some() || pinned.is_some())
+        .map(|target| target.artwork_basis(&state))
+        .transpose()?;
     let references =
         current_illustration_references(state.storyboard.as_ref(), &request.references);
     let style = if request.expected_last_modified.is_some() {
@@ -3587,7 +3693,7 @@ fn prepare_page_refinement(
         local,
         style,
         pinned,
-        pinned_revision,
+        artwork_basis,
     })
 }
 
@@ -3605,7 +3711,7 @@ async fn run_page_refinement(
         local,
         style,
         pinned,
-        pinned_revision,
+        artwork_basis,
     } = tauri::async_runtime::spawn_blocking(move || {
         prepare_page_refinement(&attachment_workspace, &capture, source.as_ref())
     })
@@ -3684,12 +3790,8 @@ async fn run_page_refinement(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     project_operations::require_workspace(&manager, &request.workspace_id)?;
-    if request.expected_last_modified.is_some() || pinned_revision.is_some() {
-        let state = project_storage::load_state(workspace)?;
-        if pinned_revision.is_some_and(|expected| state.last_modified != expected) {
-            return Err("STALE_PROJECT_STATE".into());
-        }
-        request.verify_source(workspace, &state)?;
+    if let (Some(target), Some(basis)) = (request.target(), artwork_basis.as_deref()) {
+        target.require_artwork_basis(&project_storage::load_state(workspace)?, basis)?;
     }
     if let Some(expected) = local_digest {
         let digest: [u8; 32] = Sha256::digest(request.local_source_bytes(workspace)?).into();
@@ -3699,12 +3801,11 @@ async fn run_page_refinement(
     }
     let (filename, usage) = if let Some(edits) = multi_patch {
         let target = request.target().ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
-        let revision = request
-            .expected_last_modified
+        let basis = artwork_basis
             .as_deref()
             .ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
         let digest = local_digest.ok_or("ILLUSTRATION_LOCAL_EDIT_INVALID")?;
-        let receipt = local_patch_receipt(&hex::encode(digest), revision, edits);
+        let receipt = local_patch_receipt(&hex::encode(digest), basis, edits);
         emit_progress(app, &request.request_id, "saving-candidate");
         let (filename, _, _) =
             persist_candidate_with_receipt(workspace, bytes, Some((target, &receipt)))?;
@@ -4556,7 +4657,19 @@ mod tests {
         }
 
         let target = request.target().unwrap();
-        let receipt = super::local_patch_receipt(&digest, "revision-1", edits);
+        let mut project = super::ProjectState {
+            last_modified: "revision-1".into(),
+            visible_images: vec!["cover.png".into(), "current.png".into()],
+            default_language: Some(target.language.into()),
+            languages: [(target.language.into(), Default::default())].into(),
+            storyboard: Some(super::Storyboard {
+                page_ids: vec!["cover".into(), "body".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let basis = target.artwork_basis(&project).unwrap();
+        let receipt = super::local_patch_receipt(&digest, &basis, edits);
         let (name, _, _) =
             super::persist_candidate_with_receipt(path, bytes, Some((target, &receipt))).unwrap();
         let scope = |target, source_digest, revision, edits| {
@@ -4569,27 +4682,32 @@ mod tests {
                 edits,
             )
         };
-        assert!(scope(target, &digest, "revision-1", edits).is_ok());
-        assert!(scope(target, "other-source", "revision-1", edits).is_err());
-        assert!(scope(target, &digest, "revision-2", edits).is_err());
+        project.last_modified = "revision-2".into();
+        project.visible_images[0] = "new-cover.png".into();
+        let current_basis = target.artwork_basis(&project).unwrap();
+        assert!(scope(target, &digest, &current_basis, edits).is_ok());
+        assert!(scope(target, "other-source", &basis, edits).is_err());
+        project
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .scenes
+            .insert("body".into(), "A different scene for this artwork.".into());
+        let changed_basis = target.artwork_basis(&project).unwrap();
+        assert!(scope(target, &digest, &changed_basis, edits).is_err());
         assert!(scope(
             super::IllustrationCandidateTarget {
                 page_id: "another-page",
                 ..target
             },
             &digest,
-            "revision-1",
+            &basis,
             edits
         )
         .is_err());
         let reversed = [edits[1].clone(), edits[0].clone()];
         assert!(super::require_local_patch_candidate_scope(
-            path,
-            &name,
-            target,
-            &digest,
-            "revision-1",
-            &reversed
+            path, &name, target, &digest, &basis, &reversed
         )
         .is_err());
         assert!(super::require_illustration_candidate_scope(path, &name, target).is_ok());
@@ -5113,7 +5231,7 @@ mod tests {
         let request: super::StoryboardRestyleDrawRequest =
             serde_json::from_value(raw.clone()).unwrap();
         request.validate().unwrap();
-        let (prompt, images) = super::prepare_restyle_draw(path, &request).unwrap();
+        let (prompt, images, _) = super::prepare_restyle_draw(path, &request).unwrap();
         assert!(prompt.contains("A fox faces left beside a window."));
         assert!(prompt.contains("Blue dry gouache."));
         assert!(!prompt.contains("OLD BOOK STYLE"));
@@ -5129,6 +5247,31 @@ mod tests {
             .unwrap();
         let drawn_reference = image::load_from_memory(&STANDARD.decode(encoded).unwrap()).unwrap();
         assert_eq!(drawn_reference.get_pixel(0, 0), Rgba(target_color));
+
+        let mut later = state.clone();
+        later.last_modified = "revision-2".into();
+        later.visible_images[0] = "new-preceding-art.png".into();
+        later
+            .project_page_caption("cover", Some("zh-CN"), 1, "The preceding page changed.")
+            .unwrap();
+        super::project_storage::save_state(path, &later).unwrap();
+        let mut next_request = raw.clone();
+        next_request["expectedLastModified"] = json!("revision-2");
+        let next_request = serde_json::from_value(next_request).unwrap();
+        let (_, _, basis) = super::prepare_restyle_draw(path, &next_request).unwrap();
+        scope.require_artwork_basis(&later, &basis).unwrap();
+        later
+            .storyboard
+            .as_mut()
+            .unwrap()
+            .scenes
+            .insert("body".into(), "A changed illustration direction.".into());
+        super::project_storage::save_state(path, &later).unwrap();
+        assert_eq!(
+            super::prepare_restyle_draw(path, &next_request).unwrap_err(),
+            "ILLUSTRATION_RESTYLE_PLAN_CHANGED"
+        );
+        super::project_storage::save_state(path, &state).unwrap();
 
         let mut changed_prompt = raw.clone();
         changed_prompt["restylePlan"]["generationScene"] = json!("Move the fox away.");
@@ -5216,7 +5359,7 @@ mod tests {
         )
         .unwrap();
         request.explicit_user_instructions = Some("Change only the outline treatment.".into());
-        let (prompt, images) = super::prepare_restyle_draw(path, &request).unwrap();
+        let (prompt, images, _) = super::prepare_restyle_draw(path, &request).unwrap();
         assert!(prompt.contains("Change only the outline treatment."));
         assert!(prompt.contains("Make the scarf red."));
         assert!(prompt.contains("\"acceptedRestyle\":true"));

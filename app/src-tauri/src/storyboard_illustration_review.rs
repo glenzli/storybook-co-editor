@@ -1918,8 +1918,9 @@ fn prepare_continuity_check(
         .unwrap_or_default();
     let style_files = effective_review_references(state);
     let baseline = target.baseline(state);
+    let artwork_basis = target.artwork_basis(state)?;
     let mut scope = json!({
-        "version":3,"workspace":request.workspace_id,"revision":state.last_modified,
+        "version":4,"workspace":request.workspace_id,"artworkBasis":artwork_basis,
         "page":request.page_id,"region":request.region_id,"language":request.language,
         "approved":approved,"approvedDigest":approved_digest,"draft":request.draft_image,
         "instructions":request.instructions,"caption":request.caption,"style":style,
@@ -1955,17 +1956,27 @@ fn prepare_continuity_check(
             return Err(INVALID_REQUEST.into());
         }
         let checks = request.checklist.as_deref().ok_or(INVALID_REQUEST)?;
-        let key = continuity_receipt_key(&scope, &request.scene, checks);
-        let bytes = read_illustration_continuity_receipt(workspace, &key).or_else(|error| {
-            if policy != ContinuityScopePolicy::FullFrame {
-                return Err(error);
-            }
-            let mut legacy = scope.clone();
-            legacy["version"] = json!(2);
+        let read_plan = |scope: &Value| {
             read_illustration_continuity_receipt(
                 workspace,
-                &continuity_receipt_key(&legacy, &request.scene, checks),
+                &continuity_receipt_key(scope, &request.scene, checks),
             )
+        };
+        let bytes = read_plan(&scope).or_else(|_| {
+            let mut legacy = scope.clone();
+            legacy
+                .as_object_mut()
+                .ok_or(INVALID_REQUEST)?
+                .remove("artworkBasis");
+            legacy["version"] = json!(3);
+            legacy["revision"] = json!(state.last_modified);
+            read_plan(&legacy).or_else(|error| {
+                if policy != ContinuityScopePolicy::FullFrame {
+                    return Err(error);
+                }
+                legacy["version"] = json!(2);
+                read_plan(&legacy)
+            })
         })?;
         let stored: StoredContinuityEditScope =
             serde_json::from_slice(&bytes).map_err(|_| CONTINUITY_PLAN_CHANGED)?;
@@ -1996,14 +2007,18 @@ fn prepare_continuity_check(
                 None => approved_digest.as_deref(),
             }
             .ok_or(CONTINUITY_PLAN_CHANGED)?;
-            require_local_patch_candidate_scope(
-                workspace,
-                request.candidate_image.as_deref().ok_or(INVALID_REQUEST)?,
-                target,
-                starting_digest,
-                &state.last_modified,
-                edits,
-            )?;
+            let candidate = request.candidate_image.as_deref().ok_or(INVALID_REQUEST)?;
+            let verify_patch = |basis: &str| {
+                require_local_patch_candidate_scope(
+                    workspace,
+                    candidate,
+                    target,
+                    starting_digest,
+                    basis,
+                    edits,
+                )
+            };
+            verify_patch(&artwork_basis).or_else(|_| verify_patch(&state.last_modified))?;
             task["initialLocalEdits"] = json!(edits);
         }
         Some(edit)
@@ -2148,12 +2163,12 @@ fn prepare_task(
     let state = project_storage::load_state(workspace)?;
     if let Some(settings) = &request.restyle {
         let prepared = prepare_restyle_check(workspace, &state, request, settings)?;
-        return Ok((state.last_modified, prepared));
+        return Ok((request.target().artwork_basis(&state)?, prepared));
     }
     let approved = verify_target(&state, request)?;
     if request.continuity {
         let prepared = prepare_continuity_check(workspace, &state, request)?;
-        return Ok((state.last_modified, prepared));
+        return Ok((request.target().artwork_basis(&state)?, prepared));
     }
     let mut task = request.task();
     let (locked, previous) =
@@ -2193,7 +2208,7 @@ fn prepare_task(
         },
     )?;
     Ok((
-        state.last_modified,
+        request.target().artwork_basis(&state)?,
         PreparedCheck::Ordinary {
             input,
             locked,
@@ -2276,7 +2291,7 @@ async fn check_illustration_in_workspace(
 ) -> Result<IllustrationReviewResult, String> {
     let preparation_workspace = workspace.clone();
     let preparation_request = request.clone();
-    let (expected_revision, prepared) = tauri::async_runtime::spawn_blocking(move || {
+    let (artwork_basis, prepared) = tauri::async_runtime::spawn_blocking(move || {
         prepare_task(&preparation_workspace, &preparation_request)
     })
     .await
@@ -2446,11 +2461,11 @@ async fn check_illustration_in_workspace(
             review.comparison = None;
         }
     }
+    let verified_request = request.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        verify_revision(
-            &project_storage::load_state(&workspace)?,
-            Some(&expected_revision),
-        )?;
+        verified_request
+            .target()
+            .require_artwork_basis(&project_storage::load_state(&workspace)?, &artwork_basis)?;
         if let Some((key, data)) = receipt {
             save_illustration_continuity_receipt(&workspace, &key, &data)?;
         }
@@ -3395,6 +3410,96 @@ mod tests {
         let other_key =
             continuity_receipt_key(&other_scope, "The fox walks beside a river.", &forged);
         assert!(read_illustration_continuity_receipt(path, &other_key).is_err());
+    }
+
+    #[test]
+    fn a_frame_keeps_its_review_plan_after_another_page_and_frame_are_saved() {
+        let directory = TaskDirectory::create().unwrap();
+        let path = directory.path();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10u8, 20, 30, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(path.join("approved.png"), png.into_inner()).unwrap();
+        let mut state = ProjectState {
+            last_modified: "revision-1".into(),
+            visible_images: vec!["cover.png".into(), "blank://story-body".into()],
+            storyboard: Some(Storyboard {
+                page_ids: vec!["cover".into(), "body".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state
+            .set_page_layout("body", crate::project_model::PageLayoutPreset::Columns)
+            .unwrap();
+        state
+            .adopt_page_region_artwork(
+                "body",
+                "image-2",
+                "approved.png",
+                Some("A fox in a green scarf."),
+            )
+            .unwrap();
+        let mut request = request();
+        request.page_id = "body".into();
+        request.region_id = Some("image-2".into());
+        request.original_image = Some("approved.png".into());
+        request.continuity = true;
+        let basis = request.target().artwork_basis(&state).unwrap();
+        let plan_key = |state: &ProjectState| {
+            let PreparedCheck::ContinuityPlan { scope, .. } =
+                prepare_continuity_check(path, state, &request).unwrap()
+            else {
+                panic!("expected a frame plan")
+            };
+            continuity_receipt_key(&scope, &request.scene, &checklist())
+        };
+        let before = plan_key(&state);
+        save_illustration_continuity_receipt(path, &before, b"null").unwrap();
+
+        state.visible_images[0] = "new-cover.png".into();
+        state
+            .project_page_caption("cover", Some("zh-CN"), 1, "A different cover caption.")
+            .unwrap();
+        state
+            .adopt_page_region_artwork(
+                "body",
+                "image-1",
+                "sibling.png",
+                Some("A new scene for the other frame."),
+            )
+            .unwrap();
+        state.last_modified = "revision-2".into();
+        project_storage::save_state(path, &state).unwrap();
+        let mut state = project_storage::load_state(path).unwrap();
+        let after = plan_key(&state);
+        assert_eq!(after, before);
+        assert_eq!(
+            read_illustration_continuity_receipt(path, &after).unwrap(),
+            b"null"
+        );
+        request
+            .target()
+            .require_artwork_basis(&state, &basis)
+            .unwrap();
+
+        state
+            .project_page_caption(
+                "body",
+                Some("zh-CN"),
+                1,
+                "The caption for the edited frame changed.",
+            )
+            .unwrap();
+        assert_ne!(plan_key(&state), before);
+        assert_eq!(
+            request
+                .target()
+                .require_artwork_basis(&state, &basis)
+                .unwrap_err(),
+            crate::codex_image_edit::ILLUSTRATION_TARGET_CHANGED
+        );
     }
 
     #[test]

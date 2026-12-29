@@ -172,6 +172,7 @@ export interface StudioContext {
 }
 
 export type StudioActivity = 'idle' | 'working' | 'review';
+export type StudioPageActivity = 'responding' | 'queued' | 'planning' | 'drawing' | 'checking' | 'applying' | 'review';
 
 export interface StudioToolPageBasis {
   mode: PageFeedbackMode;
@@ -255,7 +256,7 @@ export interface StudioDockProps {
   context: () => StudioContext;
   undo: () => void;
   canUndo: boolean;
-  prepareGeneration: (workspaceId: string, expectedLastModified: string) => Promise<{ workspaceId: string }>;
+  prepareGeneration: (workspaceId: string, expectedLastModified?: string) => Promise<{ workspaceId: string }>;
   registerStudioTools: (registration: StudioToolRegistration | null) => void;
 }
 

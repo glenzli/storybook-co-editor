@@ -27,7 +27,7 @@ import { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import { applyStudioStyleReferences, drawStudioStyleDesign, useStudioStyleDesign } from './useStudioStyleDesign';
 import { applyStyleProfile } from './styleToolsApi';
 import { CONVERSATION_STORAGE_ERROR, StudioConversationArchive, type RestoredStudioConversation } from './studioConversationArchive';
-import { pageChatCanApply, samePageChatBasis } from './studioPageChatScope';
+import { pageChatCanApply, pageLocalResultTarget, plannedImageRegions, samePageChatBasis } from './studioPageChatScope';
 
 export type { StudioClarification, StudioClarificationOption, StudioClarificationChoice } from './studioRequests';
 
@@ -162,7 +162,7 @@ interface ActiveStudioRequest {
   expiresAt?: number;
   extraction?: AbortController;
   formatting?: AbortController;
-  pageBasis?: { pageId: string; project: ProjectInfo };
+  pageBasis?: { pageId: string; project: ProjectInfo; regionIds?: string[] };
 }
 
 interface PendingClarification {
@@ -182,7 +182,7 @@ function requireCurrentChatContext(live: StudioDockProps, context: StudioContext
   const current = live.context();
   const sameRevision = sameStudioRevision(context, current) && context.lastModified === project.state.last_modified;
   const canRebase = !sameRevision && pageBasis && current.lastModified === project.state.last_modified
-    && samePageChatBasis(pageBasis.project.state, context, project.state, current, pageBasis.pageId);
+    && samePageChatBasis(pageBasis.project.state, context, project.state, current, pageBasis.pageId, pageBasis.regionIds);
   if ((requireConnection && !live.enabled) || (!sameRevision && !canRebase)) throw new Error(stale);
   return { current, project };
 }
@@ -547,8 +547,13 @@ export function useStudioChat(
     if (scope && (result.actions.some(action => !pageChatCanApply(action, scope))
       || result.characterDesign || result.characterExtraction || result.styleDesign || result.styleReferences || result.styleProfileApply
       || result.pageFeedback && result.pageFeedback.pageId !== scope)) throw new Error(t('studio.pageConversationOnly'));
+    const bookPage = !scope && !request.external ? pageLocalResultTarget(result, intent.target) : undefined;
+    const resultPage = scope ?? bookPage;
+    if (resultPage) request.pageBasis = { pageId: resultPage, project, regionIds: plannedImageRegions(result) };
+    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external, request.pageBasis);
     // A background page edit must not move the canvas away from the page being edited now.
-    const actions = scope ? result.actions.filter(action => action.type !== 'select') : result.actions;
+    const preserveSelection = scope || (bookPage && latest.current.selectedPageId !== context.selectedPageId);
+    const actions = preserveSelection ? result.actions.filter(action => action.type !== 'select') : result.actions;
     const illustration = actions.find(action => action.type === 'illustrate');
     const restyleTarget: StudioTarget | undefined = illustration?.restyle ? illustration.regionId === undefined
       ? { kind: 'page', id: illustration.pageId } : { kind: 'region', pageId: illustration.pageId, id: illustration.regionId } : undefined;
@@ -569,7 +574,6 @@ export function useStudioChat(
       return { destination, revealTarget, updates: finalUpdates, status, ...(status === 'review' && { review }) };
     };
 
-    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external, request.pageBasis);
     const needsGenerator = Boolean(result.characterDesign || result.styleDesign || illustration
       || result.pageFeedback?.plan.action === 'illustration' || result.pageFeedback?.plan.action === 'refine');
     if (needsGenerator && (!live.enabled || !live.models.canUse(chosen))) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
@@ -629,8 +633,7 @@ export function useStudioChat(
       const capturedPage = context.pages.find(item => item.id === pageId);
       const livePage = latest.current.pages.find(item => item.id === pageId);
       if (capturedPage?.composed) throw new Error(t('studio.regionIllustrationRequired'));
-      if (!capturedPage || !livePage || !sameProjectValue(capturedPage, livePage)
-          || project.state.visible_images[capturedPage.index] !== latest.project.state.visible_images[livePage.index]) {
+      if (!capturedPage || !livePage || !samePageChatBasis(project.state, context, latest.project.state, latest.current, pageId)) {
         throw new Error(t('studio.staleChat'));
       }
       if (plan.action === 'illustration' || plan.action === 'refine') {
@@ -879,6 +882,10 @@ export function useStudioChat(
     if (archive && (!threadId || thread.current?.id !== threadId || context.workspaceId !== archive.workspaceId)) return;
     const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false, illustrationUserInput,
       ...(pageScope && { pageBasis: { pageId: pageScope, project } }) };
+    const preflightPage = pageScope ?? (!intent.proposal && !continuation
+      ? (intent.target ? studioTargetPageId(intent.target) : selectedPageId) : undefined);
+    const preflightBasis = preflightPage ? { pageId: preflightPage, project,
+      regionIds: intent.target?.kind === 'region' && getStudioImageRegion(context, preflightPage, intent.target.id) ? [intent.target.id] : undefined } : undefined;
     let nativeThreadId = threadId;
     let sentContext = context;
     let sentProject = project;
@@ -901,32 +908,7 @@ export function useStudioChat(
       onStarted?.();
       if (archive && !(await archive.flush())) throw new Error(archive.getSnapshot().saveError ?? CONVERSATION_STORAGE_ERROR);
       if (active.current !== request) return;
-      // The model may need artwork from the synchronized revision. A concurrent page can
-      // finish while this request is being prepared, so retry once against a valid newer basis.
-      for (let attempt = 0; ; attempt++) {
-        if (pageScope) {
-          const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), true, request.pageBasis);
-          sentContext = { ...fresh.current, selectedPageId, selectedRegionId };
-          sentProject = fresh.project;
-        }
-        try {
-          await getProps().prepareGeneration(sentContext.workspaceId, sentContext.lastModified);
-          if (active.current !== request) return;
-          requireCurrentChatContext(getProps(), sentContext, pageScope ? 'STALE_PROJECT_STATE' : t('studio.staleChat'));
-          break;
-        } catch (error) {
-          if (!pageScope || attempt > 0 || (error instanceof Error ? error.message : error) !== 'STALE_PROJECT_STATE') throw error;
-        }
-      }
-      if (pageScope) {
-        request.pageBasis = { pageId: pageScope, project: sentProject };
-        if (sentContext.lastModified !== context.lastModified) updateTurn(request.id, { requestRevision: sentContext.lastModified });
-      }
-      if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
-      request.dispatched = true;
-      request.sent = true;
-      releasedThread.current = null;
-      const rawResult = await invoke<unknown>('storyboard_chat', {
+      const invokeTurn = () => invoke<unknown>('storyboard_chat', {
         workspaceId: context.workspaceId,
         requestId: request.id,
         threadId,
@@ -949,6 +931,38 @@ export function useStudioChat(
           ...(pageFeedback.candidateId && { candidateId: pageFeedback.candidateId }),
         },
       });
+      let rawResult: unknown;
+      // Only retry a rejected snapshot before the native turn starts. Late model
+      // results still go through the normal page or region conflict checks.
+      for (let attempt = 0; ; attempt++) {
+        if (preflightBasis) {
+          const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), true, preflightBasis);
+          sentContext = { ...fresh.current, selectedPageId, selectedRegionId };
+          sentProject = fresh.project;
+        }
+        try {
+          await getProps().prepareGeneration(sentContext.workspaceId, sentContext.lastModified);
+          if (active.current !== request) return;
+          requireCurrentChatContext(getProps(), sentContext, 'STALE_PROJECT_STATE');
+          if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
+          if (sentContext.lastModified !== context.lastModified) updateTurn(request.id, { requestRevision: sentContext.lastModified });
+          request.dispatched = true;
+          request.sent = true;
+          releasedThread.current = null;
+          rawResult = await invokeTurn();
+          break;
+        } catch (error) {
+          const code = error instanceof Error ? error.message : error;
+          const rejectedSnapshot = code === 'STUDIO_CHAT_SNAPSHOT_MOVED';
+          if (rejectedSnapshot) {
+            request.dispatched = false;
+            request.sent = false;
+          }
+          if (active.current !== request) return;
+          if (preflightBasis && attempt < 2 && (rejectedSnapshot || (!request.dispatched && code === 'STALE_PROJECT_STATE'))) continue;
+          throw error;
+        }
+      }
       if (active.current !== request) return;
       request.sent = false;
       if (isProjectRecord(rawResult) && typeof rawResult.threadId === 'string' && rawResult.threadId.trim()

@@ -117,6 +117,7 @@ pub(crate) struct RestyleSources {
     pub(crate) draft: Option<String>,
     pub(crate) project_style: String,
     pub(crate) style_references: Vec<String>,
+    pub(crate) artwork_basis: String,
     pub(crate) asset_digest: String,
     pub(crate) characters: Vec<Value>,
 }
@@ -229,8 +230,9 @@ pub(crate) fn resolve_restyle_sources(
         style_assets.push((name, digest));
     }
 
+    let artwork_basis = target.artwork_basis(state)?;
     let mut identity = json!({
-        "workspace": workspace.file_name(), "revision": expected_revision,
+        "workspace": workspace.file_name(), "artworkBasis": artwork_basis,
         "page": target.page_id, "region": target.region_id, "language": target.language,
         "original": approved, "originalDigest": original_digest, "draft": draft, "draftDigest": draft_digest,
         "styleSource": settings.style_source, "projectStyle": style, "styleAssets": style_assets,
@@ -251,6 +253,7 @@ pub(crate) fn resolve_restyle_sources(
         draft: draft.map(str::to_owned),
         project_style: style.to_owned(),
         style_references: references,
+        artwork_basis,
         asset_digest: content_digest(identity.to_string().as_bytes()),
         characters,
     })

@@ -10,7 +10,7 @@ import { isCompositionShortcutEvent, matchesShortcut, shortcutAria, shortcutTitl
 import type { IllustrationBaseline, StoryCharacter } from '../../project/model';
 import { getIllustrationBaseline, getStoryboard } from '../../project/storyboard';
 import { getStudioImageRegion, getStudioRegion, MAX_STUDIO_ATTACHMENTS, MAX_STUDIO_SOURCE_LENGTH, studioTargetPageId,
-  type IllustrationAutoRefine, type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
+  type IllustrationAutoRefine, type StudioAction, type StudioDockProps, type StudioImageRegionContext, type StudioPageActivity, type StudioPageContext, type StudioTarget } from '../../storyboard/contract';
 import { buildStudioContext } from '../../storyboard/preview';
 import { AutoRefinementControl, PageIllustrations, UnavailableIllustrations } from './IllustrationPanel';
 import { DEFAULT_CONTINUOUS_ATTEMPTS } from './illustrationRefinement';
@@ -59,11 +59,24 @@ type StudioSessionProps = StudioDockProps & {
   onClearArtwork: (target: ArtworkTarget) => void;
   showPageSelector: boolean;
   selectPageId: (pageId: string) => void;
+  onPageActivityChange: (activity: ReadonlyMap<string, StudioPageActivity>) => void;
   onEditCaption: (pageId: string, regionId: string) => void;
   registerConversationFlush: (workspaceId: string, flush: (mode: 'switch' | 'save-as') => Promise<() => void>) => () => void;
 };
 const COMPOSER_LIMIT = 8000;
 const emptyConversationDraft: ConversationDraft = { message: '', target: null, polishOverride: null };
+const pageActivityPriority: Record<StudioPageActivity, number> = {
+  review: 0, queued: 1, responding: 2, planning: 3, drawing: 3, checking: 3, applying: 3,
+};
+
+function illustrationActivity(job: IllustrationJob): StudioPageActivity | undefined {
+  if (job.status === 'drawing') {
+    if (job.autoProgress?.phase === 'planning') return 'planning';
+    if (job.autoProgress?.phase === 'reviewing') return 'checking';
+    return 'drawing';
+  }
+  if (job.status === 'queued' || job.status === 'applying' || job.status === 'review' && !job.stale) return job.status;
+}
 
 export function StudioDock(props: StudioSessionProps) {
   return <StudioSession key={props.workspaceId} {...props} />;
@@ -80,7 +93,7 @@ function StudioSession(props: StudioSessionProps) {
   const { overrides: shortcuts } = useKeyboardShortcuts();
   const { project, workspaceId, assets, language, selectedIndex, selectedRegionId, systemFonts } = props;
   const { panelActive, focusRequest, openManuscriptRequest, openScriptRequest, openRedrawRequest, openIllustrationNotification,
-    onActivityChange, selectPage, onRevealConversation } = props;
+    onActivityChange, onPageActivityChange, selectPage, onRevealConversation } = props;
   const board = useMemo(() => getStoryboard(project), [project]);
   const context = useMemo(() => buildStudioContext({ workspace_id: workspaceId, state: project }, language,
     selectedIndex === null ? null : board.page_ids[selectedIndex] ?? null, systemFonts, selectedRegionId),
@@ -101,6 +114,7 @@ function StudioSession(props: StudioSessionProps) {
   const pendingNotification = useRef<{ open: IllustrationNotificationOpen; navigation: number } | null>(null);
   const handledNotification = useRef<number | null>(null);
   const pendingCaret = useRef<number | null>(null);
+  const publishedPageActivity = useRef<ReadonlyMap<string, StudioPageActivity>>(new Map());
   const composing = useRef(false);
   const composerSources = useRef(new Map<string, StudioComposerSource>());
   const drawerNavigation = useRef(0);
@@ -155,7 +169,7 @@ function StudioSession(props: StudioSessionProps) {
   const provider = selection.provider ?? 'codex';
   const providerCatalog = models[provider];
   const drawingReady = props.enabled && models.codexAvailable;
-  const queue = useIllustrationQueue(getProps, models.codexSelection, drawingReady, { project, context }, pageConversations);
+  const queue = useIllustrationQueue(getProps, models.codexSelection, drawingReady, { project, context });
   const queueTools = useMemo(() => ({ prepareRequests: queue.prepareRequests, getPendingJobs: queue.getPendingJobs,
     getJobOutcome: queue.getJobOutcome, getJobOutcomes: queue.getJobOutcomes, refine: queue.refine }),
   [queue.prepareRequests, queue.getPendingJobs, queue.getJobOutcome, queue.getJobOutcomes, queue.refine]);
@@ -229,8 +243,8 @@ function StudioSession(props: StudioSessionProps) {
   const currentPageHasBaseline = currentPage && (getIllustrationBaseline(board, currentPage.id)
     || imageRegions?.some(region => getIllustrationBaseline(board, currentPage.id, region.id)));
   const feedbackBaseline = pinnedPage && getIllustrationBaseline(board, pinnedPage.id, pinnedRegionId);
-  const basisChanged = Boolean(feedback && pinnedPage && (context.language !== feedback.language
-    || feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined, feedbackBaseline)));
+  const basisChanged = Boolean(feedback && pinnedPage
+    && feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined, feedbackBaseline));
   const revision = target?.pagination === 'revise' ? chat.proposal : null;
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
@@ -268,6 +282,26 @@ function StudioSession(props: StudioSessionProps) {
   const backgroundChats = [bookChat, ...pageChats.values()].filter(session => session !== chat && session.phase).length;
   const activity = queueNeedsReview || chat.proposal || characterReview || styleReview || latestClarification ? 'review'
     : queueActive || chat.phase || backgroundChats || characterAdopting || styleAdopting || styleTools.active ? 'working' : 'idle';
+  const pageActivity = useMemo(() => {
+    const states = new Map<string, StudioPageActivity>();
+    const add = (pageId: string, status: StudioPageActivity) => {
+      const previous = states.get(pageId);
+      if (!previous || pageActivityPriority[status] >= pageActivityPriority[previous]) states.set(pageId, status);
+    };
+    for (const job of queue.jobs) {
+      if (job.language !== context.language) continue;
+      const status = illustrationActivity(job);
+      if (status) add(job.page.id, status);
+    }
+    const showResponse = (turn?: StudioTurn) => {
+      if (turn?.status !== 'pending' || turn.language !== context.language) return;
+      const id = studioTargetPageId(turn.intent.target);
+      if (id) add(id, 'responding');
+    };
+    showResponse(bookChat.turns[bookChat.turns.length - 1]);
+    for (const { turns } of pageChats.values()) showResponse(turns[turns.length - 1]);
+    return states;
+  }, [bookChat.turns, context.language, pageChats, queue.jobs]);
   const pendingIllustration = queue.jobs.some(job => (!pageScope || job.page.id === pageScope)
     && ['queued', 'drawing', 'applying', 'review'].includes(job.status));
   const canNewConversation = Boolean(!loadingPageChat && chat.archive && (chat.archive.summary || chat.archive.loadError) && !chat.archive.busy
@@ -293,6 +327,12 @@ function StudioSession(props: StudioSessionProps) {
   }));
 
   useEffect(() => { onActivityChange(activity); }, [activity, onActivityChange]);
+  useEffect(() => {
+    const previous = publishedPageActivity.current;
+    if (previous.size === pageActivity.size && [...pageActivity].every(([id, status]) => previous.get(id) === status)) return;
+    publishedPageActivity.current = pageActivity;
+    onPageActivityChange(pageActivity);
+  }, [onPageActivityChange, pageActivity]);
 
   useLayoutEffect(() => {
     if (activeScope.current === scopeKey) return;

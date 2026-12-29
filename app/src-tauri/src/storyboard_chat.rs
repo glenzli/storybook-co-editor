@@ -53,7 +53,7 @@ use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_THREADS: usize = 8;
+const MAX_IDLE_THREADS: usize = 8;
 const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CHAT_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_HISTORY: usize = 32;
@@ -752,26 +752,16 @@ impl StoryboardChats {
                 return Err("STORYBOARD_REQUEST_BUSY".to_string());
             }
             threads.remove(index).ok_or("STORYBOARD_THREAD_EXPIRED")?
-        } else {
-            let thread = if let Some(id) = thread_id {
-                // An explicit ID missing from memory must name an existing, scoped
-                // durable conversation. The old thread-less API remains ephemeral.
-                if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
-                    return Err("STORYBOARD_THREAD_EXPIRED".into());
-                }
-                let archive = restore(&id)?.ok_or("STORYBOARD_THREAD_EXPIRED")?;
-                ChatThread::new(id, Some(archive))?
-            } else {
-                ChatThread::new(Uuid::new_v4().to_string(), None)?
-            };
-            if threads.len() == MAX_THREADS {
-                let index = threads
-                    .iter()
-                    .position(|thread| thread.active_turn.is_none())
-                    .ok_or("STORYBOARD_REQUEST_BUSY")?;
-                threads.remove(index);
+        } else if let Some(id) = thread_id {
+            // An explicit ID missing from memory must name an existing, scoped
+            // durable conversation. The old thread-less API remains ephemeral.
+            if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
+                return Err("STORYBOARD_THREAD_EXPIRED".into());
             }
-            thread
+            let archive = restore(&id)?.ok_or("STORYBOARD_THREAD_EXPIRED")?;
+            ChatThread::new(id, Some(archive))?
+        } else {
+            ChatThread::new(Uuid::new_v4().to_string(), None)?
         };
         let (closed_sender, closed_receiver) = oneshot::channel();
         let turn_id = Uuid::new_v4();
@@ -906,16 +896,31 @@ impl Drop for ChatTurn<'_> {
             if conversations.workspace_id != self.workspace_id {
                 return;
             }
-            if let Some(index) = conversations.threads.iter().position(|thread| {
+            let threads = &mut conversations.threads;
+            let index = threads.iter().position(|thread| {
                 thread.id == self.thread_id && thread.active_turn == Some(self.turn_id)
-            }) {
-                if conversations.threads[index].history.is_empty() {
-                    conversations.threads.remove(index);
-                } else {
-                    conversations.threads[index].active_turn = None;
-                    conversations.threads[index].closed = None;
-                }
+            });
+            let Some(mut thread) = index.and_then(|index| threads.remove(index)) else {
+                return;
+            };
+            if thread.history.is_empty() {
+                return;
             }
+            thread.active_turn = None;
+            thread.closed = None;
+            threads.push_back(thread);
+            // Only finished conversations use idle cache slots. A slow turn keeps its session.
+            let mut idle = threads
+                .iter()
+                .filter(|thread| thread.active_turn.is_none())
+                .count();
+            threads.retain(|thread| {
+                if idle <= MAX_IDLE_THREADS || thread.active_turn.is_some() {
+                    return true;
+                }
+                idle -= 1;
+                false
+            });
         }
     }
 }
@@ -3363,7 +3368,7 @@ fn chat_project_state(
         return Err("PROJECT_CHANGED".to_string());
     }
     if snapshot.state.last_modified != revision {
-        return Err("STALE_PROJECT_STATE".to_string());
+        return Err("STUDIO_CHAT_SNAPSHOT_MOVED".to_string());
     }
     Ok(snapshot.state)
 }
@@ -3645,18 +3650,12 @@ impl EditorToolTurn<'_> {
     }
 
     fn verify_live(&self) -> Result<(), String> {
-        if self.page_scope.is_some() {
-            // Page sessions stage edits against their captured snapshot. The editor checks the
-            // affected page before applying them to the latest revision of the same book.
-            return require_workspace(&self.app.state::<ProjectManager>(), self.workspace_id()?);
-        }
-        chat_project_state(self.app, self.workspace_id()?, self.revision()?).map(|_| ())
+        // These tools read a captured context and stage plans. The editor checks
+        // the live book or target page before applying a staged result.
+        require_workspace(&self.app.state::<ProjectManager>(), self.workspace_id()?)
     }
 
     fn image_read_revision(&self) -> Result<String, String> {
-        if self.page_scope.is_none() {
-            return Ok(self.revision()?.to_owned());
-        }
         // An unrelated page may already have committed. Read image files from the
         // active revision in this same workspace, while keeping the edit's original basis.
         let snapshot = active_project_from_app(self.app)?;
@@ -3921,12 +3920,7 @@ impl EditorToolTurn<'_> {
         if let Some(page_id) = self.page_scope {
             require_page_chat_result(&result, page_id)?;
         }
-        verify_style_sources(
-            &result,
-            self.workspace,
-            &self.image_read_revision()?,
-            self.language()?,
-        )?;
+        verify_style_sources(&result, self.workspace, self.revision()?, self.language()?)?;
         for action in &result.actions {
             if let Some(candidate_id) = action["candidateId"].as_str() {
                 let page_id = action["pageId"].as_str().ok_or(INVALID_RESPONSE)?;
@@ -4039,14 +4033,18 @@ impl EditorToolTurn<'_> {
             }
             EditorToolCall::Plan(plan) => self.stage(plan),
             EditorToolCall::Style(operation) => {
-                if self.page_scope.is_some() && !crate::editor_tools::is_read_tool(&call.name) {
+                let reads_only = crate::editor_tools::is_read_tool(&call.name);
+                if self.page_scope.is_some() && !reads_only {
                     return Err("STORYBOARD_PAGE_CONVERSATION_SCOPE".into());
                 }
-                if self.question_requested && !crate::editor_tools::is_read_tool(&call.name) {
+                if self.question_requested && !reads_only {
                     return Err(invalid_operation("AWAITING_USER_CLARIFICATION"));
                 }
                 // Fitting and library saves are independent native operations. Adoption
                 // is staged with the same post-turn CAS as other project mutations.
+                if !reads_only {
+                    chat_project_state(self.app, self.workspace_id()?, self.revision()?)?;
+                }
                 let outcome = execute_style_tool(
                     self.app,
                     StyleToolContext {
@@ -4074,6 +4072,9 @@ impl EditorToolTurn<'_> {
 
 fn require_page_chat_result(result: &ChatReply, page_id: &str) -> Result<(), String> {
     let actions_on_page = result.actions.iter().all(|action| {
+        if action["type"] == "editScenes" {
+            return matches!(action_target(action), Some(StoryboardChatTarget::Page { id }) if id == page_id);
+        }
         matches!(
             action["type"].as_str(),
             Some("edit" | "illustrate" | "layout" | "regions" | "select")
@@ -4458,11 +4459,10 @@ pub async fn storyboard_chat(
         _ = &mut closed => return Err("CODEX_REQUEST_CANCELLED".to_string()),
         finished = job => finished?,
     };
+    require_workspace(&manager, &workspace_id)?;
     if let Some(page_id) = page_scope.as_deref() {
-        require_workspace(&manager, &workspace_id)?;
         require_page_chat_result(&result, page_id)?;
     } else {
-        chat_project_state(&app, &workspace_id, &revision)?;
         verify_style_sources(&result, &workspace, &revision, &language)?;
     }
     history.record_completed(
@@ -4494,6 +4494,23 @@ mod tests {
         assert!(require_page_chat_result(&reply, "page-1").is_ok());
         assert!(require_page_chat_result(&reply, "page-2").is_err());
         reply.actions[0]["typographyScope"] = json!("bodyDefault");
+        assert!(require_page_chat_result(&reply, "page-1").is_err());
+    }
+
+    #[test]
+    fn accepts_only_the_target_pages_scene_edit_in_a_page_conversation() {
+        let mut reply = ChatReply {
+            actions: vec![json!({
+                "type":"editScenes", "edits":[{"pageId":"page-1", "scene":"By the river."}]
+            })],
+            ..ChatReply::default()
+        };
+        assert!(require_page_chat_result(&reply, "page-1").is_ok());
+        assert!(require_page_chat_result(&reply, "page-2").is_err());
+        reply.actions[0]["edits"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"pageId":"page-2", "scene":"On a bridge."}));
         assert!(require_page_chat_result(&reply, "page-1").is_err());
     }
 
@@ -7165,6 +7182,41 @@ mod tests {
     }
 
     #[test]
+    fn active_conversations_can_exceed_the_idle_cache_size() {
+        let chats = StoryboardChats::default();
+        let mut turns: Vec<_> = (0..MAX_IDLE_THREADS + 4)
+            .map(|_| chats.begin("book", None).unwrap())
+            .collect();
+        let slow = turns.remove(0);
+        let answer = ChatReply {
+            reply: "Done".into(),
+            ..Default::default()
+        };
+        for turn in turns {
+            turn.record("Draw this page".into(), &answer, "revision-1", &[])
+                .unwrap();
+        }
+        {
+            let conversations = chats.0.lock().unwrap();
+            assert_eq!(conversations.threads.len(), MAX_IDLE_THREADS + 1);
+            assert!(conversations.threads.iter().any(|thread| {
+                thread.id == slow.thread_id && thread.active_turn == Some(slow.turn_id)
+            }));
+        }
+        slow.record("Finish this page".into(), &answer, "revision-1", &[])
+            .unwrap();
+        let slow_id = slow.thread_id.clone();
+        drop(slow);
+        let conversations = chats.0.lock().unwrap();
+        assert_eq!(conversations.threads.len(), MAX_IDLE_THREADS);
+        assert!(conversations
+            .threads
+            .iter()
+            .all(|thread| thread.active_turn.is_none()));
+        assert_eq!(conversations.threads.back().unwrap().id, slow_id);
+    }
+
+    #[test]
     fn durable_conversation_reopens_across_providers_and_eviction_with_original_receipts() {
         let chats = StoryboardChats::default();
         let id = Uuid::new_v4().to_string();
@@ -7267,7 +7319,7 @@ mod tests {
             .unwrap();
         drop(second);
         assert_eq!(restores.get(), 2);
-        for index in 0..MAX_THREADS {
+        for index in 0..MAX_IDLE_THREADS {
             let ephemeral = chats.begin("book", None).unwrap();
             ephemeral
                 .record(format!("Other thread {index}"), &answer, "revision-2", &[])

@@ -204,7 +204,7 @@ describe('working illustration order', () => {
     const region: StudioImageRegionContext = { kind: 'image', id: 'image-2', name: 'Frame', fit: 'contain',
       rect: { x: 0, y: 0, width: .5, height: 1 }, scene: page.scene, hasImage: true, source: 'approved.png' };
     const job: IllustrationJob = { id: 'active', page, region, workspaceId, language: 'en-US', status: 'drawing', instructions: 'Feedback',
-      variant: 1, continuity: { maxAttempts: 2, revision: 'revision' }, autoProgress: { phase: 'reviewing', attempt: 1 } };
+      variant: 1, continuity: { maxAttempts: 2 }, autoProgress: { phase: 'reviewing', attempt: 1 } };
     const markup = renderToStaticMarkup(<PageIllustrations page={page} region={region} assets={assets} artwork={region.source} jobs={[job]}
       queue={emptyQueue} ready busy focusFeedback={vi.fn()} draw={vi.fn()}
       sceneDraftControl={{ draft, setDraft: vi.fn() }} />);
@@ -276,7 +276,7 @@ describe('rendered illustration attempts', () => {
   it.each(['en-US', 'zh-CN'] as const)('labels held plans and split candidates accurately in %s', lang => {
     language.selected = lang;
     const studio = (lang === 'en-US' ? enUS : zhCN).studio;
-    const run: IllustrationJob = { ...job, restyle: undefined, continuity: { maxAttempts: 4, revision: 'revision' },
+    const run: IllustrationJob = { ...job, restyle: undefined, continuity: { maxAttempts: 4 },
       explicitUserInstructions: 'Redraw the winding path.',
       autoProgress: { phase: 'finished', attempt: 0, reason: 'blocked', checklist: [requirement], editScope: 'hold', attempts: [] } };
     const held = renderToStaticMarkup(<AutoRefinementFeedback job={run} />);
