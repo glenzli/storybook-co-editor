@@ -361,24 +361,31 @@ pub(crate) fn style_page_sources(
     language: &str,
     page_ids: &[String],
 ) -> Result<Vec<String>, String> {
-    resolve_page_sources(workspace, expected_last_modified, language, page_ids, true)
+    if !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("STORYBOARD_REFERENCE_INVALID".into());
+    }
+    let state = project_storage::load_state(workspace)?;
+    if state.last_modified != expected_last_modified {
+        return Err("STALE_PROJECT_STATE".into());
+    }
+    resolve_page_sources(workspace, &state, language, page_ids, true)
 }
 
 /// Resolve original artwork selected by the model for visual inspection, including front matter.
 pub(crate) fn chat_page_sources(
     workspace: &Path,
-    expected_last_modified: &str,
+    state: &ProjectState,
     language: &str,
     page_ids: &[String],
 ) -> Result<Vec<String>, String> {
-    resolve_page_sources(workspace, expected_last_modified, language, page_ids, false)
+    resolve_page_sources(workspace, state, language, page_ids, false)
 }
 
-/// Resolve one independent original artwork from the actual synchronized page
+/// Resolve one independent original artwork from the captured page
 /// composition. A caller cannot select a filename outside the requested region.
 pub(crate) fn chat_region_source(
     workspace: &Path,
-    expected_last_modified: &str,
+    state: &ProjectState,
     language: &str,
     page_id: &str,
     region_id: &str,
@@ -388,10 +395,6 @@ pub(crate) fn chat_region_source(
         || !fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir())
     {
         return Err("STORYBOARD_REFERENCE_INVALID".into());
-    }
-    let state = project_storage::load_state(workspace)?;
-    if state.last_modified != expected_last_modified {
-        return Err("STALE_PROJECT_STATE".into());
     }
     state.story_script(Some(language))?;
     let region = state
@@ -417,7 +420,7 @@ pub(crate) fn chat_region_source(
 
 fn resolve_page_sources(
     workspace: &Path,
-    expected_last_modified: &str,
+    state: &ProjectState,
     language: &str,
     page_ids: &[String],
     body_only: bool,
@@ -431,10 +434,6 @@ fn resolve_page_sources(
     {
         return Err("STORYBOARD_REFERENCE_INVALID".to_string());
     }
-    let state = project_storage::load_state(workspace)?;
-    if state.last_modified != expected_last_modified {
-        return Err("STALE_PROJECT_STATE".to_string());
-    }
     if page_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -443,7 +442,7 @@ fn resolve_page_sources(
         .map_err(|_| "STORYBOARD_REFERENCE_INVALID")?;
     let has_title = has_story_title(script);
     let first_body = 1 + usize::from(has_title);
-    let stored_ids = project_page_ids(&state);
+    let stored_ids = project_page_ids(state);
     page_ids
         .iter()
         .map(|id| {
@@ -836,7 +835,7 @@ mod tests {
 
         let inspected = ["cover", "title", "body", "print"].map(str::to_owned);
         assert_eq!(
-            chat_page_sources(workspace, "revision-1", "zh-CN", &inspected).unwrap(),
+            chat_page_sources(workspace, &state, "zh-CN", &inspected).unwrap(),
             ["cover.png", "title.png", "body.png", "print.png"].map(str::to_owned)
         );
         assert_eq!(
@@ -852,12 +851,10 @@ mod tests {
         }
         for rejected in ["missing", "../body.png"] {
             assert!(
-                chat_page_sources(workspace, "revision-1", "zh-CN", &[rejected.to_string()])
-                    .is_err()
+                chat_page_sources(workspace, &state, "zh-CN", &[rejected.to_string()]).is_err()
             );
         }
-        assert!(chat_page_sources(workspace, "stale", "zh-CN", &inspected).is_err());
-        assert!(chat_page_sources(workspace, "revision-1", "fr-FR", &inspected).is_err());
+        assert!(chat_page_sources(workspace, &state, "fr-FR", &inspected).is_err());
     }
 
     #[test]
@@ -902,7 +899,7 @@ mod tests {
 
         let ids = ["legacy-1", "legacy-2", "legacy-3"].map(str::to_owned);
         assert_eq!(
-            chat_page_sources(workspace, "revision-legacy", "zh-CN", &ids).unwrap(),
+            chat_page_sources(workspace, &state, "zh-CN", &ids).unwrap(),
             ["cover.png", "title.png", "body.png"].map(str::to_owned)
         );
         assert_eq!(
@@ -911,13 +908,7 @@ mod tests {
         );
         assert!(style_page_sources(workspace, "revision-legacy", "zh-CN", &ids[..2]).is_err());
         for invalid in ["legacy-0", "legacy-4", "legacy-5"] {
-            assert!(chat_page_sources(
-                workspace,
-                "revision-legacy",
-                "zh-CN",
-                &[invalid.to_string()]
-            )
-            .is_err());
+            assert!(chat_page_sources(workspace, &state, "zh-CN", &[invalid.to_string()]).is_err());
         }
         assert!(
             project_storage::load_state(workspace)
@@ -938,7 +929,7 @@ mod tests {
         );
         project_storage::save_state(workspace, &state).unwrap();
         assert_eq!(
-            chat_page_sources(workspace, "revision-no-title", "zh-CN", &ids).unwrap(),
+            chat_page_sources(workspace, &state, "zh-CN", &ids).unwrap(),
             ["cover.png", "title.png", "body.png"].map(str::to_owned)
         );
         assert_eq!(
@@ -950,6 +941,7 @@ mod tests {
         // An actual blank back cover is readable as original artwork once an
         // image is adopted, with its legacy ID and electronic exclusion intact.
         assert!(state.is_back_cover(4));
+        let before_back_cover = state.clone();
         assert_eq!(project_page_ids(&state)[4], "legacy-5");
         fs::write(workspace.join("back.png"), &art.bytes).unwrap();
         state.visible_images[4] = "back.png".to_owned();
@@ -957,21 +949,15 @@ mod tests {
         project_storage::save_state(workspace, &state).unwrap();
         let back_cover = ["legacy-5".to_owned()];
         assert_eq!(
-            chat_page_sources(workspace, "revision-back-cover", "zh-CN", &back_cover).unwrap(),
+            chat_page_sources(workspace, &state, "zh-CN", &back_cover).unwrap(),
             ["back.png"]
         );
         assert_eq!(
             style_page_sources(workspace, "revision-back-cover", "zh-CN", &back_cover).unwrap(),
             ["back.png"]
         );
-        assert!(chat_page_sources(workspace, "revision-no-title", "zh-CN", &back_cover).is_err());
-        assert!(chat_page_sources(
-            workspace,
-            "revision-back-cover",
-            "zh-CN",
-            &["legacy-4".to_owned()]
-        )
-        .is_err());
+        assert!(chat_page_sources(workspace, &before_back_cover, "zh-CN", &back_cover).is_err());
+        assert!(chat_page_sources(workspace, &state, "zh-CN", &["legacy-4".to_owned()]).is_err());
         let persisted = project_storage::load_state(workspace).unwrap();
         assert!(persisted.is_back_cover(4));
         assert!(persisted.page_settings["4"].print_only);
@@ -1030,7 +1016,7 @@ mod tests {
         project_storage::save_state(workspace, &state).unwrap();
         let requested = ["legacy-2-1", "legacy-4-1", "reserved"].map(str::to_owned);
         assert_eq!(
-            chat_page_sources(workspace, "normalized-revision", "zh-CN", &requested).unwrap(),
+            chat_page_sources(workspace, &state, "zh-CN", &requested).unwrap(),
             ["body.png", "other.png", "last.png"].map(str::to_owned)
         );
         for rejected in [
@@ -1040,13 +1026,9 @@ mod tests {
             "draft-x",
             "legacy-4",
         ] {
-            assert!(chat_page_sources(
-                workspace,
-                "normalized-revision",
-                "zh-CN",
-                &[rejected.to_string()]
-            )
-            .is_err());
+            assert!(
+                chat_page_sources(workspace, &state, "zh-CN", &[rejected.to_string()]).is_err()
+            );
         }
     }
 

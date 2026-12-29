@@ -507,18 +507,25 @@ async function withPreparedArtwork<Editor extends IllustrationEditor, T>(getProp
   run: (live: Editor, fresh: IllustrationSnapshot) => T | Promise<T>,
   revision: 'exact' | 'latest' = 'exact',
 ): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
+  // Another target may keep advancing the revision while this one remains valid.
+  let rejectedRevision: string | undefined;
+  for (;;) {
     const live = getProps();
     const before = readTarget(live);
+    let attemptedRevision = before.context.lastModified;
     try {
-      const expected = revision === 'exact' ? before.context.lastModified : undefined;
+      const expected = revision === 'exact' ? attemptedRevision : undefined;
       await live.prepareGeneration?.(before.context.workspaceId, expected);
       const current = getProps();
       const fresh = readTarget(current);
       if (expected !== undefined && expected !== fresh.context.lastModified) throw new Error('STALE_PROJECT_STATE');
+      attemptedRevision = fresh.context.lastModified;
       return await run(current, fresh);
     } catch (error) {
-      if (attempt >= 2 || (error instanceof Error ? error.message : error) !== 'STALE_PROJECT_STATE') throw error;
+      if ((error instanceof Error ? error.message : error) !== 'STALE_PROJECT_STATE') throw error;
+      // Synchronization can discover a newer revision while rejecting the one it was asked to publish.
+      if (rejectedRevision === attemptedRevision && readTarget(getProps()).context.lastModified === attemptedRevision) throw error;
+      rejectedRevision = attemptedRevision;
     }
   }
 }

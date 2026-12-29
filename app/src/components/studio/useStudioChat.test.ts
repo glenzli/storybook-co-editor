@@ -299,22 +299,58 @@ describe('Persistent Studio conversation entry points', () => {
     } else expect(enqueue).not.toHaveBeenCalled();
   });
 
-  it('resends a rejected native admission after an unrelated page saves', async () => {
-    const { chat, pageId, otherPageId, apply, getProps } = setup(true);
+  it.each(['at admission', 'during synchronization'] as const)('resends rejected native admissions when parallel saves arrive %s', async arrival => {
+    const { chat, pageId, otherPageId, apply, getProps, prepareGeneration } = setup(true);
     const { context } = getProps();
-    const before = context().lastModified;
-    transport.invoke.mockImplementationOnce(() => {
-      apply([{ type: 'edit', pageId: otherPageId, text: 'A parallel edit.' }], context().lastModified);
-      return Promise.reject('STUDIO_CHAT_SNAPSHOT_MOVED');
-    }).mockResolvedValueOnce({ threadId: 'thread-1', reply: 'Updated both pages independently.',
+    const revisions = [context().lastModified];
+    let pendingSave: (() => void) | undefined;
+    prepareGeneration.mockImplementation(async workspaceId => {
+      if (!pendingSave) return { workspaceId };
+      pendingSave();
+      pendingSave = undefined;
+      throw new Error('STALE_PROJECT_STATE');
+    });
+    for (let edit = 1; edit <= 4; edit++) {
+      transport.invoke.mockImplementationOnce(() => {
+        const save = () => {
+          apply([{ type: 'edit', pageId: otherPageId, text: `Parallel edit ${edit}.` }], context().lastModified);
+          revisions.push(context().lastModified);
+        };
+        if (arrival === 'during synchronization') pendingSave = save;
+        else save();
+        return Promise.reject('STUDIO_CHAT_SNAPSHOT_MOVED');
+      });
+    }
+    transport.invoke.mockResolvedValueOnce({ threadId: 'thread-1', reply: 'Updated both pages independently.',
       actions: [{ type: 'edit', pageId, text: 'The requested edit.' }] });
     await chat.send({ message: 'Change this caption.' });
-    const [first, second] = transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat').map(([, request]) => request);
-    expect(first.context.lastModified).toBe(before);
-    expect(second.context.lastModified).not.toBe(before);
-    expect(second.requestId).toBe(first.requestId);
+    const requests = transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat').map(([, request]) => request);
+    expect(requests.map(request => request.context.lastModified)).toEqual(revisions);
+    expect(new Set(revisions).size).toBe(5);
+    expect(new Set(requests.map(request => request.requestId)).size).toBe(1);
     expect(context().pages.find(page => page.id === pageId)?.text).toBe('The requested edit.');
-    expect(context().pages.find(page => page.id === otherPageId)?.text).toBe('A parallel edit.');
+    expect(context().pages.find(page => page.id === otherPageId)?.text).toBe('Parallel edit 4.');
+  });
+
+  it.each([['STUDIO_CHAT_SNAPSHOT_MOVED', 2], ['STALE_PROJECT_STATE', 1]])(
+    'bounds conversation retries for %s with no new admission basis', async (error, expectedAttempts) => {
+      const { chat } = setup(true);
+      transport.invoke.mockRejectedValue(error);
+      await chat.send({ message: 'Change this caption.' });
+      expect(transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat')).toHaveLength(expectedAttempts);
+    },
+  );
+
+  it('does not resend an unadmitted conversation if the requested page changed', async () => {
+    const { chat, pageId, apply, getProps } = setup(true);
+    const { context } = getProps();
+    transport.invoke.mockImplementationOnce(() => {
+      apply([{ type: 'edit', pageId, text: 'A newer caption.' }], context().lastModified);
+      return Promise.reject('STUDIO_CHAT_SNAPSHOT_MOVED');
+    });
+    await chat.send({ message: 'Change this caption.' });
+    expect(transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat')).toHaveLength(1);
+    expect(context().pages.find(page => page.id === pageId)?.text).toBe('A newer caption.');
   });
 
   it('loads the active history, saves before native calls, continues across models, creates a second conversation and isolates books', async () => {

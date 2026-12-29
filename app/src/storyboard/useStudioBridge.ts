@@ -10,7 +10,7 @@ import { getStoryboard, isStoryboardReferenceFilename, MAX_STORY_CHARACTERS } fr
 import { isStudioCharacterBox, parseLocalStudioActions, requireStudioLanguage,
   type StudioCharacterBox, type StudioCharacterCropSource, type StudioDockProps, type StudioToolRegistration, type StudioToolRequest } from './contract';
 import { applyStudioBatch } from './operations';
-import { buildStudioContext, previewWorkspacePage, renderCharacterReferenceCrops } from './preview';
+import { buildStudioContext, previewWorkspacePage, renderCharacterReferenceCrops, sameWorkspacePagePreview } from './preview';
 
 const CHARACTER_REFERENCE_DEADLINE_MS = 7_000;
 
@@ -47,11 +47,24 @@ function requireOpenProject(host: BridgeHost, workspaceId?: string, revision?: s
   }
   if (revision !== undefined && snapshot.state.last_modified !== revision) throw new Error('STALE_PROJECT_STATE');
   if (!getProjectLanguageTags(snapshot.state).includes(host.language)) throw new Error('STUDIO_LANGUAGE_CHANGED');
-  return { snapshot, language: host.language };
+  return { snapshot, language: host.language, host };
 }
 
 function requireLiveRequest(request: EditorRequest) {
   if (!Number.isFinite(request.expiresAt) || Date.now() >= request.expiresAt) throw new Error('STUDIO_REQUEST_EXPIRED');
+}
+
+async function readLivePagePreview(getHost: () => BridgeHost, { snapshot, language, host }: ReturnType<typeof requireOpenProject>,
+  { pageId, signal, revision }: { pageId?: string; signal?: AbortSignal; revision?: string }) {
+  const id = pageId ?? host.getSelectedPageId(snapshot.state);
+  if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
+  const result = await previewWorkspacePage(snapshot, language, id, host.assets.image, signal);
+  signal?.throwIfAborted();
+  const live = requireOpenProject(getHost(), snapshot.workspace_id, revision);
+  requireStudioLanguage(language, live.language);
+  if (live.snapshot.state.last_modified !== snapshot.state.last_modified
+    && !sameWorkspacePagePreview(snapshot, live.snapshot, language, id)) throw new Error('STALE_PROJECT_STATE');
+  return result;
 }
 
 async function importCharacterReference(workspaceId: string, dataUrl: string, signal: AbortSignal) {
@@ -186,21 +199,17 @@ export function bindStudioEditorRequests(getHost: () => BridgeHost, getTools: ()
         const tools = getTools();
         return { ...context, ...(tools?.workspaceId === snapshot.workspace_id && { pendingCandidates: tools.pendingCandidates() }) };
       }
-      if (typeof request.expectedLastModified !== 'string' || !request.expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
       requireStudioLanguage(request.language, language);
       if (request.kind === 'preview') {
-        const id = request.pageId ?? current.getSelectedPageId(snapshot.state);
-        if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
+        if (request.expectedLastModified === undefined && !request.pageId) throw new Error('STUDIO_REVISION_REQUIRED');
         return withDeadline(request, async signal => {
-          const dataUrl = await previewWorkspacePage(snapshot, language, id, current.assets.image, signal);
-          signal.throwIfAborted();
+          const dataUrl = await readLivePagePreview(getHost, initial, { pageId: request.pageId, signal, revision: request.expectedLastModified });
           requireLiveRequest(request);
-          const live = requireOpenProject(getHost(), request.workspaceId, request.expectedLastModified);
-          requireStudioLanguage(language, live.language);
           return { dataUrl };
         });
       }
       if (request.kind === 'studio_tool') {
+        if (typeof request.expectedLastModified !== 'string' || !request.expectedLastModified) throw new Error('STUDIO_REVISION_REQUIRED');
         const tools = getTools();
         if (tools?.workspaceId !== request.workspaceId) throw new Error('STUDIO_TOOL_UNAVAILABLE');
         const toolRequest: StudioToolRequest = { requestId: request.requestId, workspaceId: request.workspaceId,
@@ -243,14 +252,8 @@ export function useStudioBridge(host: BridgeHost) {
   }, [host.workspaceId]);
 
   const preview = useCallback<StudioDockProps['preview']>(async (pageId, signal) => {
-    const current = latest.current;
-    const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined);
-    const id = pageId ?? current.getSelectedPageId(snapshot.state);
-    if (!id) throw new Error('STUDIO_NO_PAGE_SELECTED');
-    const result = await previewWorkspacePage(snapshot, language, id, current.assets.image, signal);
-    const live = requireOpenProject(latest.current, snapshot.workspace_id, snapshot.state.last_modified);
-    if (live.language !== language) throw new Error('STALE_PROJECT_STATE');
-    return result;
+    const initial = requireOpenProject(latest.current, host.workspaceId ?? undefined);
+    return readLivePagePreview(() => latest.current, initial, { pageId, signal });
   }, [host.workspaceId]);
 
   const extractCharacterReferences = useCallback<StudioDockProps['extractCharacterReferences']>(

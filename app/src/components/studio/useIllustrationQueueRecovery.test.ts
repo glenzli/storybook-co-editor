@@ -419,17 +419,41 @@ describe('illustration locks and exact request evidence', () => {
 });
 
 describe('illustration queue recovery from a changed current page', () => {
-  it('retries stale admission without invalidating the drawing because another page saved', async () => {
-    const { render, pageId, otherPageId, context, apply } = setup(false);
-    const originalRevision = context().lastModified;
-    transport.invoke.mockImplementationOnce(() => {
-      apply([{ type: 'edit', pageId: otherPageId, text: 'A parallel caption edit.' }], context().lastModified);
-      return Promise.reject('STALE_PROJECT_STATE');
-    }).mockResolvedValueOnce({ filename: candidateA });
+  it.each(['at admission', 'during synchronization'] as const)('keeps retrying stale admission when parallel saves arrive %s', async arrival => {
+    const { render, pageId, otherPageId, context, apply, prepareGeneration } = setup(false);
+    const revisions = [context().lastModified];
+    let pendingSave: (() => void) | undefined;
+    prepareGeneration.mockImplementation(async workspaceId => {
+      if (!pendingSave) return { workspaceId };
+      pendingSave();
+      pendingSave = undefined;
+      throw new Error('STALE_PROJECT_STATE');
+    });
+    for (let edit = 1; edit <= 4; edit++) {
+      transport.invoke.mockImplementationOnce(() => {
+        const save = () => {
+          apply([{ type: 'artwork', pageId: otherPageId, filename: `parallel-${edit}.png` }], context().lastModified);
+          revisions.push(context().lastModified);
+        };
+        if (arrival === 'during synchronization') pendingSave = save;
+        else save();
+        return Promise.reject('STALE_PROJECT_STATE');
+      });
+    }
+    transport.invoke.mockResolvedValueOnce({ filename: candidateA });
     expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the scene.', review: true }], selection)).toBe(1);
-    const ready = await waitForJob(render, queue => queue.jobs[0]?.status === 'review');
-    expect(ready.jobs[0].candidate).toBe(candidateA);
-    expect(transport.invoke.mock.calls.map(([, request]) => request.expectedLastModified)).toEqual([originalRevision, context().lastModified]);
+    const result = await waitForJob(render, queue => ['review', 'failed'].includes(queue.jobs[0]?.status));
+    expect(result.jobs[0]).toMatchObject({ status: 'review', page: { id: pageId }, candidate: candidateA });
+    expect(transport.invoke.mock.calls.map(([, request]) => request.expectedLastModified)).toEqual(revisions);
+    expect(new Set(revisions).size).toBe(5);
+  });
+
+  it('stops retrying artwork admission when the revision stalls', async () => {
+    const { render, pageId } = setup(false);
+    transport.invoke.mockRejectedValue('STALE_PROJECT_STATE');
+    expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the scene.', review: true }], selection)).toBe(1);
+    await waitForJob(render, queue => queue.jobs[0]?.status === 'failed');
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
   });
 
   it('continues verifying a second frame after the first frame is adopted', async () => {

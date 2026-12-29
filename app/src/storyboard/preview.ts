@@ -1,4 +1,5 @@
 import { resolveProjectLanguageState } from '../project/languages';
+import { sameProjectValue } from '../project/history';
 import type { ProjectInfo } from '../project/model';
 import type { WorkspaceImageResolver } from '../project/instance';
 import { isBackCoverPage, isPagePrintOnly, isPageTextHidden } from '../project/pageSettings';
@@ -98,9 +99,20 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
 function workspaceStoryPage(snapshot: ProjectInfo, language: string, pageId: string, resolveImageSource: WorkspaceImageResolver) {
   const state = resolveProjectLanguageState(snapshot.state, language);
   const index = getStoryboard(state).page_ids.indexOf(pageId);
-  if (index === -1) throw new Error(`STUDIO_PAGE_MISSING: ${pageId}`);
+  if (index === -1) return undefined;
   const pages = buildStoryPages(state, state.visible_images.map(resolveImageSource), resolveImageSource);
   return { state, page: pages[index] };
+}
+
+export function sameWorkspacePagePreview(before: ProjectInfo, after: ProjectInfo, language: string, pageId: string): boolean {
+  const renderedContent = (snapshot: ProjectInfo) => {
+    const result = workspaceStoryPage(snapshot, language, pageId, filename => filename);
+    if (!result) return undefined;
+    const { width, height, image, imageLayers, backgroundColor, textLayers } = result.page;
+    return { width, height, image, imageLayers, backgroundColor, textLayers };
+  };
+  const original = renderedContent(before);
+  return original !== undefined && sameProjectValue(original, renderedContent(after));
 }
 
 function releaseCanvas(canvas: HTMLCanvasElement) {
@@ -111,7 +123,9 @@ function releaseCanvas(canvas: HTMLCanvasElement) {
 export async function previewWorkspacePage(snapshot: ProjectInfo, language: string, pageId: string,
   resolveImageSource: WorkspaceImageResolver, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
-  const { state, page } = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
+  const result = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
+  if (!result) throw new Error(`STUDIO_PAGE_MISSING: ${pageId}`);
+  const { state, page } = result;
   try {
     await waitForProjectFonts(state);
     signal?.throwIfAborted();
@@ -164,7 +178,9 @@ export async function* renderCharacterReferenceCrops(
   signal?.throwIfAborted();
   let artwork: HTMLCanvasElement | HTMLImageElement | undefined;
   if (boxes.some(box => box !== null)) {
-    const { page } = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
+    const result = workspaceStoryPage(snapshot, language, pageId, resolveImageSource);
+    if (!result) throw new Error(`STUDIO_PAGE_MISSING: ${pageId}`);
+    const { page } = result;
     if (page.image.source.startsWith('blank://')) throw new Error('STUDIO_INVALID_CHARACTER_EXTRACTION');
     try {
       if (cropSource === 'artwork') {

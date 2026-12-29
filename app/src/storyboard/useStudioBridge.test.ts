@@ -299,6 +299,23 @@ describe('Storybook MCP editor event bridge', () => {
     expect((await pending).error).toBe('STUDIO_REQUEST_EXPIRED');
   });
 
+  it.each(['different page', 'previewed page', 'explicit revision'] as const)(
+    'checks changes to %s during a rendered preview', async change => {
+      const { send, original, page, nextPage, commit } = setup();
+      let continuePreview!: () => void;
+      transport.loadFonts.mockImplementationOnce(() => new Promise<void>(resolve => { continuePreview = resolve; }));
+      const pending = send('preview', { language: 'en-US', pageId: page,
+        ...(change === 'explicit revision' && { expectedLastModified: original.last_modified }) });
+      const editedPage = change === 'previewed page' ? page : nextPage;
+      commit(applyStudioBatch(original, 'en-US', [{ type: 'edit', pageId: editedPage, text: 'Saved during preview.' }]).state,
+        { workspaceId, expectedLastModified: original.last_modified });
+      continuePreview?.();
+      const reply = await pending;
+      if (change === 'different page') expect(reply.result).toEqual({ dataUrl: png });
+      else expect(reply.error).toBe('STALE_PROJECT_STATE');
+    },
+  );
+
   it('clears the pending artwork load when an on-demand preview is cancelled', async () => {
     const { page, original } = setup();
     const state = { ...original, visible_images: [...original.visible_images] };

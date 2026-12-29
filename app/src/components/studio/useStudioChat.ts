@@ -932,9 +932,10 @@ export function useStudioChat(
         },
       });
       let rawResult: unknown;
+      let rejectedRevision: string | undefined;
       // Only retry a rejected snapshot before the native turn starts. Late model
       // results still go through the normal page or region conflict checks.
-      for (let attempt = 0; ; attempt++) {
+      for (;;) {
         if (preflightBasis) {
           const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), true, preflightBasis);
           sentContext = { ...fresh.current, selectedPageId, selectedRegionId };
@@ -959,8 +960,13 @@ export function useStudioChat(
             request.sent = false;
           }
           if (active.current !== request) return;
-          if (preflightBasis && attempt < 2 && (rejectedSnapshot || (!request.dispatched && code === 'STALE_PROJECT_STATE'))) continue;
-          throw error;
+          const retryable = rejectedSnapshot || (!request.dispatched && code === 'STALE_PROJECT_STATE');
+          if (!preflightBasis || !retryable) throw error;
+          if (rejectedRevision === sentContext.lastModified) {
+            const currentRevision = getProps().getProjectSnapshot()?.state.last_modified;
+            if (!currentRevision || currentRevision === rejectedRevision) throw error;
+          }
+          rejectedRevision = sentContext.lastModified;
         }
       }
       if (active.current !== request) return;

@@ -3368,23 +3368,21 @@ fn chat_project_state(
         return Err("PROJECT_CHANGED".to_string());
     }
     if snapshot.state.last_modified != revision {
-        return Err("STUDIO_CHAT_SNAPSHOT_MOVED".to_string());
+        return Err("STALE_PROJECT_STATE".to_string());
     }
     Ok(snapshot.state)
 }
 
-async fn prepare_inspected_images(
+pub(crate) async fn prepare_inspected_images(
     workspace: &Path,
-    revision: &str,
+    state: &ProjectState,
     language: &str,
     page_ids: &[String],
 ) -> Result<Vec<Value>, String> {
+    let filenames = chat_page_sources(workspace, state, language, page_ids)?;
     let workspace = workspace.to_owned();
-    let revision = revision.to_owned();
-    let language = language.to_owned();
     let page_ids = page_ids.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
-        let filenames = chat_page_sources(&workspace, &revision, &language, &page_ids)?;
         let mut input = Vec::new();
         // Each original has its own image and label. A contact sheet would make
         // normalized character crop coordinates ambiguous.
@@ -3403,33 +3401,38 @@ async fn prepare_inspected_images(
 
 pub(crate) async fn prepare_inspected_region_image(
     workspace: &Path,
-    revision: &str,
+    state: &ProjectState,
     language: &str,
     page_id: &str,
     region_id: &str,
     candidate: Option<(&str, &str)>,
 ) -> Result<Vec<Value>, String> {
+    let filename = match candidate {
+        Some((_, filename)) => {
+            if !state
+                .page_composition(page_id, Some(language))
+                .is_some_and(|page| {
+                    page.image_regions
+                        .iter()
+                        .any(|region| region.id == region_id)
+                })
+            {
+                return Err("REGION_NOT_FOUND".into());
+            }
+            filename.to_owned()
+        }
+        None => chat_region_source(workspace, state, language, page_id, region_id)?,
+    };
     let workspace = workspace.to_owned();
-    let revision = revision.to_owned();
-    let language = language.to_owned();
     let page_id = page_id.to_owned();
     let region_id = region_id.to_owned();
-    let candidate = candidate.map(|(id, filename)| (id.to_owned(), filename.to_owned()));
+    let candidate_id = candidate.map(|(id, _)| id.to_owned());
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some((candidate_id, filename)) = candidate {
-            let state = project_storage::load_state(&workspace)?;
-            if state.last_modified != revision { return Err("STALE_PROJECT_STATE".into()); }
-            if !state.page_composition(&page_id, Some(&language)).is_some_and(|page| {
-                page.image_regions.iter().any(|region| region.id == region_id)
-            }) { return Err("REGION_NOT_FOUND".into()); }
-            let mut content = prepare_chat_region_image(&workspace, &page_id, &region_id, &filename, true)?;
-            if let Some(label) = content.first_mut() {
-                label["text"] = json!(format!("Unadopted illustration candidate. Page ID: {page_id}. Region ID: {region_id}. Candidate ID: {candidate_id}"));
-            }
-            return Ok(content);
+        let mut content = prepare_chat_region_image(&workspace, &page_id, &region_id, &filename, candidate_id.is_some())?;
+        if let (Some(candidate_id), Some(label)) = (candidate_id, content.first_mut()) {
+            label["text"] = json!(format!("Unadopted illustration candidate. Page ID: {page_id}. Region ID: {region_id}. Candidate ID: {candidate_id}"));
         }
-        let filename = chat_region_source(&workspace, &revision, &language, &page_id, &region_id)?;
-        prepare_chat_region_image(&workspace, &page_id, &region_id, &filename, false)
+        Ok(content)
     }).await.map_err(|_| "STORYBOARD_REFERENCE_INVALID")?
 }
 
@@ -3482,25 +3485,12 @@ async fn prepare_candidate_context(
     .map_err(|_| "STORYBOARD_REFERENCE_INVALID")?
 }
 
-async fn inspect_stored_manuscript(workspace: &Path, revision: &str) -> Result<String, String> {
-    let workspace = workspace.to_owned();
-    let revision = revision.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = project_storage::load_state(&workspace)?;
-        if state.last_modified != revision {
-            return Err("STALE_PROJECT_STATE".to_string());
-        }
-        let source = state
-            .storyboard
-            .map(|board| board.source)
-            .unwrap_or_default();
-        if source.is_empty() || !valid_direction(&source, MAX_SOURCE_UNITS) {
-            return Err(INVALID_RESPONSE.to_string());
-        }
-        Ok(source)
-    })
-    .await
-    .map_err(|_| "CODEX_REQUEST_FAILED")?
+fn stored_manuscript(state: &ProjectState) -> Option<&str> {
+    state
+        .storyboard
+        .as_ref()
+        .map(|board| board.source.as_str())
+        .filter(|source| !source.is_empty() && valid_direction(source, MAX_SOURCE_UNITS))
 }
 
 fn merge_tool_plan(prior: Option<&Value>, next: Value) -> Result<Value, String> {
@@ -3580,8 +3570,7 @@ struct EditorToolTurn<'a> {
     page_scope: Option<&'a str>,
     current_codex_model: Option<(&'a str, Option<&'a str>)>,
     attached_source: Option<&'a str>,
-    stored_source_available: bool,
-    stored_source: Option<String>,
+    stored_source: Option<&'a str>,
     conversation_id: &'a str,
     history: RetainedHistory<'a>,
     previous_execution: Option<&'a Value>,
@@ -3655,33 +3644,16 @@ impl EditorToolTurn<'_> {
         require_workspace(&self.app.state::<ProjectManager>(), self.workspace_id()?)
     }
 
-    fn image_read_revision(&self) -> Result<String, String> {
-        // An unrelated page may already have committed. Read image files from the
-        // active revision in this same workspace, while keeping the edit's original basis.
-        let snapshot = active_project_from_app(self.app)?;
-        if snapshot.workspace_id != self.workspace_id()? {
-            return Err("PROJECT_CHANGED".into());
-        }
-        Ok(snapshot.state.last_modified)
-    }
-
-    async fn read_manuscript(
-        &mut self,
+    fn read_manuscript(
+        &self,
         source: ManuscriptSource,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
-        if matches!(source, ManuscriptSource::Stored)
-            && self.stored_source_available
-            && self.stored_source.is_none()
-        {
-            self.stored_source =
-                Some(inspect_stored_manuscript(self.workspace, self.revision()?).await?);
-        }
         self.verify_live()?;
         let text = match source {
             ManuscriptSource::Attached => self.attached_source,
-            ManuscriptSource::Stored => self.stored_source.as_deref(),
+            ManuscriptSource::Stored => self.stored_source,
         };
         let mut chunk = manuscript_chunk(source, text, offset, limit)?;
         chunk["workspaceId"] = json!(self.workspace_id()?);
@@ -3722,15 +3694,15 @@ impl EditorToolTurn<'_> {
         {
             return Err("PAGE_IMAGE_LIMIT".to_string());
         }
+        self.verify_live()?;
         let mut content = Vec::new();
-        let image_revision = self.image_read_revision()?;
         if rendered {
             for page_id in &page_ids {
                 let preview = live_editor_request(
                     self.app,
                     EditorRequestKind::Preview,
                     Some(self.workspace_id()?),
-                    Some(&image_revision),
+                    None,
                     Some(self.language()?),
                     Some(page_id),
                 )
@@ -3746,7 +3718,7 @@ impl EditorToolTurn<'_> {
         } else {
             content = prepare_inspected_images(
                 self.workspace,
-                &image_revision,
+                self.turn.project.ok_or(INVALID_RESPONSE)?,
                 self.language()?,
                 &page_ids,
             )
@@ -3802,10 +3774,10 @@ impl EditorToolTurn<'_> {
             }
             None
         };
-        let image_revision = self.image_read_revision()?;
+        self.verify_live()?;
         let content = prepare_inspected_region_image(
             self.workspace,
-            &image_revision,
+            self.turn.project.ok_or(INVALID_RESPONSE)?,
             self.language()?,
             &page_id,
             &region_id,
@@ -3983,7 +3955,7 @@ impl EditorToolTurn<'_> {
                 let request = context_request_for_target(request, self.turn.target);
                 let mut context = project_editor_context(self.turn.editor, &request)?;
                 context["canPaginate"] = json!(self.turn.can_paginate);
-                context["storedManuscriptAvailable"] = json!(self.stored_source_available);
+                context["storedManuscriptAvailable"] = json!(self.stored_source.is_some());
                 if let Some(plan) = &self.resolved {
                     let projected =
                         projected_context_pages(&plan.actions, self.turn, &request, &context)?;
@@ -4008,7 +3980,7 @@ impl EditorToolTurn<'_> {
                 source,
                 offset,
                 limit,
-            } => self.read_manuscript(source, offset, limit).await,
+            } => self.read_manuscript(source, offset, limit),
             EditorToolCall::DescribeTools { names } => {
                 Ok(vec![tool_text(&describe_editor_tools(&names)?)])
             }
@@ -4107,7 +4079,7 @@ async fn run_chat(
     effort: Option<&str>,
     turn: &EditorTurnContext<'_>,
     source: Option<&str>,
-    stored_source_available: bool,
+    stored_source: Option<&str>,
     message: &str,
     retained_history: RetainedHistory<'_>,
     conversation_id: &str,
@@ -4127,7 +4099,7 @@ async fn run_chat(
     let mut data = prepare_turn_data(
         turn,
         source,
-        stored_source_available,
+        stored_source.is_some(),
         message,
         Some(DialogueReplay {
             history: retained_history,
@@ -4150,8 +4122,7 @@ async fn run_chat(
         page_scope,
         current_codex_model: (provider == ChatProvider::Codex).then_some((model, effort)),
         attached_source: source,
-        stored_source_available,
-        stored_source: None,
+        stored_source,
         conversation_id,
         history: retained_history,
         previous_execution,
@@ -4381,7 +4352,13 @@ pub async fn storyboard_chat(
     {
         return Err("STORYBOARD_REQUEST_INVALID".to_string());
     }
-    let state = chat_project_state(&app, &workspace_id, &revision)?;
+    let state = chat_project_state(&app, &workspace_id, &revision).map_err(|error| {
+        if error == "STALE_PROJECT_STATE" {
+            "STUDIO_CHAT_SNAPSHOT_MOVED".into()
+        } else {
+            error
+        }
+    })?;
     if !context_matches_project(&state, &context, &language) {
         return Err("STORYBOARD_REQUEST_INVALID".to_string());
     }
@@ -4406,11 +4383,7 @@ pub async fn storyboard_chat(
         }
     }
     let feedback = page_feedback_context(page_feedback.as_ref(), &context)?;
-    let stored_source_available = state
-        .storyboard
-        .as_ref()
-        .map(|board| board.source.as_str())
-        .is_some_and(|source| !source.is_empty() && valid_direction(source, MAX_SOURCE_UNITS));
+    let stored_source = stored_manuscript(&state);
     let chats = app.state::<StoryboardChats>();
     chats.start_monitor(&app);
     let mut history = chats.begin_for_provider(&workspace_id, thread_id, provider, |id| {
@@ -4441,7 +4414,7 @@ pub async fn storyboard_chat(
             effort.as_deref(),
             &turn,
             source.as_deref(),
-            stored_source_available,
+            stored_source,
             &message,
             RetainedHistory::new(
                 &history.history,
@@ -6328,26 +6301,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stored_manuscript_is_only_read_from_captured_revision() {
+    async fn turn_material_uses_captured_sources_after_a_parallel_save() {
         let directory = TaskDirectory::create().unwrap();
-        let mut state = ProjectState::default();
-        state.last_modified = "revision-1".to_owned();
-        state.storyboard = Some(crate::project_model::Storyboard {
-            source: "Private source used in an explicitly requested task.".to_owned(),
-            ..Default::default()
-        });
-        project_storage::save_state(directory.path(), &state).unwrap();
-        assert_eq!(
-            inspect_stored_manuscript(directory.path(), "revision-1")
+        let workspace = directory.path();
+        let (mut captured, _) = composition_book();
+        captured.last_modified = "revision-1".into();
+        captured.storyboard.as_mut().unwrap().source = "The original manuscript.".into();
+        captured.visible_images[0] = "cover.png".into();
+        captured
+            .set_page_layout("p1", PageLayoutPreset::Columns)
+            .unwrap();
+        captured
+            .adopt_page_region_artwork("p1", "image-2", "right.png", None)
+            .unwrap();
+        for (filename, color) in [
+            ("cover.png", [20, 50, 170, 255]),
+            ("original.png", [10, 38, 63, 255]),
+            ("right.png", [180, 114, 93, 255]),
+            ("revised.png", [50, 190, 130, 255]),
+        ] {
+            let image = crate::local_image_import::prepare_clipboard(1, 1, &color).unwrap();
+            std::fs::write(workspace.join(filename), image.bytes).unwrap();
+        }
+        project_storage::save_state(workspace, &captured).unwrap();
+        let cover = ["cover".to_owned()];
+        let before_page = prepare_inspected_images(workspace, &captured, "zh-CN", &cover)
+            .await
+            .unwrap();
+        let before_frame =
+            prepare_inspected_region_image(workspace, &captured, "zh-CN", "p1", "image-2", None)
                 .await
-                .unwrap(),
-            "Private source used in an explicitly requested task."
+                .unwrap();
+        assert_eq!(before_page[0]["type"], "text");
+        assert_eq!(before_frame[1]["type"], "image");
+        assert_ne!(before_page[1]["url"], before_frame[1]["url"]);
+
+        let mut next = captured.clone();
+        next.last_modified = "revision-2".into();
+        next.storyboard.as_mut().unwrap().source = "The next manuscript.".into();
+        next.visible_images[2] = "revised.png".into();
+        project_storage::save_state(workspace, &next).unwrap();
+        assert_eq!(
+            stored_manuscript(&captured),
+            Some("The original manuscript.")
         );
         assert_eq!(
-            inspect_stored_manuscript(directory.path(), "different-revision")
+            prepare_inspected_images(workspace, &captured, "zh-CN", &cover)
                 .await
-                .unwrap_err(),
-            "STALE_PROJECT_STATE"
+                .unwrap(),
+            before_page
+        );
+        assert_eq!(
+            prepare_inspected_region_image(workspace, &captured, "zh-CN", "p1", "image-2", None)
+                .await
+                .unwrap(),
+            before_frame
+        );
+
+        next.adopt_page_region_artwork("p1", "image-2", "revised.png", None)
+            .unwrap();
+        next.last_modified = "revision-3".into();
+        project_storage::save_state(workspace, &next).unwrap();
+        assert_eq!(
+            prepare_inspected_region_image(workspace, &captured, "zh-CN", "p1", "image-2", None)
+                .await
+                .unwrap(),
+            before_frame
+        );
+        assert_ne!(
+            prepare_inspected_region_image(workspace, &next, "zh-CN", "p1", "image-2", None)
+                .await
+                .unwrap(),
+            before_frame
         );
     }
 

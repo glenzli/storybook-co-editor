@@ -196,7 +196,11 @@ async fn request_editor(
     if workspace_id.is_some_and(|expected| expected != active_id) {
         return Err("PROJECT_CHANGED".to_string());
     }
+    let page_scoped_preview = matches!(kind, EditorRequestKind::Preview)
+        && expected_last_modified.is_none()
+        && page_id.is_some_and(|id| crate::storyboard_jobs::valid_id(id, 96));
     if !matches!(kind, EditorRequestKind::Context)
+        && !page_scoped_preview
         && !expected_last_modified
             .is_some_and(|revision| !revision.is_empty() && revision.len() <= 128)
     {

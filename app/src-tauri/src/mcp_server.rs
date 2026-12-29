@@ -1,5 +1,4 @@
 use crate::app_instance::{self, InstanceRecord};
-use crate::codex_image_edit::prepare_chat_reference_images;
 use crate::editor_context::project_editor_context;
 use crate::editor_tools::{self, EditorToolCall, ManuscriptSource};
 use crate::project_manager::ProjectManager;
@@ -7,11 +6,12 @@ use crate::project_model::ProjectState;
 use crate::project_operations;
 use crate::project_storage;
 use crate::storyboard_assets::{
-    chat_page_sources, preview_png, reference_path, style_page_sources, validate_attachment_names,
+    preview_png, reference_path, style_page_sources, validate_attachment_names,
 };
 use crate::storyboard_chat::{
-    annotate_editor_page_facts, editor_region, prepare_inspected_region_image,
-    project_can_paginate, resolve_tool_plan_for_mcp, review_candidate,
+    annotate_editor_page_facts, editor_region, prepare_inspected_images,
+    prepare_inspected_region_image, project_can_paginate, resolve_tool_plan_for_mcp,
+    review_candidate,
 };
 use crate::storyboard_jobs::valid_id;
 use crate::storybook_editor_bridge::{
@@ -678,6 +678,7 @@ impl StorybookMcp {
         &self,
         scope: &ToolScope,
         context: &Value,
+        state: &ProjectState,
         ids: &[String],
         rendered: bool,
     ) -> Result<Vec<ContentBlock>, String> {
@@ -705,25 +706,9 @@ impl StorybookMcp {
         } else {
             let workspace =
                 project_storage::get_workspace_dir_for_active(&self.app, &scope.workspace_id)?;
-            let revision = scope.revision.clone();
-            let language = scope.language.clone();
-            let page_ids = ids.to_vec();
-            let items: Vec<Value> = tauri::async_runtime::spawn_blocking(move || {
-                let filenames = chat_page_sources(&workspace, &revision, &language, &page_ids)?;
-                let mut originals = Vec::new();
-                for (id, filename) in page_ids.into_iter().zip(filenames) {
-                    // An individually labeled original preserves its own normalized crop coordinates.
-                    originals.extend(prepare_chat_reference_images(
-                        &workspace,
-                        &[],
-                        &[(id, filename)],
-                    )?);
-                }
-                Ok::<_, String>(originals)
-            })
-            .await
-            .map_err(|_| "STORYBOARD_REFERENCE_INVALID")??;
-            images.extend(image_content(items)?);
+            images.extend(image_content(
+                prepare_inspected_images(&workspace, state, &scope.language, ids).await?,
+            )?);
             self.checked_project_state(scope)?;
         }
         self.record_page_reads(scope, ids, rendered)?;
@@ -734,6 +719,7 @@ impl StorybookMcp {
         &self,
         scope: &ToolScope,
         context: &Value,
+        state: &ProjectState,
         page_id: &str,
         region_id: &str,
         candidate_id: Option<&str>,
@@ -758,7 +744,7 @@ impl StorybookMcp {
             project_storage::get_workspace_dir_for_active(&self.app, &scope.workspace_id)?;
         let items = prepare_inspected_region_image(
             &workspace,
-            &scope.revision,
+            state,
             &scope.language,
             page_id,
             region_id,
@@ -907,7 +893,7 @@ impl StorybookMcp {
             .await?;
         match call {
             EditorToolCall::PageImages { page_ids, rendered } => Ok(CallToolResult::success(
-                self.read_page_images(&scope, &context, &page_ids, rendered)
+                self.read_page_images(&scope, &context, &state, &page_ids, rendered)
                     .await?,
             )),
             EditorToolCall::RegionImage {
@@ -918,6 +904,7 @@ impl StorybookMcp {
                 self.read_region_image(
                     &scope,
                     &context,
+                    &state,
                     &page_id,
                     &region_id,
                     candidate_id.as_deref(),
