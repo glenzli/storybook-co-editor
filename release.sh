@@ -134,15 +134,19 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 修改已有插图默认整图重绘。首张候选和后续复修都以原画为参考，重新绘制完整画面。
-- 可在「本页」为单个图框开启「保护未改区域」。局部精修只改动定位到的区域，其余像素与起始图完全一致。
-- 开启保护后如果无法定位，这轮会暂停出图。可以补充修改说明，或选择「试整图候选」，看过结果后再决定是否采用。
+- 同一本绘本可同时运行全书会话和多个独立的本页会话。同一页的不同图框可并行出图，并分别采用候选。
+- 左侧缩略图会显示每页的处理、绘制、复核和待查看状态，切换页面后也能跟进后台进度。
+- 其他页的保存通知晚到时，会话和出图请求会在同步后继续。内置会话按页检查预览，同一目标有新改动时仍会保护当前内容。
+- 在剧本的「按页」视图中插页、拖动调序或删页，也可切到 Raw 编辑带标签的原文。插图、分镜、版式、译文和独立会话随页面移动。
+- 从状态栏切换内容语言，通过顶部项目配置添加语言并选择 Codex 或 Gemini 翻译。应用设置集中在一个面板，可选界面配色。标题栏与编辑工作区连成一体。
 
 ### What's New
 
-- Illustration revisions redraw the full image by default. The first candidate and later attempts use the source artwork as a visual reference for a newly drawn frame.
-- Turn on **Protect unchanged areas** for an individual image region under **This page**. A localized edit preserves every pixel outside the located area.
-- If a protected edit cannot be located, the editor pauses that attempt. Clarify the requested change or select **Try full-frame preview** and decide whether to adopt the result after reviewing it.
+- Run the book conversation and multiple independent page conversations in the same book. Generate artwork for several image regions on one page and adopt each candidate separately.
+- Page thumbnails show when each page is being edited, drawn, or reviewed and when candidates are ready to inspect.
+- Conversations and illustration requests can recover when another page's save arrives late. The built-in conversation checks the specific page it previews and protects newer edits to the same target.
+- Insert, reorder, and remove pages in the script's **Pages** view, or switch to **Raw** to edit the tagged script. Artwork, directions, layouts, translations, and independent conversations follow their page.
+- Switch the content language from the status bar and choose Codex or Gemini translation in project settings. A unified settings panel includes appearance presets, and the title bar blends into the editing workspace.
 
 ### 下载内容 / Downloads
 
