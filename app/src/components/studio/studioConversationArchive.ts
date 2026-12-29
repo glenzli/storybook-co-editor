@@ -11,6 +11,7 @@ export interface StudioConversationSummary {
   createdAt: number;
   updatedAt: number;
   turnCount: number;
+  pageId?: string;
 }
 
 interface ConversationList {
@@ -165,10 +166,12 @@ function readReceipt(value: unknown, id: string): EditorExecutionReceipt | null 
 
 function readSummary(value: unknown): StudioConversationSummary {
   if (!isProjectRecord(value) || typeof value.id !== 'string' || !value.id || typeof value.title !== 'string'
-    || count(value.createdAt) === undefined || count(value.updatedAt) === undefined || count(value.turnCount) === undefined) {
+    || count(value.createdAt) === undefined || count(value.updatedAt) === undefined || count(value.turnCount) === undefined
+    || value.pageId !== undefined && (typeof value.pageId !== 'string' || !value.pageId)) {
     throw new Error(INVALID_ARCHIVE);
   }
-  return { id: value.id, title: value.title, createdAt: value.createdAt as number, updatedAt: value.updatedAt as number, turnCount: value.turnCount as number };
+  return { id: value.id, title: value.title, createdAt: value.createdAt as number, updatedAt: value.updatedAt as number, turnCount: value.turnCount as number,
+    ...(typeof value.pageId === 'string' && { pageId: value.pageId }) };
 }
 
 export function restoreStudioConversation(snapshot: ConversationSnapshot, workspaceId: string, language: string): RestoredStudioConversation {
@@ -219,7 +222,7 @@ export interface StudioConversationArchiveState {
 
 const errorCode = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-// One writer per mounted book. Snapshots waiting for disk are coalesced, and a
+// One writer per mounted conversation scope. Snapshots waiting for disk are coalesced, and a
 // failed save remains pending for retry/flush. The transport always receives the
 // workspace and conversation that owned the update.
 export class StudioConversationArchive {
@@ -233,7 +236,9 @@ export class StudioConversationArchive {
   private lastOperation: ConversationOperation = { kind: 'initial' };
   private listWarning: string | null = null;
 
-  constructor(readonly workspaceId: string, private transport: ConversationInvoke = invoke) {}
+  constructor(readonly workspaceId: string, private transport: ConversationInvoke = invoke, readonly pageId?: string) {}
+
+  private get scope() { return { workspaceId: this.workspaceId, ...(this.pageId && { pageId: this.pageId }) }; }
 
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -248,7 +253,7 @@ export class StudioConversationArchive {
     if (this.state.busy || this.state.leaving) return false;
     this.publish({ busy: true });
     try {
-      const list = await this.transport<ConversationList>('list_storyboard_conversations', { workspaceId: this.workspaceId });
+      const list = await this.transport<ConversationList>('list_storyboard_conversations', this.scope);
       this.updateList(list);
       return !this.state.migrationWarning;
     } catch (error) {
@@ -268,6 +273,7 @@ export class StudioConversationArchive {
   private updateList(list: ConversationList) {
     if (!Array.isArray(list.conversations)) throw new Error(INVALID_ARCHIVE);
     const conversations = list.conversations.map(readSummary);
+    if (conversations.some(summary => summary.pageId !== this.pageId)) throw new Error(INVALID_ARCHIVE);
     const warning = string(list.warning) ?? null;
     this.listWarning = warning?.split('|', 1)[0] === MIGRATION_WARNING ? null : warning;
     this.publish({ conversations, warning: this.listWarning, migrationWarning: this.listWarning === warning ? null : warning,
@@ -286,16 +292,17 @@ export class StudioConversationArchive {
         if (!(await prepare())) return false;
         let snapshot: ConversationSnapshot;
         if (operation.kind === 'initial') {
-          const list = await this.transport<ConversationList>('list_storyboard_conversations', { workspaceId: this.workspaceId });
+          const list = await this.transport<ConversationList>('list_storyboard_conversations', this.scope);
           const conversations = this.updateList(list);
           const id = conversations.find(item => item.id === list.activeId)?.id ?? conversations[0]?.id;
           snapshot = id ? await this.transport<ConversationSnapshot>('open_storyboard_conversation', {
-            workspaceId: this.workspaceId, conversationId: id,
-          }) : await this.transport<ConversationSnapshot>('create_storyboard_conversation', { workspaceId: this.workspaceId });
+            ...this.scope, conversationId: id,
+          }) : await this.transport<ConversationSnapshot>('create_storyboard_conversation', this.scope);
         } else if (operation.kind === 'open') {
-          snapshot = await this.transport<ConversationSnapshot>('open_storyboard_conversation', { workspaceId: this.workspaceId, conversationId: operation.id });
-        } else snapshot = await this.transport<ConversationSnapshot>('create_storyboard_conversation', { workspaceId: this.workspaceId });
+          snapshot = await this.transport<ConversationSnapshot>('open_storyboard_conversation', { ...this.scope, conversationId: operation.id });
+        } else snapshot = await this.transport<ConversationSnapshot>('create_storyboard_conversation', this.scope);
         const conversation = restoreStudioConversation(snapshot, this.workspaceId, language);
+        if (conversation.summary.pageId !== this.pageId) throw new Error(INVALID_ARCHIVE);
         if (operation.kind === 'open' && conversation.summary.id !== operation.id) throw new Error(INVALID_ARCHIVE);
         this.saved = { turns: snapshot.turns, receipt: snapshot.receipt ?? null };
         this.pending = null;
@@ -348,7 +355,7 @@ export class StudioConversationArchive {
           const summary = readSummary(await this.transport<unknown>('save_storyboard_conversation', {
             workspaceId: this.workspaceId, conversationId, ...data,
           }));
-          if (summary.id !== conversationId) throw new Error(INVALID_ARCHIVE);
+          if (summary.id !== conversationId || summary.pageId !== this.pageId) throw new Error(INVALID_ARCHIVE);
           this.saved = data;
           if (this.pending === data) this.pending = null;
           this.publish({ summary, conversations: this.withSummary(summary), saveError: null });

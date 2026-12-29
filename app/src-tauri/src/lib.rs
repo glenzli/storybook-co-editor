@@ -115,7 +115,7 @@ pub fn run() {
             ai_runtime::get_ai_quota,
             codex_polish::list_codex_models,
             ai_runtime::list_agy_models,
-            codex_polish::translate_story_with_codex,
+            codex_polish::translate_story,
             storyboard_assets::storyboard_read_source,
             storyboard_assets::storyboard_import_reference,
             storyboard_assets::storyboard_pin_illustration_baseline,

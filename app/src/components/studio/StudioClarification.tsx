@@ -28,7 +28,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
   dismiss: () => void;
 }) {
   const { t } = useTranslation();
-  const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
+  const { overrides: shortcuts } = useKeyboardShortcuts();
   const root = useRef<HTMLDivElement>(null);
   const answerField = useRef<HTMLTextAreaElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -157,7 +157,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
           aria-label={t('studio.clarificationAnswerLabel')} placeholder={t('studio.clarificationAnswerPrompt')}
           onChange={event => setAnswer(event.target.value)} onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => {
-            if (!shortcutsOpen && !composing.current && !isCompositionShortcutEvent(event.nativeEvent)
+            if (!composing.current && !isCompositionShortcutEvent(event.nativeEvent)
               && matchesShortcut(shortcuts, 'sendMessage', event.nativeEvent)) {
               event.preventDefault();
               if (!event.repeat) submitAnswer();

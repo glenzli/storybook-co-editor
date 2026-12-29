@@ -1,4 +1,5 @@
 import type { WorkspaceAssets } from '../project/instance';
+import type { ScriptPageOperation } from '../editor/scriptStructure';
 import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
 import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
@@ -75,6 +76,7 @@ type AdoptedArtwork = { pageId: string; filename: string; continuityRequirements
 
 export type StudioAction =
   | { type: 'paginate'; cover: string; author: string; title: string | null; pages: { text: string; scene: string }[] }
+  | { type: 'scriptStructure'; operations: ScriptPageOperation[] }
   | StudioPageEdit
   | { type: 'style'; style: string }
   | { type: 'editScript'; edits: { pageId: string; text: string }[]; cover?: string; author?: string }
@@ -344,6 +346,20 @@ function readFields(value: unknown, fields: Record<string, FieldRule>): boolean 
 const required = (validate: FieldRule['validate']): FieldRule => ({ validate });
 const optional = (validate: FieldRule['validate']): FieldRule => ({ validate, optional: true });
 
+function isScriptPagePlacement(value: unknown) {
+  return readFields(value, { pageId: required(isStoryboardPageId), side: required(side => side === 'before' || side === 'after') });
+}
+
+function isScriptPageOperation(value: unknown) {
+  if (!isRecord(value)) return false;
+  const { action, ...fields } = value;
+  if (action === 'insert') return readFields(fields, {
+    at: optional(isScriptPagePlacement), text: optional(pageText), scene: optional(isStudioSceneText),
+  });
+  if (action === 'move') return readFields(fields, { pageId: required(isStoryboardPageId), at: required(isScriptPagePlacement) });
+  return action === 'delete' && readFields(fields, { pageId: required(isStoryboardPageId) });
+}
+
 function validIllustrationAttempts(count: unknown) {
   return typeof count === 'number' && Number.isInteger(count) && count >= 1 && count <= MAX_ILLUSTRATION_ATTEMPTS;
 }
@@ -520,6 +536,8 @@ const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
     resetImage: optional(value => value === true),
   },
   style: { style: required(boundedText(8_000)) },
+  scriptStructure: { operations: required(value => Array.isArray(value) && value.length > 0
+    && value.length <= MAX_STUDIO_PAGES && Array.from(value).every(isScriptPageOperation)) },
   editScript: {
     edits: required(value => Array.isArray(value) && value.length <= MAX_STUDIO_PAGES
       && Array.from(value).every(edit => readFields(edit, { pageId: required(isStoryboardPageId), text: required(pageText) }))
@@ -595,7 +613,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
   });
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
   if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) throw new Error('STUDIO_INVALID_BATCH');
-  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks'
+  if (actions.length !== 1 && actions.some(action => action.type === 'scriptStructure' || action.type === 'editScenes' || action.type === 'illustrationLocks'
     || action.type === 'illustrationBaseline')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }

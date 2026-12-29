@@ -66,7 +66,7 @@ const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
 
 export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const { t } = useTranslation();
-    const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
+    const { overrides: shortcuts } = useKeyboardShortcuts();
     const navigate = useNavigate();
     const [instance, setInstance] = useState<StorybookInstance | null>(null);
     const [instanceError, setInstanceError] = useState<string | null>(null);
@@ -330,7 +330,6 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
 
     useEffect(() => {
         const keydown = (event: KeyboardEvent) => {
-            if (shortcutsOpen) return;
             const shortcut = shortcutActionForEvent(shortcuts, event);
             if ((shortcut !== 'newWindow' && shortcut !== 'openProject') || !canDispatchAppShortcut(shortcut, readShortcutDispatchContext(event), event)) return;
             event.preventDefault();
@@ -338,7 +337,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         };
         window.addEventListener('keydown', keydown);
         return () => window.removeEventListener('keydown', keydown);
-    }, [openNewWindow, openProject, shortcuts, shortcutsOpen]);
+    }, [openNewWindow, openProject, shortcuts]);
 
     const openRecentProject = async (path: string) => {
         try {

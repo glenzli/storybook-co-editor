@@ -64,10 +64,10 @@ The 1.8.0 demo uses a copy of the Chinese edition of *Havoc in Heaven* in the ma
 
 > The Monkey King leapt into the clouds. He swung his golden staff, and the whole palace shook. At the edge of the cloud sea, he saw distant halls stretching across the horizon. The wind whipped the clouds as celestial guards rushed in from every side.
 
-1. Choose a content language and canvas ratio in **New storybook**. The new book includes editable cover and title-page placeholders, both included in electronic editions by default. Open **Settings → AI support** and enable **In-editor AI**. Paste the manuscript in **Conversation → Script → Original manuscript**, or use `+` in the **Conversation** input to open a `.txt`, `.md`, or `.docx` file.
+1. Choose a content language and canvas ratio in **New storybook**. The new book includes editable cover and title-page placeholders, both included in electronic editions by default. Open **App settings → AI support** and enable **In-editor AI**. Paste the manuscript in **Conversation → Script → Original manuscript**, or use `+` in the **Conversation** input to open a `.txt`, `.md`, or `.docx` file.
 2. In **Original manuscript**, choose **Paginate with AI**. The manuscript is attached to the conversation. Add any pagination requirements, such as a page count or a request to keep the original wording, to the shared input and send the request. Captions default to the manuscript’s language. In **Review proposed pages**, check and edit each caption and illustration direction, or ask Codex to revise the proposal again. Choose **Create pages** when ready. For a manuscript with numbered page tags, choose **Open as a script draft**, review it in **Script**, and select **Apply script**.
 3. In **Conversation → Style**, save the book’s art direction and add up to six style reference images. Choose **Generate with AI** to design a standalone style reference candidate, or **Use this page** on an existing illustrated body page to save its artwork as a reference. In **Conversation → Characters → Add character**, enter a name, appearance details, and an optional reference image. Choose **Design a character** or **Draw with AI** on an existing card to request standalone character art, including front, side, and back views. Adopt reviewed references for use across the book.
-4. Select a page waiting for art and choose **Generate this page** under **This page**. You can expand and edit its illustration direction before generating, or choose **Generate another** on a page with existing art. Adoption saves any available standalone direction with the artwork. To add a page, add its number tag to the primary script and apply it, then select the page to generate or import artwork.
+4. Select a page waiting for art and choose **Generate this page** under **This page**. You can expand and edit its illustration direction before generating, or choose **Generate another** on a page with existing art. Adoption saves any available standalone direction with the artwork. To insert a page, choose `+` on the relevant row in **Script → Pages**, then select the new page to generate or import artwork.
 
 ### Extract Character Cards from an Illustration
 
@@ -87,7 +87,7 @@ The live request was in Chinese. Here is the English translation.
 
 > Edit only the current story page, page 2. Set the caption to “The golden staff split the sea of clouds, and the celestial palace shook.” Intensify the golden arc of the swing, keeping the Monkey King’s pose, the scene composition, and the watercolor texture. Generate a new illustration and a matching storyboard direction for the same page as a candidate for review.
 
-The caption is updated directly on the page. When the redraw is ready, click the candidate thumbnail under **This page** to open a large preview, or use the **View illustration process** icon to compare it with the original and select a round. Adopt the candidate you like or continue editing it. Enable **Background illustration notifications** under **Settings → AI support** to jump to the result from a notification.
+The caption is updated directly on the page. When the redraw is ready, click the candidate thumbnail under **This page** to open a large preview, or use the **View illustration process** icon to compare it with the original and select a round. Adopt the candidate you like or continue editing it. Enable **Background illustration notifications** under **App settings → AI support** to jump to the result from a notification.
 
 ![The original art and the live Codex redraw candidate side by side for page 2 of Havoc in Heaven.](docs/images/story-studio-redraw-en.webp)
 
@@ -97,15 +97,17 @@ For a storyboard-only edit, try “Update only this page’s illustration direct
 
 ## Editing and Project Settings
 
-The right-hand **Conversation** workspace shares one input across **This page**, **Script**, **Style**, **Characters**, and **History**. In **Script**, edit the complete tagged script manually or choose **Polish in conversation** to request AI edits. The **Text**, **Image**, and **Layout** tools above the canvas open temporary tabs in the right sidebar for text, image, and region layout editing. Choose **Conversation** or close the tool tab to return to the ongoing conversation and its background tasks.
+The right-hand **Conversation** workspace shares one input across **This page**, **Script**, **Style**, **Characters**, and **History**. In **Script**, edit captions by page, switch to **Raw** for the complete tagged text, or choose **Polish in conversation** to request AI edits. The **Text**, **Image**, and **Layout** tools above the canvas open temporary tabs in the right sidebar for text, image, and region layout editing. Choose **Conversation** or close the tool tab to return to the ongoing conversation and its background tasks.
 
-Edit the numbered tags in the primary script and choose **Apply script** to change page count and order. Use the left sidebar to select pages, work with their artwork, or open Trash. **Clear page artwork** preserves layout, captions, and illustration directions. The canvas context menu includes **Print only**.
+Use **Script → Pages** to insert, drag to reorder, or delete body pages. Page numbers update automatically. Artwork, illustration directions, layouts, captions in every edition, and independent conversations follow the page. You can also request these changes in the book conversation. Use the left sidebar to select pages, work with their artwork, or open Trash. **Clear page artwork** preserves layout, captions, and illustration directions. The canvas context menu includes **Print only**.
 
-Open **Settings → Keyboard shortcuts** to view, customize, or reset bindings. On macOS, the default `⌘N` opens another editor window for working on a different book.
+Use the gear in the toolbar to open app settings. Choose Appearance, AI support, Keyboard shortcuts, or About on the left. Under **Appearance**, you can pick a color palette, set light or dark mode, or change the interface language.
+
+Open **App settings → Keyboard shortcuts** to view, customize, or reset bindings. On macOS, the default `⌘N` opens another editor window for working on a different book.
 
 In the text tool, switch between **Book title** and **Author** on the cover to edit each layer’s content, font, weight, size, line spacing, alignment, color, and placement independently. Configure the font, weight, size, and line spacing under **Body default**, override them per page, or restore them with **Use body default**. Line wrapping prefers word and East Asian character boundaries and respects common punctuation constraints. New text regions fit their height to the content by default, and existing fixed-height regions can enable **Auto height** in the layout tool. You can hide a page’s captions while preserving its text. Adjust the text width, outline, halo, and soft backdrop sampled from nearby artwork for better readability. Choose **AI layout** to request typography and readability changes in the conversation. The text tool can also preview layout on pages waiting for art.
 
-Open **Settings → Project settings** to switch, add, or remove content languages. Choose **Change current content language** to change the edition’s language tag while carrying over its script, layout, and publication information. Under **Canvas ratio** in the same dialog, choose a preset, enter exact dimensions, or match the current image, then select **Apply**. Aspect-ratio presets keep the current canvas’s longest edge in pixels.
+Choose the language code in the bottom status bar to switch content editions in the editor or prepress view. Use the **Project settings** icon in the top toolbar to add, rename, or remove editions. When adding a language, you can choose a local Codex or AGY model to retell the book in natural target-language prose while keeping its pages and caption slots. Choose **Change current content language** to change the edition’s language tag while carrying over its script, layout, and publication information. Under **Canvas ratio** in the same dialog, choose a preset, enter exact dimensions, or match the current image, then select **Apply**. Aspect-ratio presets keep the current canvas’s longest edge in pixels.
 
 Text, text styling, and publication metadata are specific to each content language. Editions share artwork and its image adjustments, illustration directions, base region geometry, art direction, and character references. Text regions can override their placement and size per edition. The primary script can update the pages of an existing book. The editor asks for confirmation before applying changes that remove pages with artwork or captions in other editions. Pagination, layout, text, and styling edits are undoable.
 
@@ -149,7 +151,7 @@ If macOS blocks the first launch, right-click the app in Finder and choose Open,
 
 ## Script Format
 
-In **Conversation → Script**, tags map blocks of text to their corresponding pages.
+In **Conversation → Script → Raw**, tags map blocks of text to their corresponding pages. Pages and Raw share the same tagged script and `.scproj` format.
 
 ```text
 [Cover]
@@ -176,13 +178,13 @@ The Monkey King stood at the edge of the cloud sea and saw distant halls stretch
 - `[1]`, `[2]`, and other numeric tags map to body pages.
 - `[1.2]` and `[1.3]` map to the second and third caption regions on body page 1. Cover and title page regions also support `[Cover.2]`, `[Title.2]`, `[封面.2]`, and `[扉页.2]`. The author credit retains its independent `[Author]` or `[作者]` tag.
 
-Use **Script → Shift page numbers** to select a range and step in the current language's script, then shift the numbered story pages earlier or later. All caption-region tags for a page shift together. The editor checks the resulting range and duplicate page numbers before applying the change.
+Use **Script → Pages** to insert, delete or drag pages into a new order. Page numbers update automatically. Use **Raw** to edit, paste and apply a tagged script.
 
 ## AI Conversations and Codex MCP
 
 ### Chat Inside the Editor
 
-Sign in to Codex on your Mac, then open **Settings → AI support** and enable **In-editor AI** to use **Conversation**. Under **Local CLI services**, review detection results for Codex and Antigravity (AGY), or manually select either CLI executable. Once you enable an installed, signed-in AGY, its available Gemini models appear in the model picker. Choose a preferred model under **Default polishing model** or follow the current conversation model.
+Sign in to Codex on your Mac, then open **App settings → AI support** and enable **In-editor AI** to use **Conversation**. Under **Local CLI services**, review detection results for Codex and Antigravity (AGY), or manually select either CLI executable. Once you enable an installed, signed-in AGY, its available Gemini models appear in the model picker. Choose a preferred model under **Default polishing model** or follow the current conversation model.
 
 Codex conversations use the local Codex App Server. AGY supports conversation and text editing, and Codex handles illustrations and redraws. Both providers and the external `storybook` MCP share the editor toolset. Project files, manual editing, and publication export work independently of AI.
 
@@ -192,7 +194,7 @@ Use `+` in the input to attach or paste images for a single turn, or attach artw
 
 ### Edit from Codex Desktop
 
-To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **Settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, active content language, and stable page and region IDs, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request an illustration for a legacy single-picture page. It can also design character and style references. Additional tools include `set_page_layout` for layout presets, `edit_page_regions` to create and modify independent regions, and `generate_region` to create or refine artwork using exact page and region IDs. A conversation can arrange a page, edit its regions, and request separate illustrations for the regions chosen by the user. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.5.0 supports the editor tools in app version 1.11.0 or later. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
+To edit a book from a separate Codex Desktop conversation, open the project in Storybook and choose **App settings → AI support → Install to Codex**. After confirming, start a new local conversation in Codex and keep Storybook open. Through the `storybook` MCP connection, Codex can use `get_editor_context` to inspect the project, active content language, and stable page and region IDs, `edit_pages` to edit captions and layout, `paginate` to propose pages, and `generate_page` to request an illustration for a legacy single-picture page. It can also design character and style references. Additional tools include `set_page_layout` for layout presets, `edit_page_regions` to create and modify independent regions, and `generate_region` to create or refine artwork using exact page and region IDs. A conversation can arrange a page, edit its regions, and request separate illustrations for the regions chosen by the user. Tool receipts report actual application, review, queue, or clarification status. Illustration progress appears in Story Studio. The separate Codex plugin 0.5.0 supports the editor tools in app version 1.11.0 or later. [Local Codex plugin setup](plugins/storybook-co-editor/README.md)
 
 **Install to Codex** registers `storybook` MCP in the Codex user configuration for use outside the editor. Copy a configuration for other local clients in the same settings panel. Editor windows share the fixed endpoint and its external token. A surviving instance can take over the endpoint when its current owner closes. If an older version or another local application occupies the port, settings reports MCP as unavailable while in-editor AI remains usable. External clients need the new configuration after a token rotation.
 

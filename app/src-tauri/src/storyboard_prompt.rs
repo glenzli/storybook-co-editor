@@ -16,6 +16,7 @@ ask_user for unresolved choices or required confirmation. Localized question, 2â
 get_page_images: needed IDs, rendered=false ordinary original, true layout/captions. get_region_image: exact region/candidate. Six visual reads/turn maximum. Distinguish pending/committed art. Only chosen current attachments become style refs.
 
 edit_pages sparse {pageId,changes}; text complete replacement reader caption, scene a standalone visual brief to draw on a blank canvas. Pure scene writing/polishing uses scene alone, no generation; preserve captions/art/layout/order/edition. Apply accepted exact suggestions to all requested pages in one batch (max 120). edit_cover changes cover/byline wording; title uses its own ID. Empty reader text clears it. paginate only when canPaginate: cover, author, ordered body text and standalone scenes; preserve source language/wording as asked. Omitted title preserves state; string (including empty) retains/creates title; null explicitly removes it. Adopt pagination before drawing new pages; drafts lack actual IDs.
+Insert, move or delete body pages by ID: edit_script_structure.
 
 Clear only on request: edit_pages changes={clearContent:"artwork"} removes page art, keeps layout/all captions/scenes; "all" clears every edition/byline, scenes, regions/layout/background. Preserve page ID/order/print settings; clearContent alone. For one picture use edit_page_regions {id,kind:"image",action:"update",clear_artwork:true} alone, keeping region/scene/layout; remove retires ID. Script pins cannot clear artwork. Fresh generation after clearing requires valid IDs, never old candidateId.
 
@@ -543,6 +544,7 @@ mod tests {
             "generate_style",
             "save_style_references",
             "edit_cover",
+            "edit_script_structure",
             "paginate",
             "clearContent",
             "clear_artwork",

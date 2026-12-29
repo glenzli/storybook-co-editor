@@ -1,10 +1,9 @@
 import { useRef, useState } from 'react';
-import { BookOpen, FolderOpen, Plus, Clock, SquarePlus, X, Keyboard } from 'lucide-react';
+import { BookOpen, FolderOpen, Plus, Clock, SquarePlus, X, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
-import { LicenseNoticeButton } from './components/LicenseNoticeButton';
-import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { NewStorybookDialog } from './components/NewStorybookDialog';
+import { useAppSettings } from './components/settings/AppSettings';
 import { useKeyboardShortcuts } from './components/shortcuts/KeyboardShortcutProvider';
 import { shortcutAria, shortcutTitle } from './editor/keyboardShortcuts';
 import { isMacOSDesktop } from './components/titlebar/platform';
@@ -13,7 +12,8 @@ import { isMacOSDesktop } from './components/titlebar/platform';
 export default function WelcomeScreen() {
     const { t } = useTranslation();
     const overlayTitlebar = isMacOSDesktop();
-    const { overrides: shortcuts, openDialog: openShortcutDialog } = useKeyboardShortcuts();
+    const { overrides: shortcuts } = useKeyboardShortcuts();
+    const { openSettings } = useAppSettings();
     const { instance, instanceError, retryInstance, createNewProject, openProject, openNewWindow,
         openRecentProject, removeRecentProject, recentProjects } = useProject();
     const [isNewStorybookOpen, setIsNewStorybookOpen] = useState(false);
@@ -149,20 +149,16 @@ export default function WelcomeScreen() {
                 <button type="button" data-storybook-new-window disabled={!instance}
                     title={shortcutTitle(t('header.newWindow'), shortcuts, 'newWindow')} aria-label={t('header.newWindow')}
                     aria-keyshortcuts={shortcutAria(shortcuts, 'newWindow')}
-                    onClick={openNewWindow} className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50">
-                    <SquarePlus size={17} />
+                    onClick={openNewWindow} className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40 disabled:hover:bg-transparent">
+                    <SquarePlus size={16} aria-hidden="true" />
                 </button>
-                <button type="button" data-storybook-shortcuts data-keyboard-shortcuts-trigger aria-haspopup="dialog"
-                    title={t('shortcuts.title')} aria-label={t('shortcuts.title')} onClick={openShortcutDialog}
-                    className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
-                    <Keyboard size={17} />
+                <button type="button" data-app-settings-trigger aria-haspopup="dialog"
+                    title={t('appSettings.title')} aria-label={t('appSettings.title')} onClick={() => openSettings()}
+                    className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                    <Settings size={16} aria-hidden="true" />
                 </button>
-                <LanguageSwitcher />
               </div>
             </header>
-            <div className="absolute bottom-5 right-5">
-                <LicenseNoticeButton className="text-muted-foreground hover:bg-muted hover:text-foreground" />
-            </div>
             {isNewStorybookOpen && <NewStorybookDialog onClose={closeNewStorybook} onCreate={createNewProject} />}
         </div>
     );

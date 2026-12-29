@@ -8,15 +8,23 @@ function storage(values: Record<string, string>): Pick<Storage, 'getItem'> {
 }
 
 describe('loadAiSettings', () => {
-  it('keeps AI support and optional AGY disabled until the user enables them', () => {
-    expect(loadAiSettings(storage({}))).toEqual({ enabled: false, agyEnabled: false, polishModel: null });
+  it('discovers both local model catalogs on first run', () => {
+    expect(loadAiSettings(storage({}))).toEqual({ enabled: true, agyEnabled: true, polishModel: null });
   });
 
-  it('preserves the master setting from a Codex-only installation', () => {
+  it('respects an explicit choice to disable built-in AI', () => {
+    expect(loadAiSettings(storage({ 'storybook-ai-enabled': 'false' }))).toEqual({ enabled: false, agyEnabled: true, polishModel: null });
+  });
+
+  it('discovers AGY for existing installs that saved a Codex preference but never disabled AGY', () => {
     expect(loadAiSettings(storage({
       'storybook-ai-enabled': 'true',
       'storybook-ai-provider': 'codex',
-    }))).toEqual({ enabled: true, agyEnabled: false, polishModel: null });
+    }))).toEqual({ enabled: true, agyEnabled: true, polishModel: null });
+  });
+
+  it('respects an explicit AGY opt-out independently of built-in AI', () => {
+    expect(loadAiSettings(storage({ 'storybook-ai-agy-enabled': 'false' }))).toEqual({ enabled: true, agyEnabled: false, polishModel: null });
   });
 
   it('loads the optional service and an explicit polish model independently', () => {

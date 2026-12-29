@@ -422,14 +422,14 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
 
 
     return (
-        <div className="flex flex-1 overflow-hidden relative bg-muted text-foreground">
-            <aside aria-labelledby="print-settings-title" className="w-80 min-w-[320px] bg-card border-r border-border flex flex-col z-20 shadow-xl overflow-hidden">
-                <div className="shrink-0 p-4 border-b border-border flex items-center gap-2">
-                    <Printer size={20} className="text-primary" aria-hidden="true" />
-                    <h2 id="print-settings-title" className="font-bold">{t('print.configuration')}</h2>
+        <div className="relative grid min-h-0 flex-1 grid-cols-[20rem_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-card text-foreground">
+            <aside aria-labelledby="print-settings-title" className="row-span-2 flex min-h-0 flex-col overflow-hidden">
+                <div className="flex h-11 shrink-0 items-center gap-2 px-4">
+                    <Printer size={16} className="text-primary" aria-hidden="true" />
+                    <h2 id="print-settings-title" className="text-sm font-medium">{t('print.configuration')}</h2>
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-y-auto">
+                <div className="min-h-0 flex-1 overflow-y-auto border-t border-border/60">
                     <fieldset disabled={isExporting} className="min-w-0 p-4 flex flex-col gap-4">
                         <label className="flex flex-col gap-2">
                             <span className={sectionHeadingClassName}>{t('print.bindingMethod')}</span>
@@ -630,12 +630,14 @@ export default function PrintScreen({ projectState, resolveImageSource, requestP
                 </div>
             </aside>
 
-            {/* Main Preview Area */}
-            <main ref={previewRef} aria-labelledby="print-preview-title" tabIndex={0} className="min-w-0 flex-1 p-8 overflow-auto bg-muted/50 flex flex-col items-center gap-12 pb-32 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
-                <div className="text-center space-y-1">
-                    <h1 id="print-preview-title" className="text-xl font-bold">{t('print.previewTitle')}</h1>
-                    <p className="text-sm text-muted-foreground">{t('print.previewDescription', { paper: settings.paper_size })}</p>
-                </div>
+            <div className="flex h-11 min-w-0 items-center justify-center px-4">
+                <h1 id="print-preview-title" className="truncate text-sm font-medium">{t('print.previewTitle')}</h1>
+            </div>
+            <main ref={previewRef} aria-labelledby="print-preview-title" aria-describedby="print-preview-description" tabIndex={0}
+                className="flex min-h-0 min-w-0 flex-col items-center gap-10 overflow-auto bg-muted px-8 pt-4 pb-32 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary">
+                <p id="print-preview-description" className="text-center text-sm text-muted-foreground">
+                    {t('print.previewDescription', { paper: settings.paper_size })}
+                </p>
 
                 {renderedSheetCount < imposedSheets.length && (
                     <div className="w-full max-w-xl mx-auto flex flex-col gap-2 p-6 bg-card border border-border shadow-md rounded-xl">

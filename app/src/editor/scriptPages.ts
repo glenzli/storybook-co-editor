@@ -209,14 +209,15 @@ function bodyMatches(
 }
 
 /** Remap surviving translation labels by page identity without rewriting their wording. */
-function remapTranslation(
+export function remapScriptEdition(
   script: string,
   language: string,
   sharedTitle: boolean,
   previousCount: number,
   nextCount: number,
-  retained: Map<number, number>,
+  retained: ReadonlyMap<number, number>,
   removedWithTranslations: Set<number>,
+  sortByPage = false,
 ): { script: string } | { issue: ScriptPageIssue } {
   const tags = getStoryTags(script);
   const hadTitle = hasStoryTitle(script);
@@ -228,6 +229,7 @@ function remapTranslation(
   const chinese = language.toLowerCase().startsWith('zh') || tags.some(tag => /^(?:封面|扉页|作者)(?:\.|$)/.test(tag.key));
   const newline = /\r\n|\r|\n/.exec(script)?.[0] ?? '\n';
   const result = [script.slice(0, tags[0]?.index ?? script.length)];
+  const attached: { position: number; page: number; block: string }[] = [];
   for (const [index, tag] of tags.entries()) {
     const end = tags[index + 1]?.index ?? script.length;
     const block = script.slice(tag.index, end);
@@ -271,8 +273,18 @@ function remapTranslation(
     if (nextNumber < 1) {
       return { issue: { ...tagIssue('translation-conflict', lineStarts(script), tag, number), language } };
     }
-    result.push(nextNumber === number ? block
-      : '[' + String(nextNumber).padStart(digits.length, '0') + block.slice(1 + digits.length));
+    const relabeled = nextNumber === number ? block
+      : '[' + String(nextNumber).padStart(digits.length, '0') + block.slice(1 + digits.length);
+    if (sortByPage) attached.push({ position: result.length, page: nextNumber, block: relabeled });
+    result.push(relabeled);
+  }
+  if (sortByPage) {
+    const sorted = [...attached].sort((a, b) => a.page - b.page);
+    attached.forEach(({ position, block }, index) => {
+      // Keep separators at their original positions, including inline tags and CRLF.
+      const separator = block.slice(block.trimEnd().length);
+      result[position] = sorted[index].block.trimEnd() + separator;
+    });
   }
   return { script: result.join('') };
 }
@@ -352,7 +364,7 @@ export function planScriptPages(state: ProjectState, language: string, script: s
   const removedWithTranslations = new Set<number>();
   for (const edition of languages.filter(tag => tag !== primary)) {
     const source = getProjectLanguage(state, edition).script;
-    const remapped = remapTranslation(source, edition, pages.hasTitle, previousCount, images.length, retained, removedWithTranslations);
+    const remapped = remapScriptEdition(source, edition, pages.hasTitle, previousCount, images.length, retained, removedWithTranslations);
     if ('issue' in remapped) return failure(remapped.issue);
     if (remapped.script !== source) translated.set(edition, remapped.script);
   }

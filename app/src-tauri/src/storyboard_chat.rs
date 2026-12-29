@@ -1413,7 +1413,7 @@ fn font_catalog_valid(context: &Value) -> bool {
 fn action_target(action: &Value) -> Option<StoryboardChatTarget> {
     match action["type"].as_str()? {
         "style" => Some(StoryboardChatTarget::Style),
-        "editScript" | "paginate" => Some(StoryboardChatTarget::Script),
+        "editScript" | "paginate" | "scriptStructure" => Some(StoryboardChatTarget::Script),
         "editScenes" => match action["edits"].as_array()?.as_slice() {
             [edit] => Some(StoryboardChatTarget::Page {
                 id: edit["pageId"].as_str()?.to_owned(),
@@ -2172,6 +2172,38 @@ fn supports_target(action: &Value, target: &StoryboardChatTarget, context: &Valu
     }
 }
 
+fn valid_script_structure(action: &Value, context: &Value) -> bool {
+    let Some(operations) = action["operations"].as_array() else {
+        return false;
+    };
+    let mut removed = HashSet::new();
+    (1..=120).contains(&operations.len())
+        && operations.iter().all(|operation| {
+            if let Some(at) = operation.get("at") {
+                let Some(anchor) = at["pageId"].as_str() else {
+                    return false;
+                };
+                if removed.contains(anchor) || editable_page(context, anchor).is_none() {
+                    return false;
+                }
+            }
+            match operation["action"].as_str() {
+                Some("insert") => true,
+                Some("move" | "delete") => {
+                    let Some(id) = operation["pageId"].as_str() else {
+                        return false;
+                    };
+                    !removed.contains(id)
+                        && editable_page(context, id).is_some_and(|page| {
+                            page["role"] == "body" && page["isBackCover"] != true
+                        })
+                        && (operation["action"] != "delete" || removed.insert(id))
+                }
+                _ => false,
+            }
+        })
+}
+
 fn projects_page_content(action: &Value) -> bool {
     matches!(action["type"].as_str(), Some("layout" | "regions"))
         || action["type"] == "edit"
@@ -2775,6 +2807,10 @@ fn validate_actions(
                 let valid = !has_pagination && turn.can_paginate && valid_pagination(action);
                 has_pagination = true;
                 valid
+            }
+            Some("scriptStructure") => {
+                exclusive = true;
+                valid_script_structure(action, turn.editor)
             }
             Some("style") => {
                 let valid = !has_style
@@ -3536,6 +3572,7 @@ struct EditorToolTurn<'a> {
     app: &'a AppHandle,
     workspace: &'a Path,
     turn: &'a EditorTurnContext<'a>,
+    page_scope: Option<&'a str>,
     current_codex_model: Option<(&'a str, Option<&'a str>)>,
     attached_source: Option<&'a str>,
     stored_source_available: bool,
@@ -3608,7 +3645,25 @@ impl EditorToolTurn<'_> {
     }
 
     fn verify_live(&self) -> Result<(), String> {
+        if self.page_scope.is_some() {
+            // Page sessions stage edits against their captured snapshot. The editor checks the
+            // affected page before applying them to the latest revision of the same book.
+            return require_workspace(&self.app.state::<ProjectManager>(), self.workspace_id()?);
+        }
         chat_project_state(self.app, self.workspace_id()?, self.revision()?).map(|_| ())
+    }
+
+    fn image_read_revision(&self) -> Result<String, String> {
+        if self.page_scope.is_none() {
+            return Ok(self.revision()?.to_owned());
+        }
+        // An unrelated page may already have committed. Read image files from the
+        // active revision in this same workspace, while keeping the edit's original basis.
+        let snapshot = active_project_from_app(self.app)?;
+        if snapshot.workspace_id != self.workspace_id()? {
+            return Err("PROJECT_CHANGED".into());
+        }
+        Ok(snapshot.state.last_modified)
     }
 
     async fn read_manuscript(
@@ -3669,13 +3724,14 @@ impl EditorToolTurn<'_> {
             return Err("PAGE_IMAGE_LIMIT".to_string());
         }
         let mut content = Vec::new();
+        let image_revision = self.image_read_revision()?;
         if rendered {
             for page_id in &page_ids {
                 let preview = live_editor_request(
                     self.app,
                     EditorRequestKind::Preview,
                     Some(self.workspace_id()?),
-                    Some(self.revision()?),
+                    Some(&image_revision),
                     Some(self.language()?),
                     Some(page_id),
                 )
@@ -3691,7 +3747,7 @@ impl EditorToolTurn<'_> {
         } else {
             content = prepare_inspected_images(
                 self.workspace,
-                self.revision()?,
+                &image_revision,
                 self.language()?,
                 &page_ids,
             )
@@ -3747,9 +3803,10 @@ impl EditorToolTurn<'_> {
             }
             None
         };
+        let image_revision = self.image_read_revision()?;
         let content = prepare_inspected_region_image(
             self.workspace,
-            self.revision()?,
+            &image_revision,
             self.language()?,
             &page_id,
             &region_id,
@@ -3861,7 +3918,15 @@ impl EditorToolTurn<'_> {
             plan,
         )?;
         let result = resolve_sparse_plan(merged.clone(), self.turn, &self.evidence)?;
-        verify_style_sources(&result, self.workspace, self.revision()?, self.language()?)?;
+        if let Some(page_id) = self.page_scope {
+            require_page_chat_result(&result, page_id)?;
+        }
+        verify_style_sources(
+            &result,
+            self.workspace,
+            &self.image_read_revision()?,
+            self.language()?,
+        )?;
         for action in &result.actions {
             if let Some(candidate_id) = action["candidateId"].as_str() {
                 let page_id = action["pageId"].as_str().ok_or(INVALID_RESPONSE)?;
@@ -3974,6 +4039,9 @@ impl EditorToolTurn<'_> {
             }
             EditorToolCall::Plan(plan) => self.stage(plan),
             EditorToolCall::Style(operation) => {
+                if self.page_scope.is_some() && !crate::editor_tools::is_read_tool(&call.name) {
+                    return Err("STORYBOARD_PAGE_CONVERSATION_SCOPE".into());
+                }
                 if self.question_requested && !crate::editor_tools::is_read_tool(&call.name) {
                     return Err(invalid_operation("AWAITING_USER_CLARIFICATION"));
                 }
@@ -4004,6 +4072,31 @@ impl EditorToolTurn<'_> {
     }
 }
 
+fn require_page_chat_result(result: &ChatReply, page_id: &str) -> Result<(), String> {
+    let actions_on_page = result.actions.iter().all(|action| {
+        matches!(
+            action["type"].as_str(),
+            Some("edit" | "illustrate" | "layout" | "regions" | "select")
+        ) && action["pageId"].as_str() == Some(page_id)
+            && action["typographyScope"] != "bodyDefault"
+    });
+    if !actions_on_page
+        || result.character_extraction.is_some()
+        || result.character_design.is_some()
+        || result.style_references.is_some()
+        || result.style_design.is_some()
+        || result.style_profile_apply.is_some()
+        || result
+            .resolution
+            .page_feedback_page_id
+            .as_deref()
+            .is_some_and(|id| id != page_id)
+    {
+        return Err("STORYBOARD_PAGE_CONVERSATION_SCOPE".into());
+    }
+    Ok(())
+}
+
 async fn run_chat(
     previous: Option<NativeChatSession>,
     app: &AppHandle,
@@ -4019,6 +4112,7 @@ async fn run_chat(
     conversation_id: &str,
     feedback: Option<Value>,
     previous_execution: Option<&Value>,
+    page_scope: Option<&str>,
 ) -> Result<(ChatReply, NativeChatSession, Option<ChatTokenUsage>), String> {
     let previous = previous.filter(|session| session.reusable(provider, model, effort));
     // A native provider session only knows the exchanges that occurred before
@@ -4029,7 +4123,7 @@ async fn run_chat(
         Some(session) => session,
         None => NativeChatSession::start(provider, workspace, model, effort).await?,
     };
-    let data = prepare_turn_data(
+    let mut data = prepare_turn_data(
         turn,
         source,
         stored_source_available,
@@ -4041,6 +4135,10 @@ async fn run_chat(
         feedback,
         previous_execution,
     );
+    if let Some(page_id) = page_scope {
+        data["pageConversation"] = json!({"pageId":page_id,
+            "instruction":"This independent conversation can edit only this page and its regions. You may read other pages for reference. Use the book conversation for project-wide changes, character cards, or editing other pages."});
+    }
     let mut input = vec![text_input(data.clone())?];
     input.extend(prepare_user_attachments(workspace, turn.attachments).await?);
     input.extend(prepare_candidate_context(workspace, &data["pageFeedbackRequest"]).await?);
@@ -4048,6 +4146,7 @@ async fn run_chat(
         app,
         workspace,
         turn,
+        page_scope,
         current_codex_model: (provider == ChatProvider::Codex).then_some((model, effort)),
         attached_source: source,
         stored_source_available,
@@ -4214,6 +4313,7 @@ pub async fn storyboard_chat(
     workspace_id: String,
     request_id: String,
     thread_id: Option<String>,
+    page_scope: Option<String>,
     provider: Option<String>,
     model: String,
     effort: Option<String>,
@@ -4291,6 +4391,19 @@ pub async fn storyboard_chat(
     {
         return Err("STORYBOARD_REQUEST_INVALID".into());
     }
+    if let Some(id) = page_scope.as_ref() {
+        let scope = StoryboardChatTarget::Page { id: id.clone() };
+        if context["selectedPageId"].as_str() != Some(id.as_str())
+            || !scope.exists(&context)
+            || !target.as_ref().is_some_and(|target| scope.contains(target))
+            || page_feedback
+                .as_ref()
+                .and_then(|feedback| feedback.page_id.as_ref())
+                .is_some_and(|page| page != id)
+        {
+            return Err("STORYBOARD_PAGE_CONVERSATION_SCOPE".into());
+        }
+    }
     let feedback = page_feedback_context(page_feedback.as_ref(), &context)?;
     let stored_source_available = state
         .storyboard
@@ -4310,7 +4423,7 @@ pub async fn storyboard_chat(
         editor: &context,
         target: target.as_ref(),
         attachments: &attachments,
-        can_paginate: project_can_paginate(&state, &context),
+        can_paginate: page_scope.is_none() && project_can_paginate(&state, &context),
         project: Some(&state),
     };
     let job = run_project_job(
@@ -4337,6 +4450,7 @@ pub async fn storyboard_chat(
             &history.thread_id,
             feedback,
             receipt.as_ref(),
+            page_scope.as_deref(),
         ),
     );
     let (result, session, usage) = tokio::select! {
@@ -4344,8 +4458,13 @@ pub async fn storyboard_chat(
         _ = &mut closed => return Err("CODEX_REQUEST_CANCELLED".to_string()),
         finished = job => finished?,
     };
-    chat_project_state(&app, &workspace_id, &revision)?;
-    verify_style_sources(&result, &workspace, &revision, &language)?;
+    if let Some(page_id) = page_scope.as_deref() {
+        require_workspace(&manager, &workspace_id)?;
+        require_page_chat_result(&result, page_id)?;
+    } else {
+        chat_project_state(&app, &workspace_id, &revision)?;
+        verify_style_sources(&result, &workspace, &revision, &language)?;
+    }
     history.record_completed(
         message,
         &result,
@@ -4364,6 +4483,19 @@ pub async fn storyboard_chat(
 mod tests {
     use super::*;
     use crate::storyboard_page_feedback::PageFeedbackAction;
+
+    #[test]
+    fn enforces_scope_even_when_a_page_edit_requests_book_typography() {
+        let action = json!({"type":"edit", "pageId":"page-1", "text":"A later caption"});
+        let mut reply = ChatReply {
+            actions: vec![action],
+            ..ChatReply::default()
+        };
+        assert!(require_page_chat_result(&reply, "page-1").is_ok());
+        assert!(require_page_chat_result(&reply, "page-2").is_err());
+        reply.actions[0]["typographyScope"] = json!("bodyDefault");
+        assert!(require_page_chat_result(&reply, "page-1").is_err());
+    }
 
     fn context() -> Value {
         json!({
@@ -4402,6 +4534,49 @@ mod tests {
             can_paginate: false,
             project: None,
         }
+    }
+
+    #[test]
+    fn script_structure_resolves_through_shared_tool_and_validates_page_targets() {
+        let mut editor = context();
+        editor["pages"][5]["isBackCover"] = json!(true);
+        let turn = scope(&editor);
+        let operations = json!([
+            {"action":"insert","at":{"pageId":"page-1","side":"after"},"text":"新一页"},
+            {"action":"move","pageId":"page-2","at":{"pageId":"page-1","side":"before"}},
+            {"action":"delete","pageId":"empty"}
+        ]);
+        let plan = native_tool_plan("edit_script_structure", json!({"operations":operations}));
+        let resolved = dispatch(&plan, &turn).unwrap();
+        assert_eq!(
+            resolved.actions[0],
+            json!({"type":"scriptStructure","operations":operations})
+        );
+        assert_eq!(
+            resolved.resolution.target,
+            Some(StoryboardChatTarget::Script)
+        );
+        assert!(require_page_chat_result(&resolved, "page-1").is_err());
+        for forbidden in ["cover", "title", "print", "absent"] {
+            let plan = native_tool_plan(
+                "edit_script_structure",
+                json!({"operations":[{"action":"delete","pageId":forbidden}]}),
+            );
+            assert!(
+                dispatch(&plan, &turn).is_err(),
+                "unexpected deletion: {forbidden}"
+            );
+        }
+        assert!(parse_tool_call(
+            "edit_script_structure",
+            &json!({"operations":[{"action":"move","pageId":"page-2"}]})
+        )
+        .is_err());
+        assert!(parse_tool_call(
+            "edit_script_structure",
+            &json!({"operations":[{"action":"insert","text":"[2] duplicate label"}]})
+        )
+        .is_err());
     }
 
     fn page(id: &str) -> StoryboardChatTarget {

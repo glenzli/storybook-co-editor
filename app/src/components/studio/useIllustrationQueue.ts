@@ -534,6 +534,7 @@ export async function promoteStudioIllustration(
 
 export function useIllustrationQueue(
   getProps: () => StudioDockProps, selection: CodexStudioSelection, connected: boolean, snapshot: IllustrationSnapshot,
+  parallelPages?: ReadonlyMap<string, boolean>,
 ) {
   const { t } = useTranslation();
   const [jobs, setJobs] = useState<IllustrationJob[]>([]);
@@ -545,7 +546,7 @@ export function useIllustrationQueue(
   const [baselinePending, setBaselinePending] = useState<string[]>([]);
   const [protectedTargets, setProtectedTargets] = useState<ReadonlySet<string>>(new Set());
   const liveProtectedTargets = useRef(protectedTargets);
-  const inflight = useRef<RunningJob | null>(null);
+  const inflight = useRef(new Map<string, RunningJob & { pageId: string; parallel: boolean }>());
   const promoting = useRef(new Set<string>());
   // Keep the notification binding even when later enqueues retire completed queue rows.
   const notificationResults = useRef(new Map<string, NotifiedIllustration>());
@@ -813,13 +814,16 @@ export function useIllustrationQueue(
       && (job.status !== 'review' || (isStudioGeneratedImageFilename(job.candidate) && !previewBlocksCandidate(job, job.candidate))));
   }, [getProps]);
 
-  const cancelDrawing = useCallback((reason: NonNullable<RunningJob['stopReason']> = 'stopped') => {
-    const current = inflight.current;
-    if (current?.phase !== 'drawing' || current.cancelled) return false;
-    current.cancelled = true;
-    current.stopReason = reason;
-    if (current.sent) void invoke('storyboard_cancel', { requestId: current.requestId }).catch(() => {});
-    return true;
+  const cancelDrawing = useCallback((reason: NonNullable<RunningJob['stopReason']> = 'stopped', jobId?: string) => {
+    let cancelled = false;
+    for (const current of inflight.current.values()) {
+      if (current.phase !== 'drawing' || current.cancelled || jobId !== undefined && current.id !== jobId) continue;
+      current.cancelled = true;
+      current.stopReason = reason;
+      if (current.sent) void invoke('storyboard_cancel', { requestId: current.requestId }).catch(() => {});
+      cancelled = true;
+    }
+    return cancelled;
   }, []);
 
   const pause = useCallback(() => {
@@ -855,7 +859,9 @@ export function useIllustrationQueue(
   const finishApplying = useCallback((job: IllustrationJob, adoption: IllustrationAdoption) => {
     const { candidate, manualAttempt } = adoption;
     const samePage = (item: IllustrationJob) => item.workspaceId === job.workspaceId && targetKey(item) === targetKey(job);
-    if (liveJobs.current.some(item => item.id === inflight.current?.id && item.id !== job.id && samePage(item))) cancelDrawing();
+    for (const item of liveJobs.current) {
+      if (item.id !== job.id && inflight.current.has(item.id) && samePage(item)) cancelDrawing('stopped', item.id);
+    }
     const notified = notificationResults.current.get(job.id);
     if (notified?.image === candidate) notified.applied = true;
     const decisionRevision = getProps().getProjectSnapshot()?.state.last_modified;
@@ -932,9 +938,12 @@ export function useIllustrationQueue(
         ? { ...item, status: 'failed', error: targetError(item, context) } : item));
       return;
     }
-    if (!connected || paused || inflight.current) return;
+    if (!connected || paused || inflight.current.size >= 2) return;
+    const parallel = (job: IllustrationJob) => Boolean(parallelPages?.get(job.page.id)) && requiresStudioIllustrationReview(job);
+    const active = [...inflight.current.values()];
     const queued = retained.find(item => item.status === 'queued' && item.language === context.language
-      && !promoting.current.has(illustrationMutationKey(item.workspaceId, item.page.id, item.region?.id)));
+      && !promoting.current.has(illustrationMutationKey(item.workspaceId, item.page.id, item.region?.id))
+      && (active.length === 0 || parallel(item) && active.every(job => job.parallel && job.pageId !== item.page.id)));
     if (!queued) return;
     const chosen = queued.selection ?? selection;
     if (!live.models.canUse(chosen)) {
@@ -944,8 +953,9 @@ export function useIllustrationQueue(
     const pageIndex = context.pages.find(page => page.id === queued.page.id)!.index;
     const job = { ...queued, selection: chosen, appearance: illustrationAppearance(queued, drawingSnapshot, pageIndex) };
     const reviewedWorkflow = job.continuity ?? job.restyle ?? job.autoRefine;
-    const current: RunningJob = { id: job.id, requestId: crypto.randomUUID(), cancelled: false, sent: false, phase: 'drawing' };
-    inflight.current = current;
+    const current: RunningJob & { pageId: string; parallel: boolean } = { id: job.id, pageId: job.page.id, parallel: parallel(job),
+      requestId: crypto.randomUUID(), cancelled: false, sent: false, phase: 'drawing' };
+    inflight.current.set(job.id, current);
     updateJob(job.id, { status: 'drawing', startedAt: performance.now(), selection: chosen, appearance: job.appearance, error: undefined });
 
     void (async () => {
@@ -1101,7 +1111,7 @@ export function useIllustrationQueue(
           error: unavailable ? undefined : localizeAppError(error),
         };
       } finally {
-        if (inflight.current === current) inflight.current = null;
+        if (inflight.current.get(job.id) === current) inflight.current.delete(job.id);
         if (mounted.current) {
           if (applied && candidate) {
             finishApplying(job, candidate);
@@ -1116,7 +1126,7 @@ export function useIllustrationQueue(
         }
       }
     })();
-  }, [baselinePending, connected, finishApplying, getProps, jobs, notifyCompletion, paused, promote, replaceJobs, selection, snapshot.context.language, snapshot.project, t, targetError, updateJob]);
+  }, [baselinePending, connected, finishApplying, getProps, jobs, notifyCompletion, parallelPages, paused, promote, replaceJobs, selection, snapshot.context.language, snapshot.project, t, targetError, updateJob]);
 
   const updateCandidatePreview = (displayed: IllustrationJob, filename: string, event: CandidatePreviewEvent) => {
     const job = liveJobs.current.find(item => item.id === displayed.id);
@@ -1298,8 +1308,8 @@ export function useIllustrationQueue(
   };
 
   const stopJob = (id: string) => {
-    if (inflight.current?.id === id && liveJobs.current.some(job => job.id === id && job.status === 'drawing')
-      && cancelDrawing('requested')) {
+    if (inflight.current.has(id) && liveJobs.current.some(job => job.id === id && job.status === 'drawing')
+      && cancelDrawing('requested', id)) {
       updateJob(id, { stopState: 'stopping' }, 'drawing');
     }
   };
@@ -1385,7 +1395,9 @@ export function useIllustrationQueue(
       live.apply([{ type: 'illustrationBaseline', pageId, ...(regionId && { regionId }), reference }], current.context.lastModified);
       const affected = (job: IllustrationJob) => job.workspaceId === displayed.workspaceId && sameTarget(job, pageId, regionId)
         && !isCompletedJob(job);
-      if (liveJobs.current.some(job => affected(job) && job.id === inflight.current?.id)) cancelDrawing();
+      for (const job of liveJobs.current) {
+        if (affected(job) && inflight.current.has(job.id)) cancelDrawing('stopped', job.id);
+      }
       if (liveJobs.current.some(affected)) replaceJobs(liveJobs.current.map(job => affected(job) ? { ...job, baselineInvalidated: true } : job));
       setNotice({ text: '' });
       return true;

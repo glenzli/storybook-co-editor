@@ -245,12 +245,12 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
   if ((target?.kind === 'character' && actions.some(action => action.type !== 'editCharacter'))
       || (target?.kind === 'style' && actions.some(action => action.type !== 'style'))
       || (target?.kind === 'script' && actions.some(action => action.type !== 'editScript' && action.type !== 'editScenes'
-        && action.type !== 'paginate' && !isScriptContentEdit(action)))
+        && action.type !== 'paginate' && action.type !== 'scriptStructure' && !isScriptContentEdit(action)))
       || ((target?.kind === 'page' || target?.kind === 'region') && actions.some(action => !pageActionWithinScope(action, target)))) return null;
   if (explicitTarget && actions.some(action => (
     (action.type === 'style' && explicitTarget.kind !== 'style')
     || !pageActionWithinScope(action, explicitTarget)
-    || (action.type === 'paginate' && explicitTarget.kind !== 'script')
+    || ((action.type === 'paginate' || action.type === 'scriptStructure') && explicitTarget.kind !== 'script')
     || (explicitTarget.kind === 'region' && action.type !== 'regions' && action.type !== 'illustrate' && action.type !== 'select')
   ))) return null;
   const scriptEdit = actions.find(action => action.type === 'editScript');

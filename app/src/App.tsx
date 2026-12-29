@@ -7,11 +7,10 @@ import { useAiSettings } from './components/ai/aiSettings';
 import { useStudioModels } from './components/studio/studioModels';
 import { createWorkspaceAssets } from './project/instance';
 import { KeyboardShortcutProvider } from './components/shortcuts/KeyboardShortcutProvider';
+import { AppSettingsProvider } from './components/settings/AppSettings';
 
-function AppRoutes() {
+function AppRoutes({ ai, models }: { ai: ReturnType<typeof useAiSettings>; models: ReturnType<typeof useStudioModels> }) {
     const { activeWorkspaceId, instance } = useProject();
-    const ai = useAiSettings();
-    const models = useStudioModels(ai.settings.enabled, ai.settings.agyEnabled);
     const assetBase = instance?.assetBase;
     const assets = useMemo(() => activeWorkspaceId && assetBase ? createWorkspaceAssets(assetBase, activeWorkspaceId) : null,
         [activeWorkspaceId, assetBase]);
@@ -28,13 +27,17 @@ function AppRoutes() {
 }
 
 export default function App() {
+    const ai = useAiSettings();
+    const models = useStudioModels(ai.settings.enabled, ai.settings.agyEnabled);
     return (
         <KeyboardShortcutProvider>
-            <BrowserRouter>
-                <ProjectProvider>
-                    <AppRoutes />
-                </ProjectProvider>
-            </BrowserRouter>
+            <AppSettingsProvider ai={ai} models={models}>
+                <BrowserRouter>
+                    <ProjectProvider>
+                        <AppRoutes ai={ai} models={models} />
+                    </ProjectProvider>
+                </BrowserRouter>
+            </AppSettingsProvider>
         </KeyboardShortcutProvider>
     );
 }

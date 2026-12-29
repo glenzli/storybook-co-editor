@@ -465,6 +465,7 @@ fn shared_mcp_tool(specification: Value) -> Tool {
         name,
         "edit_pages"
             | "edit_cover"
+            | "edit_script_structure"
             | "generate_page"
             | "set_page_layout"
             | "edit_page_regions"

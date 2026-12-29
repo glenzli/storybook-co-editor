@@ -1,10 +1,9 @@
-import { version as appVersion } from '../package.json';
 import { useContext, useEffect, useLayoutEffect, useState, useMemo, useRef, useCallback, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
-import { Image as ImageIcon, BookOpen, Copy, Info, LayoutTemplate, Type, XOctagon, Trash2, ZoomIn } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, Copy, LayoutTemplate, Type, XOctagon, Trash2 } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
@@ -29,6 +28,7 @@ import {
 import { createLogger } from './utils/logger';
 import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
+import { EditorStatusBar } from './components/EditorStatusBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { RightSidebar } from './components/RightSidebar';
 import { CanvasTools, type CanvasTool } from './components/CanvasTools';
@@ -40,7 +40,7 @@ import { ProjectConfigurationDialog } from './components/ProjectConfigurationDia
 import { ScriptPanel, type ScriptDraftRequest } from './components/right-sidebar/ScriptPanel';
 import './components/canvasWorkspace.css';
 import { PageImageContextMenu, type PageImageMenuInfo, type PageImageMenuTarget } from './components/PageImageContextMenu';
-import { AiIntegrationDialog } from './components/ai/AiIntegrationDialog';
+import { useAppSettings } from './components/settings/AppSettings';
 import type { useAiSettings } from './components/ai/aiSettings';
 import { waitForProjectFonts } from './utils/fonts';
 import {
@@ -66,6 +66,7 @@ import { writeElectronicPdf } from './utils/pdfExportFinalizer';
 import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n';
 import { clearPageArtwork, pageHasArtwork, getFrontMatterPageCount, hasPlannedPages } from './editor/pageCollection';
 import { planScriptPages } from './editor/scriptPages';
+import { applyScriptStructure, type ScriptPageOperation, type ScriptPageRemoval } from './editor/scriptStructure';
 import { captureUnambiguousArtworkTarget, resolveArtworkTarget, type ArtworkTarget } from './editor/artworkTargets';
 import { artworkClipboardAction, artworkClipboardFocus, useArtworkClipboard, type ArtworkClipboardFocus,
   type ClipboardCopyNotice } from './editor/artworkClipboard';
@@ -117,13 +118,9 @@ export default function EditorScreen(props: EditorScreenProps) {
 function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const { t, i18n } = useTranslation();
   const menus = useContext(EditorMenuContext);
-  const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
-  const {
-    settings: aiSettings,
-    setEnabled: setAiEnabled,
-    setAgyEnabled,
-    setPolishModel,
-  } = ai;
+  const { overrides: shortcuts } = useKeyboardShortcuts();
+  const { isOpen: appSettingsOpen, openSettings } = useAppSettings();
+  const { settings: aiSettings } = ai;
   const studioEnabled = aiSettings.enabled;
   const isAiAvailable = studioEnabled && models.catalog.length > 0;
   const isCodexAvailable = models.codexAvailable;
@@ -234,9 +231,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [activeContentLanguage, setActiveContentLanguage] = useState(DEFAULT_PROJECT_LANGUAGE);
   
-  // Theme
-  const [isDark, setIsDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
-
   // Sidebar States
   const [isLeftOpen, setIsLeftOpen] = useState(() => localStorage.getItem('isLeftOpen') !== 'false');
   const [isRightOpen, setIsRightOpen] = useState(() => localStorage.getItem('isRightOpen') !== 'false');
@@ -300,7 +294,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const [isPublicationMetadataOpen, setIsPublicationMetadataOpen] = useState(false);
   const [isMissingMetadataPromptOpen, setIsMissingMetadataPromptOpen] = useState(false);
   const [isProjectConfigurationOpen, setIsProjectConfigurationOpen] = useState(false);
-  const [isAiIntegrationOpen, setIsAiIntegrationOpen] = useState(false);
   const [canvasContextMenu, setCanvasContextMenu] = useEditorMenu<PageImageMenuTarget>();
   const canvasMenuIndex = canvasContextMenu ? pageIds.indexOf(canvasContextMenu.pageId) : -1;
   const canvasArtworkCurrent = !canvasContextMenu?.artwork || Boolean(projectState && activeWorkspaceId
@@ -392,36 +385,57 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }));
   }, [activeWorkspaceId, getProjectSnapshot, resolvedContentLanguage, updateProjectState]);
 
+  const confirmScriptPageRemoval = useCallback((plan: ScriptPageRemoval) => (
+    !(plan.removedWithArtwork || plan.removedWithTranslations) || window.confirm(t('rightSidebar.scriptConfirmRemoval', {
+      count: plan.removed, artwork: plan.removedWithArtwork, translations: plan.removedWithTranslations,
+    }))
+  ), [t]);
+
+  const selectAfterScriptChange = useCallback((before: ProjectState, after: ProjectState, inserted?: string) => {
+    const nextIds = getStoryboard(after).page_ids;
+    const selected = getSelectedPageId(before);
+    if (inserted) selectPageId(inserted);
+    else if (!selected || !nextIds.includes(selected)) {
+      const index = selected ? getStoryboard(before).page_ids.indexOf(selected) : 0;
+      selectPageId(nextIds[Math.max(0, Math.min(index, nextIds.length - 1))] ?? null);
+    }
+  }, [getSelectedPageId, selectPageId]);
+
   const applyScriptDraft = useCallback((script: string, expectedScript: string): boolean => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId
         || getProjectLanguage(snapshot.state, resolvedContentLanguage).script !== expectedScript) return false;
     const plan = planScriptPages(snapshot.state, resolvedContentLanguage, script);
-    if (!plan.ok) return false;
-    if ((plan.removedWithArtwork || plan.removedWithTranslations) && !window.confirm(t('rightSidebar.scriptConfirmRemoval', {
-      count: plan.removed, artwork: plan.removedWithArtwork, translations: plan.removedWithTranslations,
-    }))) return false;
-
-    const before = getStoryboard(snapshot.state).page_ids;
-    const selected = getSelectedPageId(snapshot.state);
+    if (!plan.ok || !confirmScriptPageRemoval(plan)) return false;
     try {
       const updated = updateProjectState(plan.updates, {
         workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
       });
       if (!updated) return false;
-      if (plan.structureChanged) {
-        const after = getStoryboard(updated).page_ids;
-        if (!selected || !after.includes(selected)) {
-          const index = selected ? before.indexOf(selected) : 0;
-          selectPageId(after[Math.max(0, Math.min(index, after.length - 1))] ?? null);
-        }
-      }
+      if (plan.structureChanged) selectAfterScriptChange(snapshot.state, updated);
       return true;
     } catch (error) {
       alert(localizeAppError(error));
       return false;
     }
-  }, [activeWorkspaceId, getProjectSnapshot, getSelectedPageId, resolvedContentLanguage, selectPageId, t, updateProjectState]);
+  }, [activeWorkspaceId, confirmScriptPageRemoval, getProjectSnapshot, resolvedContentLanguage, selectAfterScriptChange, updateProjectState]);
+
+  const changeScriptStructure = useCallback((operation: ScriptPageOperation, script: string, expected: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId
+        || getProjectLanguage(snapshot.state, resolvedContentLanguage).script !== expected) throw new Error('STALE_PROJECT_STATE');
+    const base = script === expected ? snapshot.state : {
+      ...snapshot.state, ...updateProjectLanguage(snapshot.state, resolvedContentLanguage, { script }),
+    };
+    const plan = applyScriptStructure(base, resolvedContentLanguage, [operation]);
+    if (!confirmScriptPageRemoval(plan)) return false;
+    const updated = updateProjectState(plan.state, {
+      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+    });
+    if (!updated) return false;
+    selectAfterScriptChange(snapshot.state, updated, plan.selectedPageId);
+    return true;
+  }, [activeWorkspaceId, confirmScriptPageRemoval, getProjectSnapshot, resolvedContentLanguage, selectAfterScriptChange, updateProjectState]);
 
   const handleAddContentLanguage = useCallback((language: string, seed?: ProjectLanguageSeed) => {
     if (!activeWorkspaceId) return;
@@ -459,18 +473,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     getSelectedRegionId,
     selectPageId,
     selectRegionId,
+    confirmScriptPageRemoval,
     updateProjectState,
     prepareGeneration,
   });
-
-  useEffect(() => {
-    const root = window.document.documentElement;
-    if (isDark) {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-  }, [isDark]);
 
   useEffect(() => {
     invoke<string[]>('get_system_fonts').then(fonts => {
@@ -689,36 +695,38 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   useEffect(() => {
     if (activeTab !== 'edit' || !regionSelectionCanClear) return;
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !regionSelectionRef.current || shortcutsOpen || showTrashModal
+      if (event.key !== 'Escape' || !regionSelectionRef.current || appSettingsOpen || showTrashModal
           || !canClearRegionSelectionOnEscape(event, readShortcutDispatchContext(event), Boolean(menus?.hasActive()))) return;
       event.preventDefault();
       clearCanvasSelection();
     };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
-  }, [activeTab, clearCanvasSelection, menus, regionSelectionCanClear, shortcutsOpen, showTrashModal]);
+  }, [activeTab, clearCanvasSelection, menus, regionSelectionCanClear, appSettingsOpen, showTrashModal]);
 
   // Measure viewport and compute canvas scale
   const canvasW = projectState?.canvas_width || DEFAULT_CANVAS_SIZE;
   const canvasH = projectState?.canvas_height || DEFAULT_CANVAS_SIZE;
   
+  const fitCanvas = useCallback(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const style = getComputedStyle(viewport);
+    const padL = parseFloat(style.paddingLeft) || 0;
+    const padR = parseFloat(style.paddingRight) || 0;
+    const padT = parseFloat(style.paddingTop) || 0;
+    const padB = parseFloat(style.paddingBottom) || 0;
+    const availW = viewport.clientWidth - padL - padR;
+    const availH = viewport.clientHeight - padT - padB;
+    if (availW > 0 && availH > 0) setCanvasScale(Math.min(availW / canvasW, availH / canvasH));
+  }, [canvasW, canvasH]);
+
   useEffect(() => {
-    const measure = () => {
-      if (!viewportRef.current) return;
-      const style = getComputedStyle(viewportRef.current);
-      const padL = parseFloat(style.paddingLeft) || 0;
-      const padR = parseFloat(style.paddingRight) || 0;
-      const padT = parseFloat(style.paddingTop) || 0;
-      const padB = parseFloat(style.paddingBottom) || 0;
-      const availW = viewportRef.current.clientWidth - padL - padR;
-      const availH = viewportRef.current.clientHeight - padT - padB;
-      if (availW > 0 && availH > 0) setCanvasScale(Math.min(availW / canvasW, availH / canvasH));
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
+    fitCanvas();
+    const ro = new ResizeObserver(fitCanvas);
     if (viewportRef.current) ro.observe(viewportRef.current);
     return () => ro.disconnect();
-  }, [canvasW, canvasH]);
+  }, [fitCanvas]);
 
   const performElectronicPdfExport = useCallback(async (
     electronicPdfSettings: ElectronicPdfSettings,
@@ -978,8 +986,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [getProjectSnapshot, getSelectedPageId, selectRegionId, updateProjectState]);
 
   const localImportEnabled = isLoaded && activeTab === 'edit' && !isSaving && !showTrashModal
-    && !isAiIntegrationOpen && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
-    && !isProjectConfigurationOpen && !shortcutsOpen;
+    && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
+    && !isProjectConfigurationOpen && !appSettingsOpen;
   const readClipboardImage = useCallback((workspaceId: string) => readArtworkTransfer(() => invoke<ImageImportResult>('import_clipboard_image', { workspaceId })), [readArtworkTransfer]);
   const localImport = useLocalImageImport({
     workspaceId: activeWorkspaceId,
@@ -1063,7 +1071,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   // Keyboard shortcuts for the conversation, saving, history, and page navigation.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (shortcutsOpen) return;
       const action = shortcutActionForEvent(shortcuts, e);
       if (!action || action === 'newWindow' || action === 'openProject' || action === 'sendMessage'
         || !canDispatchAppShortcut(action, readShortcutDispatchContext(e), e)) return;
@@ -1084,7 +1091,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     };
     window.addEventListener('keydown', handler, { capture: true });
     return () => window.removeEventListener('keydown', handler, { capture: true });
-  }, [images.length, isDirty, isSaving, openConversation, saveProject, saveProjectAs, setSelectedIdx, undo, redo, shortcuts, shortcutsOpen]);
+  }, [images.length, isDirty, isSaving, openConversation, saveProject, saveProjectAs, setSelectedIdx, undo, redo, shortcuts]);
 
   const handleClearArtwork = (target: ArtworkTarget) => {
     const current = resolveArtworkTarget(getProjectSnapshot(), target);
@@ -1187,9 +1194,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         openPublicationMetadata={() => setIsPublicationMetadataOpen(true)}
         hasPublicationMetadata={hasPublicationMetadata(activeProjectState?.publication_metadata)}
         openProjectConfiguration={() => setIsProjectConfigurationOpen(true)}
-        openAiIntegration={() => setIsAiIntegrationOpen(true)}
-        isDark={isDark}
-        setIsDark={setIsDark}
+        openAppSettings={openSettings}
       />
 
       {/* Main Area */}
@@ -1220,8 +1225,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             storyPlaceholders={storyPlaceholders}
           />
           {/* Center: Main Canvas */}
-          <main data-canvas-workspace tabIndex={-1} className="canvas-workspace flex min-h-0 flex-1 flex-col overflow-hidden bg-muted">
-            <div className="flex h-11 shrink-0 items-center justify-center gap-1 border-b border-border bg-card px-2"
+          <main data-canvas-workspace tabIndex={-1} className="canvas-workspace flex min-h-0 flex-1 flex-col overflow-hidden bg-card">
+            <div className="flex h-11 shrink-0 items-center justify-center gap-1 px-2"
               role="group" aria-label={t('rightSidebar.canvasTools')} data-canvas-tools>
               {([
                 { tool: 'text', label: 'rightSidebar.canvasTextTool', hint: 'rightSidebar.canvasTextToolHint', Icon: Type },
@@ -1240,7 +1245,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 </button>
               ))}
             </div>
-            <div className="canvas-workspace-body min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div className="canvas-workspace-body min-h-0 min-w-0 flex-1 overflow-hidden bg-muted">
               <div ref={viewportRef} data-canvas-viewport onClick={event => {
                 if (event.button !== 0 || !(event.target instanceof Element)) return;
                 const region = event.target.closest<HTMLElement>('[data-composition-region], [data-region-handle]');
@@ -1414,13 +1419,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 openRedrawRequest={conversationRequests.redraw}
                 openIllustrationNotification={conversationRequests.illustrationNotification}
                 onRevealConversation={showConversation}
-                scriptPanel={<ScriptPanel project={projectState} value={globalScript} apply={applyScriptDraft}
+                scriptPanel={<ScriptPanel key={activeWorkspaceId} project={projectState} value={globalScript} apply={applyScriptDraft}
+                  applyPageText={setGlobalScript} changeStructure={changeScriptStructure} selectedPageId={selectedPageId} onSelectPage={selectPageId}
                   request={conversationRequests.scriptDraft} onCursorChange={setSelectedIdx} onSwitchLanguage={setActiveContentLanguage}
                   contentLanguage={resolvedContentLanguage} />}
                 onActivityChange={setStudioActivity}
                 models={models}
                 polishModel={aiSettings.agyEnabled ? aiSettings.polishModel : null}
-                onSettings={() => setIsAiIntegrationOpen(true)}
+                onSettings={() => openSettings('ai')}
                 onImportImages={() => { void chooseLocalFiles(); }}
                 onCopyArtwork={target => { void handleCopyArtwork(target); }}
                 onClearArtwork={handleClearArtwork}
@@ -1480,8 +1486,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             activeLanguage: resolvedContentLanguage,
             defaultLanguage: defaultContentLanguage,
             projectState,
-            isAiAvailable: isCodexAvailable,
-            codexModels: models.codex.rows,
+            aiEnabled: studioEnabled,
+            models,
             onChange: setActiveContentLanguage,
             onAdd: handleAddContentLanguage,
             onRemove: handleRemoveContentLanguage,
@@ -1496,64 +1502,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
           }}
         />
       )}
-      <AiIntegrationDialog
-        open={isAiIntegrationOpen}
-        onClose={() => setIsAiIntegrationOpen(false)}
-        settings={aiSettings}
-        models={models}
-        onAiEnabledChange={setAiEnabled}
-        onAgyEnabledChange={setAgyEnabled}
-        onPolishModelChange={setPolishModel}
-      />
-
-      {/* Bottom Status Bar */}
-      <footer className="h-10 bg-card border-t border-border flex items-center justify-between px-4 text-xs flex-shrink-0 relative z-20">
-          <div className="flex items-center gap-4 text-muted-foreground">
-             {imgMeta ? (
-                 <>
-                    <span className="flex items-center gap-1"><Info size={14}/> {imgMeta.width} × {imgMeta.height}</span>
-                    {imgMeta.sizeMB && <span>{imgMeta.sizeMB}</span>}
-                 </>
-             ) : (
-                 <span>{t('editor.ready')}</span>
-             )}
-             {isLoaded && <span className="hidden max-w-20 truncate sm:inline" title={t('contentLanguage.label')}>{resolvedContentLanguage}</span>}
-             {activeTab === 'edit' && (
-               <div className="flex items-center gap-2 ml-4 border-l border-border pl-4">
-                 <ZoomIn size={14} className="text-muted-foreground" />
-                 <input 
-                   type="range" 
-                   min="10" max="200" step="1"
-                   value={Math.round(canvasScale * 100)}
-                   onChange={(e) => setCanvasScale(parseInt(e.target.value) / 100)}
-                   className="w-20 accent-primary"
-                 />
-                 <span className="font-mono w-10 text-right">{Math.round(canvasScale * 100)}%</span>
-                 <button 
-                   className="text-muted-foreground hover:text-foreground transition-colors px-1"
-                   onClick={() => {
-                     // Reset to auto-fit
-                     if (viewportRef.current) {
-                       const style = getComputedStyle(viewportRef.current);
-                       const padL = parseFloat(style.paddingLeft) || 0;
-                       const padR = parseFloat(style.paddingRight) || 0;
-                       const padT = parseFloat(style.paddingTop) || 0;
-                       const padB = parseFloat(style.paddingBottom) || 0;
-                       const availW = viewportRef.current.clientWidth - padL - padR;
-                       const availH = viewportRef.current.clientHeight - padT - padB;
-                       setCanvasScale(Math.min(availW / canvasW, availH / canvasH));
-                     }
-                   }}
-                   title={t('editor.fitWindow')}
-                 >
-                   {t('editor.fit')}
-                 </button>
-               </div>
-             )}
-          </div>
-          
-          <span className="font-mono font-bold text-foreground/50">STORYBOOK CO-EDITOR v{appVersion}</span>
-      </footer>
+      <EditorStatusBar image={imgMeta}
+        edition={isLoaded ? { languages: contentLanguages, language: resolvedContentLanguage, onChange: setActiveContentLanguage } : undefined}
+        zoom={activeTab === 'edit' ? { scale: canvasScale, onChange: setCanvasScale, onFit: fitCanvas } : undefined} />
 
       {/* Trash Modal Overlay */}
       {showTrashModal && (

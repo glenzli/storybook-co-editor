@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getProjectLanguageTags } from '../project/languages';
+import type { ScriptPageRemoval } from '../editor/scriptStructure';
 import type { ProjectInfo, ProjectState } from '../project/model';
 import type { WorkspaceAssets } from '../project/instance';
 import { requiresPageComposition } from '../project/pageComposition';
@@ -23,6 +24,7 @@ export interface BridgeHost {
   getSelectedRegionId?: (state: ProjectState) => string | null;
   selectPageId: (pageId: string) => void;
   selectRegionId?: (pageId: string, regionId: string) => void;
+  confirmScriptPageRemoval?: (removed: ScriptPageRemoval) => boolean;
   updateProjectState: (state: ProjectState, guard: { workspaceId: string; expectedLastModified: string }) => ProjectState | null;
   prepareGeneration: StudioDockProps['prepareGeneration'];
 }
@@ -261,6 +263,9 @@ export function useStudioBridge(host: BridgeHost) {
     const { snapshot, language } = requireOpenProject(current, host.workspaceId ?? undefined, expectedLastModified);
     const batch = applyStudioBatch(snapshot.state, language, parseLocalStudioActions(actions), true, current.systemFonts);
     if (batch.illustrations.length > 0) throw new Error('STUDIO_SUBMIT_ILLUSTRATIONS_SEPARATELY');
+    if (batch.scriptPageRemoval && current.confirmScriptPageRemoval?.(batch.scriptPageRemoval) === false) {
+      throw new Error('SCRIPT_PAGE_REMOVAL_CANCELLED');
+    }
     current.updateProjectState(batch.state, { workspaceId: snapshot.workspace_id, expectedLastModified });
     if (batch.selectedPageId) current.selectPageId(batch.selectedPageId);
     if (batch.selectedPageId && batch.selectedRegionId) current.selectRegionId?.(batch.selectedPageId, batch.selectedRegionId);

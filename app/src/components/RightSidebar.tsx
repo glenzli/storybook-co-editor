@@ -142,7 +142,7 @@ export function RightSidebar({
       <aside id={sidebarId} aria-label={t('rightSidebar.tabs')} inert={!isRightOpen}
         data-conversation-sidebar
         style={{ width: isRightOpen ? width : 0 }}
-        className={`relative z-20 flex min-h-0 shrink-0 flex-col overflow-hidden bg-card shadow-xl ${isRightOpen ? 'border-l border-border' : ''} ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}>
+        className={`relative z-20 flex min-h-0 shrink-0 flex-col overflow-hidden bg-card ${!isDraggingState ? 'transition-all duration-300 ease-in-out' : ''}`}>
         <div
           role="separator"
           aria-orientation="vertical"
@@ -173,7 +173,7 @@ export function RightSidebar({
             setSidebarWidth(Math.min(maxWidth, Math.max(MIN_WIDTH, next)));
           }}
         />
-        <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-2">
+        <header className="flex h-11 shrink-0 items-center gap-2 px-2">
           <div role="tablist" aria-label={t('rightSidebar.tabs')} className="flex min-w-0 flex-1 items-center gap-1">
             <button ref={conversationTab} id={conversationTabId} type="button" role="tab"
               data-right-sidebar-tab="conversation" aria-selected={!toolActive} aria-controls={conversationPanelId}
@@ -211,13 +211,13 @@ export function RightSidebar({
         </header>
         <div id={conversationPanelId} role="tabpanel" aria-labelledby={conversationTabId}
           data-right-sidebar-panel="conversation" hidden={toolActive} inert={toolActive}
-          className={toolActive ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden'}>
+          className={toolActive ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border/60'}>
           {conversation}
         </div>
         <div id="canvas-tool-panel" role="tabpanel" aria-labelledby={tool ? toolTabId : undefined}
           data-right-sidebar-panel={tool ?? undefined} data-canvas-tool-panel={tool ?? undefined}
           hidden={!toolActive} inert={!toolActive}
-          className={toolActive ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+          className={toolActive ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border/60' : 'hidden'}>
           {toolPanel}
         </div>
       </aside>

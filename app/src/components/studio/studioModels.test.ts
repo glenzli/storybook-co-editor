@@ -55,8 +55,7 @@ vi.mock('react', async importOriginal => ({ ...await importOriginal<typeof impor
   useMemo: (compute: () => unknown) => compute(), useCallback: (callback: unknown) => callback,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: transport.invoke }));
-// Render real App/AppRoutes while replacing only navigation and project screens.
-// The hook harness keeps AppRoutes mounted as the selected route changes.
+// Render App and its catalog owner while keeping navigation and unrelated UI providers isolated.
 vi.mock('react-router-dom', async () => {
   const { Children, isValidElement } = await import('react');
   return {
@@ -78,6 +77,9 @@ vi.mock('../../ProjectContext', () => ({
 }));
 vi.mock('../shortcuts/KeyboardShortcutProvider', () => ({
   KeyboardShortcutProvider: ({ children }: { children: ReactNode }) => children,
+}));
+vi.mock('../settings/AppSettings', () => ({
+  AppSettingsProvider: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock('../../WelcomeScreen', async () => {
   const { createElement } = await import('react');

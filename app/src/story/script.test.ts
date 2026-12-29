@@ -10,7 +10,6 @@ import {
   remapStoryBodyPages,
   replaceStoryAuthorText,
   replaceStoryRegionText,
-  shiftStoryBodyPageNumbers,
   validateStoryScript,
 } from './script';
 
@@ -101,73 +100,11 @@ describe('story script', () => {
   });
 });
 
-describe('shifting story body page numbers', () => {
-  it('moves and shifts each page group with all secondary slots, preserving tag suffixes and collision checks', () => {
+describe('remapping story body pages', () => {
+  it('moves each page and its secondary captions together', () => {
     const script = '[Cover]Book\n[Cover.2]Extra\n[Title]Title\n[1]One\n[1.2]One B\n[2]Two\n[2.5]Two E';
-    const shifted = shiftStoryBodyPageNumbers(script, { offset: 1 });
-    expect(shifted).toEqual({ script: '[Cover]Book\n[Cover.2]Extra\n[Title]Title\n[2]One\n[2.2]One B\n[3]Two\n[3.5]Two E' });
-    expect(shiftStoryBodyPageNumbers(script, { start: 1, end: 1, offset: 1 })).toEqual({ error: 'collision', page: 2 });
-    expect(shiftStoryBodyPageNumbers('[1.2]A\n[01.2]B', { offset: 1 })).toEqual({ error: 'collision', page: 2 });
     const moved = remapStoryBodyPages(script, 4, 4, index => index === 2 ? 3 : index === 3 ? 2 : index);
     expect(parseStoryScript(moved).pageRegions.get(2)).toEqual(new Map([[1, 'Two'], [5, 'Two E']]));
     expect(parseStoryScript(moved).pageRegions.get(3)).toEqual(new Map([[1, 'One'], [2, 'One B']]));
-  });
-  it('shifts all body labels in place in both directions with exact text and whitespace preservation', () => {
-    const script = 'Draft preface\r\n  [cOvEr]\r\nBook\n\n[作者]\nMica\n\n[扉页]\nTitle\n[000]\nLegacy title\n\n[4]\tFirst \r\n text [7]Inline\n\n[Unknown]\n[-3]\n\n[12]\nLast  \n\n';
-    const shifted = script.replace('[4]', '[5]').replace('[7]', '[8]').replace('[12]', '[13]');
-    expect(shiftStoryBodyPageNumbers(script, { offset: 1 })).toEqual({ script: shifted });
-    expect(shiftStoryBodyPageNumbers(shifted, { offset: -1 })).toEqual({ script });
-    const before = parseStoryScript(script);
-    const after = parseStoryScript(shifted);
-    expect(after.author).toBe(before.author);
-    expect(after.pageText.get(1)).toBe(before.pageText.get(1));
-    expect(after.pageText.get(6)).toBe(before.pageText.get(5));
-    expect(after.pageText.get(9)).toBe(before.pageText.get(8));
-    expect(after.pageText.get(14)).toBe(before.pageText.get(13));
-  });
-
-  it('uses inclusive, optionally open-ended ranges and preserves gaps and future page labels', () => {
-    const script = '[Cover]Book\n[1]One\n[3]Three\n[4]Four\n[10]Ten\n[200]Future';
-    expect(shiftStoryBodyPageNumbers(script, { start: 3, end: 4, offset: 1 })).toEqual({
-      script: '[Cover]Book\n[1]One\n[4]Three\n[5]Four\n[10]Ten\n[200]Future',
-    });
-    expect(shiftStoryBodyPageNumbers(script, { start: 10, offset: -2 })).toEqual({
-      script: '[Cover]Book\n[1]One\n[3]Three\n[4]Four\n[8]Ten\n[198]Future',
-    });
-    expect(shiftStoryBodyPageNumbers(script, { end: 4, offset: 2 })).toEqual({
-      script: '[Cover]Book\n[3]One\n[5]Three\n[6]Four\n[10]Ten\n[200]Future',
-    });
-  });
-
-  it('rejects ranges that would collide with an unchanged page or duplicate a selected label', () => {
-    const script = '[1]First\n[2]Second\n[004]Fourth';
-    expect(shiftStoryBodyPageNumbers(script, { start: 2, end: 2, offset: 2 })).toEqual({ error: 'collision', page: 4 });
-    expect(shiftStoryBodyPageNumbers(script, { start: 2, offset: -1 })).toEqual({ error: 'collision', page: 1 });
-    expect(shiftStoryBodyPageNumbers('[2]Early\n[002]Late', { offset: 1 })).toEqual({ error: 'collision', page: 3 });
-    expect(shiftStoryBodyPageNumbers('[001]First\n[4]Early\n[04]Late', { end: 1, offset: 1 })).toEqual({
-      script: '[2]First\n[4]Early\n[04]Late',
-    });
-  });
-
-  it('rejects invalid intervals, zero targets, and unsafe integers even when a title shifts page indexes', () => {
-    const script = '[0]Legacy cover\n[1]First';
-    expect(shiftStoryBodyPageNumbers(script, { offset: -1 })).toEqual({ error: 'outOfBounds' });
-    for (const options of [{ start: 0, offset: 1 }, { end: -1, offset: 1 }, { start: 3, end: 2, offset: 1 },
-      { offset: 0 }, { offset: 1.5 }, { offset: Infinity }]) {
-      expect(shiftStoryBodyPageNumbers(script, options)).toEqual({ error: 'invalidRange' });
-    }
-
-    const max = Number.MAX_SAFE_INTEGER;
-    expect(shiftStoryBodyPageNumbers(`[${max - 1}]Body`, { offset: 1 })).toEqual({ script: `[${max}]Body` });
-    expect(shiftStoryBodyPageNumbers(`[${max}]Body`, { offset: 1 })).toEqual({ error: 'outOfBounds' });
-    expect(shiftStoryBodyPageNumbers(`[Title]Title\n[${max - 1}]Body`, { offset: 1 })).toEqual({ error: 'outOfBounds' });
-    const withUnsafePage = `[1]First\n[${max + 1}]Legacy large number`;
-    expect(shiftStoryBodyPageNumbers(withUnsafePage, { start: max, offset: -1 })).toEqual({ error: 'outOfBounds' });
-    expect(shiftStoryBodyPageNumbers(withUnsafePage, { end: 1, offset: 1 })).toEqual({ script: withUnsafePage.replace('[1]', '[2]') });
-  });
-
-  it('reports an empty selection and leaves non-body labels alone', () => {
-    expect(shiftStoryBodyPageNumbers('[Cover]Book\n[Author]Mica\n[Title]\n[0]\n[-1]', { offset: 1 })).toEqual({ error: 'noMatches' });
-    expect(shiftStoryBodyPageNumbers('[2]Two\n[4]Four', { start: 3, end: 3, offset: 1 })).toEqual({ error: 'noMatches' });
   });
 });

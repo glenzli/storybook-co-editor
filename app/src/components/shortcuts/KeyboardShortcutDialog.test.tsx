@@ -3,12 +3,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { enUS } from '../../i18n/locales/en-US';
 import { ShortcutSettingsStore, type ShortcutStoreState } from '../../editor/shortcutSettingsStore';
 import { shortcutKeycapSlots, type ShortcutOverrides } from '../../editor/keyboardShortcuts';
-import { KeyboardShortcutDialog } from './KeyboardShortcutDialog';
+import { KeyboardShortcutSettings } from './KeyboardShortcutSettings';
 import { EditorHeader } from '../EditorHeader';
 
 const selected = vi.hoisted(() => ({ overrides: {} as ShortcutOverrides }));
 vi.mock('./KeyboardShortcutProvider', () => ({
-  useKeyboardShortcuts: () => ({ overrides: selected.overrides, dialogOpen: false, openDialog: vi.fn() }),
+  useKeyboardShortcuts: () => ({ overrides: selected.overrides }),
 }));
 vi.mock('../../i18n', () => ({ localizeAppError: String }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({
@@ -18,8 +18,6 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({
     return typeof value === 'string' ? value.replace(/{{(\w+)}}/g, (_, name: string) => String(values[name] ?? '')) : key;
   },
 }) }));
-vi.mock('../LanguageSwitcher', () => ({ LanguageSwitcher: () => null }));
-vi.mock('../LicenseNoticeButton', () => ({ LicenseNoticeButton: () => null }));
 
 describe('shortcut settings and action labels', () => {
   it('renders all four command groups, custom and unassigned bindings, and explicit recovery controls', () => {
@@ -28,15 +26,15 @@ describe('shortcut settings and action labels', () => {
       record: { revision: 'r1', overrides }, overrides, valid: true, loading: false, saving: false, readError: null, saveError: null,
     };
     const store = new ShortcutSettingsStore();
-    const markup = renderToStaticMarkup(<KeyboardShortcutDialog state={state} store={store} onClose={vi.fn()} />);
-    expect(markup).toContain('data-keyboard-shortcuts-dialog');
+    const markup = renderToStaticMarkup(<KeyboardShortcutSettings state={state} store={store} />);
+    expect(markup).toContain('data-keyboard-shortcuts-settings');
     expect(markup.match(/data-shortcut-command=/g)).toHaveLength(10);
     for (const group of ['File', 'Edit', 'Conversation', 'Page navigation']) expect(markup).toContain(`aria-label="${group}"`);
     expect(markup).toContain('data-shortcut-binding="Meta+Enter"');
     expect(markup).toContain('Unassigned');
     expect(markup).toContain('data-shortcut-reset-all');
-    const corrupted = renderToStaticMarkup(<KeyboardShortcutDialog state={{ ...state, record: null, overrides: {},
-      readError: 'KEYBOARD_SHORTCUT_SETTINGS_CORRUPT' }} store={store} onClose={vi.fn()} />);
+    const corrupted = renderToStaticMarkup(<KeyboardShortcutSettings state={{ ...state, record: null, overrides: {},
+      readError: 'KEYBOARD_SHORTCUT_SETTINGS_CORRUPT' }} store={store} />);
     expect(corrupted).toContain('data-shortcut-error');
     expect(corrupted.match(/<button[^>]*data-shortcut-reset-all[^>]*>/)?.[0]).not.toMatch(/\sdisabled(?:=|\s|>)/);
   });
@@ -46,7 +44,7 @@ describe('shortcut settings and action labels', () => {
     const state: ShortcutStoreState = {
       record: { revision: 'r1', overrides }, overrides, valid: true, loading: false, saving: false, readError: null, saveError: null,
     };
-    const markup = renderToStaticMarkup(<KeyboardShortcutDialog state={state} store={new ShortcutSettingsStore()} onClose={vi.fn()} />);
+    const markup = renderToStaticMarkup(<KeyboardShortcutSettings state={state} store={new ShortcutSettingsStore()} />);
     const chords = Array.from(markup.matchAll(/<button[^>]*data-shortcut-binding="([^"]*)"[^>]*>[\s\S]*?<\/button>/g));
     expect(chords).toHaveLength(12);
     for (const [button, binding] of chords) {
@@ -70,7 +68,7 @@ describe('shortcut settings and action labels', () => {
       saveProject={action} saveProjectAs={action} closeProject={action} openProject={action} openNewWindow={action}
       exportElectronicPdf={action} exportWebPublication={action} isPublicationExportBusy={false}
       openPublicationMetadata={action} hasPublicationMetadata={false} openProjectConfiguration={action}
-      openAiIntegration={action} isDark={false} setIsDark={action} />);
+      openAppSettings={action} />);
     const newWindow = markup.match(/<button[^>]*data-storybook-new-window[^>]*>/)?.[0];
     const open = markup.match(/<button[^>]*data-storybook-open-project[^>]*>/)?.[0];
     expect(newWindow).toContain('aria-keyshortcuts="Control+J"');

@@ -10,6 +10,7 @@ import {
   renameProjectLanguage,
   resolveProjectLanguageState,
   routeProjectLanguageUpdates,
+  suggestNewContentLanguage,
   updateProjectLanguageScript,
   updateProjectLanguage,
 } from './languages';
@@ -38,6 +39,12 @@ describe('project content languages', () => {
   it('normalizes BCP 47 language tags', () => {
     expect(normalizeProjectLanguageTag('en_us')).toBe('en-US');
     expect(normalizeProjectLanguageTag('not a language')).toBeNull();
+  });
+
+  it('suggests a language the book has not already added, including canonical aliases', () => {
+    expect(suggestNewContentLanguage(['zh-CN'], 'zh-CN')).toBe('en-US');
+    expect(suggestNewContentLanguage(['en-US'], 'en-US')).toBe('zh-CN');
+    expect(suggestNewContentLanguage(['zh-CN', 'en_us'], 'zh-CN')).toBe('zh-TW');
   });
 
   it('adds an independent language', () => {

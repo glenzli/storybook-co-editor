@@ -14,8 +14,8 @@ const POLISH_MODEL_STORAGE_KEY = 'storybook-ai-polish-model';
 
 export function loadAiSettings(storage: Pick<Storage, 'getItem'>): AiSettings {
   return {
-    enabled: storage.getItem(ENABLED_STORAGE_KEY) === 'true',
-    agyEnabled: storage.getItem(AGY_ENABLED_STORAGE_KEY) === 'true',
+    enabled: storage.getItem(ENABLED_STORAGE_KEY) !== 'false',
+    agyEnabled: storage.getItem(AGY_ENABLED_STORAGE_KEY) !== 'false',
     polishModel: storage.getItem(POLISH_MODEL_STORAGE_KEY) || null,
   };
 }

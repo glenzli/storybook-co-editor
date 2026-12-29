@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { Archive, ChevronLeft, ChevronRight, LayoutTemplate } from 'lucide-react';
+import { ChevronLeft, ChevronRight, LayoutTemplate, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
 import { useEditorMenu } from '../editor/editorMenus';
@@ -117,21 +117,21 @@ export function LeftSidebar({
 
   return <>
     <aside id={sidebarId} data-page-sidebar aria-label={t('sidebar.pages')} inert={!isLeftOpen}
-      className={`storybook-pages-sidebar relative overflow-hidden border-r border-border bg-card flex flex-col z-20 shadow-xl ${!resizing ? 'transition-all duration-300 ease-in-out' : ''}`}
+      className={`storybook-pages-sidebar relative overflow-hidden bg-card flex flex-col z-20 ${!resizing ? 'transition-all duration-300 ease-in-out' : ''}`}
       style={{ width: isLeftOpen ? sidebarWidth : 0 }}>
-      <div data-pages-toolbar className="storybook-pages-header relative flex h-11 w-full shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+      <div data-pages-toolbar className="storybook-pages-header relative flex h-11 w-full shrink-0 items-center justify-between gap-2 px-3">
         <div className="flex min-w-0 items-center gap-2">
           <LayoutTemplate size={16} className="storybook-pages-icon shrink-0 text-primary" aria-hidden="true" />
           <h2 className="truncate text-sm font-medium">{t('sidebar.pages')}</h2>
         </div>
         <div className="storybook-pages-actions flex shrink-0 items-center gap-1">
           <button type="button" onClick={handleOpenTrash} title={t('sidebar.trash')} aria-label={t('sidebar.trash')}
-            className="inline-flex items-center justify-center rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted">
-            <Archive size={16} aria-hidden="true" />
+            className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            <Trash2 size={16} aria-hidden="true" />
           </button>
         </div>
       </div>
-      <div ref={thumbnails} className="relative min-h-0 w-full flex-1 space-y-4 overflow-y-auto p-4">
+      <div ref={thumbnails} className="relative min-h-0 w-full flex-1 space-y-4 overflow-y-auto border-t border-border/60 p-4">
         {pageIds.length === 0 ? <p className="mt-10 text-center text-sm text-muted-foreground">{t('sidebar.noPages')}</p>
           : pageIds.map((pageId, index) => <PageThumbnailItem key={pageId} pageId={pageId} idx={index}
             isSelected={selectedIdx === index} onSelect={selectPageId} onContextMenu={onContextMenu}

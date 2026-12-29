@@ -5,6 +5,7 @@ import { adoptPageRegionArtwork, setPageLayout } from '../project/pageCompositio
 import { getStoryboard, isStoryPlaceholder } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
 import { parseScriptPages, planScriptPages } from './scriptPages';
+import { applyScriptStructure, retainScriptBodySlots } from './scriptStructure';
 
 const bookPrint: PrintSettings = {
   has_back_cover: true, paper_size: 'A4', paper_orientation: 'portrait', book_size: 'A5',
@@ -26,6 +27,71 @@ function successful(result: ReturnType<typeof planScriptPages>) {
   if (!result.ok) throw new Error(JSON.stringify(result.issue));
   return result;
 }
+
+describe('explicit script page operations', () => {
+  it('inserts and moves by ID with identical captions, compositions, edition typography, notes and fixed back cover', () => {
+    const text = '[Cover]Book\n[Title]Title\n[1]Same\n[1.2]Aside\n[2]Same\n[2.2]Aside\n[3]Back';
+    const translation = '[封面]书\r\n[扉页]扉\r\n[1]甲\r\n[02]乙\r\n[02.2]补充\r\n[3]封底\r\n[8]未分页译文  \r\n';
+    let original = { ...book(text, ['front.png', 'title.png', 'first.png', 'second.png', 'back.png'], translation), print_settings: bookPrint };
+    original = { ...original, ...setPageLayout(original, 'old-3', 'columns') };
+    original = { ...original, ...adoptPageRegionArtwork(original, 'old-3', 'image-2', 'second-right.png') };
+    original.languages!['zh-CN'].page_text_overrides = { '3': { font_size: 26 } };
+    original.page_settings = { '3': { print_only: true } };
+    const { state, selectedPageId } = applyScriptStructure(original, 'zh-CN', [
+      { action: 'insert', at: { pageId: 'old-2', side: 'after' }, text: '新段', scene: 'A new scene' },
+      { action: 'move', pageId: 'old-3', at: { pageId: 'old-2', side: 'before' } },
+    ]);
+
+    expect(getStoryboard(state).page_ids).toEqual(['old-0', 'old-1', 'old-3', 'old-2', selectedPageId, 'old-4']);
+    expect(state.visible_images.slice(0, 4)).toEqual(['front.png', 'title.png', original.visible_images[3], 'first.png']);
+    expect(state.page_compositions?.['old-3']).toEqual(original.page_compositions?.['old-3']);
+    expect(state.storyboard?.scenes).toEqual({ 'old-3': 'Illustration notes', [selectedPageId!]: 'A new scene' });
+    expect(state.page_settings).toEqual({ '2': { print_only: true } });
+    expect(state.languages?.['zh-CN'].page_text_overrides).toEqual({ '2': { font_size: 26 } });
+    const translated = state.languages!['zh-CN'].script;
+    expect(parseStoryScript(translated).pageRegions.get(2)).toEqual(new Map([[1, '乙'], [2, '补充']]));
+    expect(parseStoryScript(translated).pageText.get(4)).toBe('新段');
+    expect(translated).toContain('[8]未分页译文  \r\n');
+    expect(state.languages?.['en-US'].script).toContain('[3]');
+    expect(successful(planScriptPages(state, 'en-US', state.languages!['en-US'].script)).structureChanged).toBe(false);
+  });
+
+  it('deletes the addressed translated page, trashes its art, and leaves the original state as an undo snapshot', () => {
+    const original = book('[1]Same\n[2]Same', ['cover.png', 'red.png', 'blue.png'], '[1]红\n[2]蓝');
+    const result = applyScriptStructure(original, 'en-US', [{ action: 'delete', pageId: 'old-1' }]);
+    expect(result).toMatchObject({ removed: 1, removedWithArtwork: 1, removedWithTranslations: 1 });
+    expect(result.state.storyboard?.page_ids).toEqual(['old-0', 'old-2']);
+    expect(result.state.visible_images).toEqual(['cover.png', 'blue.png']);
+    expect(result.state.trashed_images).toEqual(['red.png']);
+    expect(result.state.languages?.['zh-CN'].script).toBe('[1]蓝');
+    expect(original.visible_images).toEqual(['cover.png', 'red.png', 'blue.png']);
+    expect(original.languages?.['zh-CN'].script).toBe('[1]红\n[2]蓝');
+  });
+
+  it('keeps legacy artwork-only pages in the same stored tag format after inserting and reopening in Raw', () => {
+    const oldBook = { ...book('', ['cover.png', 'legacy.png']), languages: undefined, storyboard: undefined, global_script: '[Cover]Old book' };
+    const { state } = applyScriptStructure(oldBook, 'en-US', [{ action: 'insert', at: { pageId: 'legacy-1', side: 'after' } }]);
+    expect(state.visible_images[2]).toBe('legacy.png');
+    expect(state.storyboard?.page_ids[2]).toBe('legacy-2');
+    expect(state.global_script).toBe(state.languages!['en-US'].script);
+    expect(state.global_script).toMatch(/\[Cover\]Old book\s+\[1\]\s+\[2\]/);
+    expect(successful(planScriptPages(state, 'en-US', state.global_script!)).structureChanged).toBe(false);
+  });
+
+  it('fills omitted legacy body tags when setting a caption through Pages without requiring repagination', () => {
+    const old = book('[Cover]Legacy', ['cover.png', 'untitled.png', 'second.png']);
+    const text = retainScriptBodySlots(old, 'en-US', '[Cover]Legacy\n\n[2]New caption');
+    expect(text).toMatch(/\[1\]\s+\[2\]New caption/);
+    expect(successful(planScriptPages(old, 'en-US', text)).structureChanged).toBe(false);
+  });
+
+  it('rejects protected pages and a batch that would attach orphaned translated text', () => {
+    const state = { ...book('[1]First', ['cover.png', 'first.png', 'back.png'], '[4]未来'), print_settings: bookPrint };
+    expect(() => applyScriptStructure(state, 'en-US', [{ action: 'delete', pageId: 'old-2' }])).toThrow('SCRIPT_FIXED_PAGE');
+    expect(() => applyScriptStructure(state, 'en-US', [{ action: 'insert' }, { action: 'insert' }])).toThrow('SCRIPT_STRUCTURE_REVIEW_RAW|zh-CN');
+    expect(state.visible_images).toEqual(['cover.png', 'first.png', 'back.png']);
+  });
+});
 
 describe('formatted script page structure', () => {
   it('hydrates a new title plus fifteen body labels and the ninth secondary slot using existing page IDs', () => {

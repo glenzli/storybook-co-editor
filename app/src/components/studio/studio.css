@@ -37,6 +37,16 @@
   --studio-send-idle-text: #98aac8;
   --studio-track: #313846;
 }
+
+:root[data-ui-palette]:not([data-ui-palette='monochrome']) .studio-dock {
+  --studio-blue: hsl(var(--palette-hue) 49% 30%);
+  --studio-blue-text: hsl(var(--primary));
+  --studio-blue-fill: hsl(var(--ring));
+  --studio-blue-soft: color-mix(in srgb, hsl(var(--primary)) 10%, var(--studio-surface));
+  --studio-focus: hsl(var(--ring));
+  --studio-send-idle: hsl(var(--muted));
+  --studio-send-idle-text: hsl(var(--muted-foreground));
+}
 .studio-dock [hidden] { display: none; }
 .studio-dock button, .studio-dock select { cursor: pointer; }
 .studio-dock button:disabled, .studio-dock select:disabled { opacity: .52; cursor: default; }
@@ -156,6 +166,23 @@
 .studio-target-chip > .studio-target-remove { flex: none; padding-inline: 3px 5px; }
 .studio-composer-target[data-studio-feedback-target] .studio-target-chip { max-width: 54%; }
 .studio-composer-target[data-studio-feedback-target] .studio-auto-refine-control { margin-inline-start: auto; flex: none; }
+.studio-scope-switch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  padding: 3px 6px;
+  min-height: 24px;
+  border-radius: 6px;
+  color: var(--studio-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.studio-scope-switch:hover { background: var(--studio-quiet); }
+.studio-scope-switch[aria-checked="true"] { background: var(--studio-blue-soft); color: var(--studio-blue-text); }
+.studio-composer-target[data-studio-feedback-target] .studio-scope-switch { margin-inline-start: 0; }
+.studio-background-chats { margin: 0 4px 5px; }
 .studio-target-warning { display: flex; flex-wrap: wrap; align-items: start; gap: 2px 8px; margin: 5px 4px 0; }
 .studio-target-warning > p { overflow-wrap: anywhere; }
 .studio-target-picker {
@@ -859,6 +886,7 @@
 }
 @container story-studio (max-width: 330px) {
   .studio-model-chevron { display: none; }
+  .studio-scope-switch > svg { display: none; }
 }
 @container story-studio (max-width: 300px) {
   .studio-composer { padding-inline: 8px; }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessageSquare, Palette, Plus, Settings2, Sparkles, Square, UsersRound, X } from 'lucide-react';
+import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessagesSquare, MessageSquare, Palette, Plus, Settings, Sparkles, Square, UsersRound, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { localizeAppError } from '../../i18n';
@@ -21,6 +21,7 @@ import { StudioComposerMaterials } from './StudioComposerMaterials';
 import { StudioConversationHistory } from './StudioConversationHistory';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { StudioModelPicker } from './StudioModelPicker';
+import { StudioPageChat, type StudioChatSession } from './StudioPageChats';
 import { StudioStyleTools } from './StudioStyleTools';
 import { polishDraftSelection, studioModelName, type StudioModelSelection } from './studioModels';
 import { StudioHistory, StudioManuscriptPanel, StudioPaginationPanel, StudioRecentResult,
@@ -42,6 +43,7 @@ type ManuscriptFocus = 'manuscript';
 type CandidateBase = { id: string; image: string; variant: number };
 type PageFeedbackBasis = { language: string; version: string; candidate?: CandidateBase; draftScene?: StudioDirectionDraft; maxAttempts?: number };
 type SelectedTarget = Pick<StudioTargetOption, 'target' | 'label'> & { feedback?: PageFeedbackBasis; pagination?: 'new' | 'revise' };
+type ConversationDraft = { message: string; target: SelectedTarget | null; polishOverride: StudioModelSelection | null };
 type Picker = { mention: StudioTargetMention | null; highlighted: number };
 type PendingReveal = { kind: 'page'; pageId: string; language: string; regionId?: string; jobId?: string; focus?: boolean } | { kind: 'character'; id?: string; candidateId?: string }
   | { kind: 'style'; candidateId: string };
@@ -61,6 +63,7 @@ type StudioSessionProps = StudioDockProps & {
   registerConversationFlush: (workspaceId: string, flush: (mode: 'switch' | 'save-as') => Promise<() => void>) => () => void;
 };
 const COMPOSER_LIMIT = 8000;
+const emptyConversationDraft: ConversationDraft = { message: '', target: null, polishOverride: null };
 
 export function StudioDock(props: StudioSessionProps) {
   return <StudioSession key={props.workspaceId} {...props} />;
@@ -74,7 +77,7 @@ function feedbackVersion(page: StudioPageContext, artwork?: string, region?: Stu
 
 function StudioSession(props: StudioSessionProps) {
   const { t } = useTranslation();
-  const { overrides: shortcuts, dialogOpen: shortcutsOpen } = useKeyboardShortcuts();
+  const { overrides: shortcuts } = useKeyboardShortcuts();
   const { project, workspaceId, assets, language, selectedIndex, selectedRegionId, systemFonts } = props;
   const { panelActive, focusRequest, openManuscriptRequest, openScriptRequest, openRedrawRequest, openIllustrationNotification,
     onActivityChange, selectPage, onRevealConversation } = props;
@@ -99,7 +102,7 @@ function StudioSession(props: StudioSessionProps) {
   const handledNotification = useRef<number | null>(null);
   const pendingCaret = useRef<number | null>(null);
   const composing = useRef(false);
-  const composerSource = useRef<StudioComposerSource>({ kind: 'user' });
+  const composerSources = useRef(new Map<string, StudioComposerSource>());
   const drawerNavigation = useRef(0);
   const historyScroll = useRef({ top: 0, follow: true, visible: false });
   const handledRequests = useRef({ focus: 0, manuscript: 0, script: 0 });
@@ -112,13 +115,32 @@ function StudioSession(props: StudioSessionProps) {
   const [drawer, setDrawer] = useState<Drawer>('history');
   const [manuscriptFocus, setManuscriptFocus] = useState<ManuscriptFocus | null>(null);
   const [attachmentMenu, setAttachmentMenu] = useEditorMenuFlag('studio');
-  const [message, setMessage] = useState('');
-  const clearMessage = useCallback(() => {
-    composerSource.current = updateStudioComposerSource(composerSource.current, '');
-    setMessage('');
+  const [pageConversations, setPageConversations] = useState(new Map<string, boolean>());
+  const [pageChats, setPageChats] = useState(new Map<string, StudioChatSession>());
+  const setPageChat = useCallback((pageId: string, session: StudioChatSession) => {
+    setPageChats(current => new Map(current).set(pageId, session));
   }, []);
-  const [polishOverride, setPolishOverride] = useState<StudioModelSelection | null>(null);
-  const [target, setTarget] = useState<SelectedTarget | null>(null);
+  const currentEditablePageId = currentPage?.editable ? currentPage.id : undefined;
+  const pageScope = currentEditablePageId && pageConversations.get(currentEditablePageId) ? currentEditablePageId : undefined;
+  const scopeKey = pageScope ?? '';
+  const activeScope = useRef(scopeKey);
+  const [conversationDrafts, setConversationDrafts] = useState(new Map<string, ConversationDraft>());
+  const { message, target, polishOverride } = conversationDrafts.get(scopeKey) ?? emptyConversationDraft;
+  const updateDraft = useCallback((update: (draft: ConversationDraft) => ConversationDraft) => {
+    setConversationDrafts(current => new Map(current).set(scopeKey, update(current.get(scopeKey) ?? emptyConversationDraft)));
+  }, [scopeKey]);
+  const setMessage = useCallback((value: string) => updateDraft(draft => ({ ...draft, message: value })), [updateDraft]);
+  const setTarget = useCallback((value: SelectedTarget | null | ((previous: SelectedTarget | null) => SelectedTarget | null)) => {
+    updateDraft(draft => ({ ...draft, target: typeof value === 'function' ? value(draft.target) : value }));
+  }, [updateDraft]);
+  const setPolishOverride = useCallback((value: StudioModelSelection | null) => {
+    updateDraft(draft => ({ ...draft, polishOverride: value }));
+  }, [updateDraft]);
+  const readComposerSource = () => composerSources.current.get(scopeKey) ?? { kind: 'user' as const };
+  const clearMessage = useCallback(() => {
+    composerSources.current.delete(scopeKey);
+    setMessage('');
+  }, [scopeKey, setMessage]);
   const [picker, setPicker] = useEditorMenu<Picker>('studio');
   const closeStudioMenus = useCloseMenuArea('studio');
   const [dismissedClarification, setDismissedClarification] = useState<string | null>(null);
@@ -133,22 +155,27 @@ function StudioSession(props: StudioSessionProps) {
   const provider = selection.provider ?? 'codex';
   const providerCatalog = models[provider];
   const drawingReady = props.enabled && models.codexAvailable;
-  const queue = useIllustrationQueue(getProps, models.codexSelection, drawingReady, { project, context });
+  const queue = useIllustrationQueue(getProps, models.codexSelection, drawingReady, { project, context }, pageConversations);
   const queueTools = useMemo(() => ({ prepareRequests: queue.prepareRequests, getPendingJobs: queue.getPendingJobs,
     getJobOutcome: queue.getJobOutcome, getJobOutcomes: queue.getJobOutcomes, refine: queue.refine }),
   [queue.prepareRequests, queue.getPendingJobs, queue.getJobOutcome, queue.getJobOutcomes, queue.refine]);
   const illustrationRevision = JSON.stringify(queue.jobs.map(job => [job.id, job.status, job.stale, job.decisionRevision, job.error]));
-  const chat = useStudioChat(getProps, selection, props.enabled, queue.enqueue, queueTools, { workspaceId, illustrationRevision });
-  const materials = useStudioMaterials(getProps);
+  const bookDraft = conversationDrafts.get('');
+  const bookSelection = models.agyEnabled && bookDraft?.polishOverride ? bookDraft.polishOverride : models.selection;
+  const bookChat = useStudioChat(getProps, bookSelection, props.enabled, queue.enqueue, queueTools, { workspaceId, illustrationRevision });
+  const pageChat = pageScope ? pageChats.get(pageScope) : undefined;
+  const loadingPageChat = Boolean(pageScope && !pageChat);
+  const chat = pageChat ?? bookChat;
+  const materials = useStudioMaterials(getProps, scopeKey);
   const source = materials.draft?.text ?? board.source;
   const attachedSource = materials.draft?.attached && source.trim() ? source : undefined;
   const { references, characters } = board;
   const styleTools = useStudioStyleTools(getProps, workspaceId, context.style, panelActive && drawer === 'style');
-  const canPaginate = canPaginateStudio(props.project, context);
+  const canPaginate = !pageScope && canPaginateStudio(props.project, context);
   const { registerStudioTools } = props;
   const { importPaths, importFiles } = materials;
   const modelReady = connected && models.canUse(selection);
-  const ready = modelReady && chat.conversationReady;
+  const ready = modelReady && chat.conversationReady && !loadingPageChat;
   const attachmentsFull = materials.attachments.length >= MAX_STUDIO_ATTACHMENTS;
   const canAttachPageArt = Boolean(currentPage?.role === 'body' && currentPage.hasImage && !currentPage.composed);
   const pageJobs = queue.jobs.filter(job => job.page.id === currentPage?.id && job.language === context.language);
@@ -179,10 +206,12 @@ function StudioSession(props: StudioSessionProps) {
       clearArtwork: () => props.onClearArtwork(target),
     } : {};
   };
-  const options = useMemo(() => studioTargetOptions(t, context), [context, t]);
+  const allTargets = useMemo(() => studioTargetOptions(t, context), [context, t]);
+  const options = useMemo(() => pageScope ? allTargets.filter(option => studioTargetPageId(option.target) === pageScope) : allTargets,
+    [allTargets, pageScope]);
   const matches = useMemo(() => filterStudioTargets(options, picker?.mention?.query ?? ''), [options, picker?.mention?.query]);
   const highlighted = picker && matches.length ? Math.min(picker.highlighted, matches.length - 1) : -1;
-  const targetLabel = (value: StudioTarget) => options.find(option => studioTargetKey(option.target) === studioTargetKey(value))?.label;
+  const targetLabel = (value: StudioTarget) => allTargets.find(option => studioTargetKey(option.target) === studioTargetKey(value))?.label;
   const liveTargetLabel = target ? targetLabel(target.target) : undefined;
   const pinnedPageId = studioTargetPageId(target?.target);
   const pinnedRegionId = target?.target.kind === 'region' ? target.target.id : undefined;
@@ -209,7 +238,8 @@ function StudioSession(props: StudioSessionProps) {
   const composerPlaceholder = t(feedback?.maxAttempts !== undefined ? 'studio.continuous.composerHint'
     : feedback ? 'studio.refinePagePrompt' : revision ? 'studio.reviseProposal' : 'studio.emptyPrompt');
   const sendLabel = t('studio.send');
-  const targetWarning = target && !liveTargetLabel ? t('studio.targetUnavailable')
+  const targetWarning = pageScope && target && studioTargetPageId(target.target) !== pageScope ? t('studio.pageConversationOnly')
+    : target && !liveTargetLabel ? t('studio.targetUnavailable')
     : feedback && feedback.language !== context.language ? t('studio.feedbackLanguageChanged', { language: feedback.language })
       : candidate && !baseJob ? t('studio.feedbackCandidateUnavailable')
       : basisChanged ? t('studio.feedbackBaseChanged')
@@ -235,22 +265,44 @@ function StudioSession(props: StudioSessionProps) {
   const characterAdopting = chat.characterDesign.candidates.some(candidate => candidate.adopting);
   const styleReview = chat.styleDesign.candidates.some(candidate => !candidate.adopting);
   const styleAdopting = chat.styleDesign.candidates.some(candidate => candidate.adopting);
+  const backgroundChats = [bookChat, ...pageChats.values()].filter(session => session !== chat && session.phase).length;
   const activity = queueNeedsReview || chat.proposal || characterReview || styleReview || latestClarification ? 'review'
-    : queueActive || chat.phase || characterAdopting || styleAdopting || styleTools.active ? 'working' : 'idle';
-  const pendingIllustration = queueActive || queueNeedsReview || queue.jobs.some(job => job.status === 'queued');
-  const canNewConversation = Boolean(chat.archive && (chat.archive.summary || chat.archive.loadError) && !chat.archive.busy
+    : queueActive || chat.phase || backgroundChats || characterAdopting || styleAdopting || styleTools.active ? 'working' : 'idle';
+  const pendingIllustration = queue.jobs.some(job => (!pageScope || job.page.id === pageScope)
+    && ['queued', 'drawing', 'applying', 'review'].includes(job.status));
+  const canNewConversation = Boolean(!loadingPageChat && chat.archive && (chat.archive.summary || chat.archive.loadError) && !chat.archive.busy
     && !chat.archive.leaving && !chat.phase && !chat.proposal && !chat.characterDesign.candidates.length
     && !chat.styleDesign.candidates.length && !pendingIllustration && !materials.loading);
 
   useLayoutEffect(() => props.registerConversationFlush(workspaceId, async mode => {
-    if (mode === 'switch' && (queue.jobs.some(job => job.status === 'applying') || characterAdopting || styleAdopting)) {
+    if (mode === 'switch' && (queue.jobs.some(job => job.status === 'applying')
+      || bookChat.characterDesign.candidates.some(candidate => candidate.adopting)
+      || bookChat.styleDesign.candidates.some(candidate => candidate.adopting))) {
       throw new Error('STORYBOARD_CONVERSATION_BUSY');
     }
     if (mode === 'switch' && queueActive) queue.pause();
-    return chat.prepareWorkspaceChange(mode);
+    const sessions = [bookChat, ...pageChats.values()];
+    const flushes = await Promise.allSettled(sessions.map(session => session.prepareWorkspaceChange(mode)));
+    const release = () => flushes.forEach(result => { if (result.status === 'fulfilled') result.value(); });
+    const failed = flushes.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') {
+      release();
+      throw failed.reason;
+    }
+    return release;
   }));
 
   useEffect(() => { onActivityChange(activity); }, [activity, onActivityChange]);
+
+  useLayoutEffect(() => {
+    if (activeScope.current === scopeKey) return;
+    activeScope.current = scopeKey;
+    drawerNavigation.current += 1;
+    historyScroll.current.follow = true;
+    setPicker(null);
+    setAttachmentMenu(false);
+    setError('');
+  }, [scopeKey, setAttachmentMenu, setPicker]);
 
   const openDrawer = useCallback((section: Drawer, focus: ManuscriptFocus | null = null) => {
     drawerNavigation.current += 1;
@@ -601,7 +653,7 @@ function StudioSession(props: StudioSessionProps) {
     const navigation = drawerNavigation.current;
     const sendingLanguage = context.language;
     const result = await send();
-    if (!result || navigation !== drawerNavigation.current || !getProps().panelActive) return;
+    if (!result || scopeKey !== activeScope.current || navigation !== drawerNavigation.current || !getProps().panelActive) return;
     if (result.revealTarget) revealTarget(result.revealTarget, sendingLanguage);
     else if (result.destination === 'proposal') openDrawer('proposal');
   };
@@ -644,7 +696,7 @@ function StudioSession(props: StudioSessionProps) {
     setPicker(null);
     setError('');
     textarea.current?.focus({ preventScroll: true });
-  }, [board, context.language, getSceneDraft, getProps, project.visible_images, setPicker, t]);
+  }, [board, context.language, getSceneDraft, getProps, project.visible_images, setPicker, setPolishOverride, setTarget, t]);
 
   useLayoutEffect(() => {
     if (!panelActive || !openRedrawRequest || handledRedraw.current === openRedrawRequest.id) return;
@@ -674,7 +726,7 @@ function StudioSession(props: StudioSessionProps) {
       setTarget({ target: { kind: 'page', id: item.id }, label: describeStudioPage(t, item) });
       textarea.current?.focus({ preventScroll: true });
     } else choosePageBasis(item, pinnedPageId === item.id && pinnedRegionId === region?.id ? baseJob : undefined, region);
-  }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, panelActive, pinnedPageId, pinnedRegionId, selectPage, t]);
+  }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, panelActive, pinnedPageId, pinnedRegionId, selectPage, setPolishOverride, setTarget, t]);
 
   const focusPrompt = (value: StudioTarget | null, prompt: string, pagination?: SelectedTarget['pagination'], polish = false) => {
     setPolishOverride(polishDraftSelection(props.polishModel, polish));
@@ -682,7 +734,7 @@ function StudioSession(props: StudioSessionProps) {
     setTarget(value && label ? { target: value, label, pagination } : null);
     if (!message.trim()) {
       pendingCaret.current = prompt.length;
-      composerSource.current = { kind: 'prefilled', text: prompt };
+      composerSources.current.set(scopeKey, { kind: 'prefilled', text: prompt });
       setMessage(prompt);
     }
     setPicker(null);
@@ -745,7 +797,7 @@ function StudioSession(props: StudioSessionProps) {
 
   useLayoutEffect(() => {
     registerStudioTools({
-      pendingCandidates: chat.getPendingCandidates,
+      pendingCandidates: bookChat.getPendingCandidates,
       execute: async (request, signal) => {
         const basis = request.pageFeedback;
         if (basis && !['auto', 'scene', 'illustration'].includes(basis.mode)) throw new Error('STUDIO_INVALID_REQUEST');
@@ -761,7 +813,7 @@ function StudioSession(props: StudioSessionProps) {
           if (!base || (basis.candidateImage && basis.candidateImage !== base.candidate)) throw new Error(t('studio.feedbackCandidateUnavailable'));
         }
         const feedback = { ...pageFeedbackHint(request.message ?? '', basis?.pageId, base, request.attachments, basis?.regionId), mode: basis?.mode ?? 'auto' };
-        const receipt = await chat.executeExternal(request, signal, feedback, captureRestyleDraft);
+        const receipt = await bookChat.executeExternal(request, signal, feedback, captureRestyleDraft);
         if (receipt.revealTarget || receipt.status === 'review' || receipt.status === 'queued' || receipt.status === 'clarify') {
           getProps().onRevealConversation();
           if (receipt.status === 'review' && receipt.review?.kind === 'pagination') openDrawer('proposal');
@@ -788,7 +840,7 @@ function StudioSession(props: StudioSessionProps) {
         target: target?.target, attachments, restyleDraft: captureRestyleDraft,
         pageFeedback: pageFeedbackHint(instruction, feedback ? pinnedPageId : undefined, baseJob, attachments,
           feedback ? pinnedRegionId : undefined, feedback?.draftScene, feedback?.maxAttempts) };
-    const explicitUserInstructions = studioComposerUserInstructions(message, composerSource.current);
+    const explicitUserInstructions = studioComposerUserInstructions(message, readComposerSource());
     if (explicitUserInstructions !== undefined) intent.illustrationUserInput = { explicitUserInstructions };
     void runChat(intent, undefined, () => {
       if (attachments) materials.consumeAttachments(attachments);
@@ -813,7 +865,7 @@ function StudioSession(props: StudioSessionProps) {
     if (mention) {
       pendingCaret.current = mention.start;
       const nextMessage = message.slice(0, mention.start) + message.slice(mention.end);
-      composerSource.current = updateStudioComposerSource(composerSource.current, nextMessage);
+      composerSources.current.set(scopeKey, updateStudioComposerSource(readComposerSource(), nextMessage));
       setMessage(nextMessage);
     }
     setPolishOverride(null);
@@ -824,7 +876,7 @@ function StudioSession(props: StudioSessionProps) {
   };
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (shortcutsOpen || composing.current || isCompositionShortcutEvent(event.nativeEvent)) return;
+    if (composing.current || isCompositionShortcutEvent(event.nativeEvent)) return;
     if (picker) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -925,13 +977,13 @@ function StudioSession(props: StudioSessionProps) {
   const confirmDraftChange = () => !(message.trim() || target || attachedSource || materials.attachments.length)
     || window.confirm(t('studio.switchConversationDraftConfirm'));
 
-  const displayedConversation = useRef<string | null>(null);
-  const conversationId = chat.archive?.summary?.id;
+  const displayedConversations = useRef(new Map<string, string>());
+  const conversationId = loadingPageChat ? undefined : chat.archive?.summary?.id;
   useLayoutEffect(() => {
     const id = conversationId;
-    if (!id || id === displayedConversation.current) return;
-    const previous = displayedConversation.current;
-    displayedConversation.current = id;
+    const previous = displayedConversations.current.get(scopeKey);
+    if (!id || id === previous) return;
+    displayedConversations.current.set(scopeKey, id);
     if (previous) {
       historyScroll.current = { top: 0, follow: true, visible: true };
       openDrawer('history');
@@ -944,10 +996,9 @@ function StudioSession(props: StudioSessionProps) {
       pendingReveal.current = null;
       materials.consumeAttachments([...materials.attachments]);
       materials.detachSource();
-      for (const job of queue.jobs) queue.dismiss(job);
       setError('');
     }
-  }, [clearMessage, conversationId, materials, openDrawer, queue, setPicker]);
+  }, [clearMessage, conversationId, materials, openDrawer, scopeKey, setPicker, setPolishOverride, setTarget]);
 
   const newConversation = () => {
     if (canNewConversation && confirmDraftChange()) void chat.newConversation();
@@ -989,6 +1040,13 @@ function StudioSession(props: StudioSessionProps) {
         if (files.some(file => /\.(txt|md|docx)$/i.test(file.name))) openDrawer('source');
         void importFiles(files);
       }}>
+      {[...pageConversations.keys()].map(pageId => {
+        const override = conversationDrafts.get(pageId)?.polishOverride;
+        const pageSelection = models.agyEnabled && override ? override : models.selection;
+        return <StudioPageChat key={pageId} pageId={pageId} workspaceId={workspaceId} illustrationRevision={illustrationRevision}
+          getProps={getProps} enabled={props.enabled} model={pageSelection.model} provider={pageSelection.provider}
+          effort={pageSelection.effort} enqueue={queue.enqueue} queueTools={queueTools} onSession={setPageChat} />;
+      })}
       <nav className="studio-rail" aria-label={t('studio.name')}>
         <button type="button" className="studio-rail-button" data-studio-this-page title={t('studio.thisPage')} aria-label={t('studio.thisPage')}
           aria-expanded={activeDrawer === 'story'} aria-controls={`${studioId}-pane`} onMouseDown={keepComposerFocus} onClick={() => openDrawer('story')}>
@@ -1018,7 +1076,7 @@ function StudioSession(props: StudioSessionProps) {
         {paneHeading && <header className="studio-pane-heading">
           <h3>{paneHeading}</h3>
         </header>}
-        {activeDrawer === 'history' && chat.archive && <StudioConversationHistory archive={chat.archive} canChange={canNewConversation}
+        {activeDrawer === 'history' && !loadingPageChat && chat.archive && <StudioConversationHistory archive={chat.archive} canChange={canNewConversation}
           create={newConversation} select={selectConversation} retry={retryConversation} />}
         <div className={`studio-drawer-body${activeDrawer === 'proposal' ? ' studio-drawer-body--proposal'
           : activeDrawer === 'script' ? ' studio-drawer-body--script' : ''}`} ref={drawerBody}
@@ -1096,7 +1154,7 @@ function StudioSession(props: StudioSessionProps) {
             </StudioStoryboardPanel>
             <UnavailableIllustrations jobs={unavailableJobs} queue={queue} language={context.language} />
           </div>
-          {activeDrawer === 'history' && <StudioHistory assets={assets} turns={chat.turns} phase={chat.phase} canRespond={props.enabled && chat.conversationReady && !chat.phase && !materials.loading}
+          {activeDrawer === 'history' && !loadingPageChat && <StudioHistory assets={assets} turns={chat.turns} phase={chat.phase} canRespond={props.enabled && chat.conversationReady && !chat.phase && !materials.loading}
             retry={retryTurn} retryLabel={retryLabel} action={resultAction} targetLabel={targetLabel}
             attachmentNames={materials.referenceNames} reuseAttachment={materials.reuseAttachment}
             open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
@@ -1125,7 +1183,7 @@ function StudioSession(props: StudioSessionProps) {
           {queue.paused && <button type="button" className="studio-button" data-studio-resume-book-illustration
             disabled={!drawingReady} onClick={() => queue.resume()}>{t('studio.resumeDrawingForBook')}</button>}
         </div>}
-        {activeDrawer !== 'history' && chat.archive && (chat.archive.loadError || chat.archive.saveError || chat.archive.migrationWarning) && <div className="studio-notice" role="alert"
+        {activeDrawer !== 'history' && !loadingPageChat && chat.archive && (chat.archive.loadError || chat.archive.saveError || chat.archive.migrationWarning) && <div className="studio-notice" role="alert"
           data-studio-conversation-error>
           <span>{chat.archive.loadError || chat.archive.saveError ? t(chat.archive.loadError ? 'studio.loadConversationFailed' : 'studio.saveConversationFailed',
             { error: localizeAppError(chat.archive.loadError || chat.archive.saveError) }) : localizeAppError(chat.archive.migrationWarning)}</span>
@@ -1140,13 +1198,19 @@ function StudioSession(props: StudioSessionProps) {
           }}><X size={14} /></button>
         </div>}
         {materials.loading && <p className="studio-live-status" role="status">{t('studio.importing')}</p>}
+        {backgroundChats > 0 && <p className="studio-background-chats studio-help" role="status">
+          {t('studio.backgroundConversations', { count: backgroundChats })}
+        </p>}
+        {loadingPageChat && <p className="studio-background-chats studio-help" role="status">{t('studio.loadingConversation')}</p>}
         {props.enabled ? (
           <>
             {!modelReady && !providerCatalog.loading && <div className="studio-notice" role="status"><span>{providerCatalog.error
               ? t('studio.modelFailed', { provider: t(`ai.runtimeNames.${provider}`), error: localizeAppError(providerCatalog.error) })
               : t('studio.modelUnavailable', { model: studioModelName(models.catalog, selection) || t(`ai.runtimeNames.${provider}`) })}</span>
-              <button type="button" data-studio-connect className="studio-button" onClick={props.onSettings}>{t('studio.settings')}</button></div>}
-            {activeDrawer !== 'history' && !chat.phase && lastTurn && <StudioRecentResult turn={lastTurn} action={resultAction(lastTurn)}
+              <button type="button" data-studio-connect className="studio-button" onClick={props.onSettings}>
+                <Settings size={14} aria-hidden="true" />{t('studio.settings')}
+              </button></div>}
+            {activeDrawer !== 'history' && !loadingPageChat && !chat.phase && lastTurn && <StudioRecentResult turn={lastTurn} action={resultAction(lastTurn)}
               canRespond={props.enabled && chat.conversationReady && !materials.loading} retry={retryTurn} retryLabel={retryLabel} targetLabel={targetLabel}
               open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
               clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
@@ -1156,7 +1220,7 @@ function StudioSession(props: StudioSessionProps) {
                 viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
               <div className="studio-composer-target" data-studio-feedback-target={feedback ? '' : undefined}>
                 <div className="studio-target-chip" data-pinned={Boolean(target)}>
-                  <button type="button" data-studio-target-trigger data-studio-target-kind={target?.target.kind ?? 'auto'}
+                  <button type="button" data-studio-target-trigger data-studio-target-kind={target?.target.kind ?? (pageScope ? 'page' : 'auto')}
                     aria-label={target ? t('studio.changeTarget', { name: liveTargetLabel ?? target.label }) : t('studio.chooseTarget')}
                     title={target ? t('studio.changeTarget', { name: liveTargetLabel ?? target.label }) : t('studio.chooseTarget')}
                     aria-haspopup="listbox" aria-expanded={Boolean(picker)} aria-controls={picker ? `${studioId}-targets` : undefined}
@@ -1165,7 +1229,7 @@ function StudioSession(props: StudioSessionProps) {
                         highlighted: target ? Math.max(0, options.findIndex(option => studioTargetKey(option.target) === studioTargetKey(target.target))) : 0 });
                       setAttachmentMenu(false);
                       textarea.current?.focus({ preventScroll: true });
-                    }}><AtSign size={13} aria-hidden="true" /><span>{target ? liveTargetLabel ?? target.label : t('studio.automaticTarget')}</span></button>
+                    }}><AtSign size={13} aria-hidden="true" /><span>{target ? liveTargetLabel ?? target.label : t(pageScope ? 'studio.thisPage' : 'studio.automaticTarget')}</span></button>
                   {target && <button type="button" className="studio-target-remove" aria-label={t('studio.removeTarget')} title={t('studio.removeTarget')}
                     data-studio-remove-target onClick={clearTarget}><X size={12} aria-hidden="true" /></button>}
                 </div>
@@ -1181,6 +1245,12 @@ function StudioSession(props: StudioSessionProps) {
                 </span>}
                 {feedback?.maxAttempts !== undefined && <AutoRefinementControl mode="reviewed" limit={feedback.maxAttempts}
                   onLimitChange={maxAttempts => setTarget(current => current?.feedback ? { ...current, feedback: { ...current.feedback, maxAttempts } } : current)} />}
+                {currentEditablePageId && <button type="button" className="studio-scope-switch" role="switch"
+                  data-studio-page-conversation aria-checked={Boolean(pageScope)} aria-label={t('studio.independentPageConversation')}
+                  title={t(pageScope ? 'studio.switchToBookConversation' : 'studio.switchToPageConversation')}
+                  onClick={() => setPageConversations(current => new Map(current).set(currentEditablePageId, !current.get(currentEditablePageId)))}>
+                  <MessagesSquare size={13} aria-hidden="true" />{t(pageScope ? 'studio.pageConversation' : 'studio.bookConversation')}
+                </button>}
               </div>
               {targetWarning && <div className="studio-target-warning" id={`${studioId}-target-warning`} role="status">
                 <p className="studio-error-text">{targetWarning}</p>
@@ -1191,7 +1261,7 @@ function StudioSession(props: StudioSessionProps) {
                 <textarea ref={textarea} rows={1} value={message} onChange={event => {
                   const value = event.currentTarget.value;
                   const input = event.nativeEvent;
-                  composerSource.current = updateStudioComposerSource(composerSource.current, value, input instanceof InputEvent ? input : undefined);
+                  composerSources.current.set(scopeKey, updateStudioComposerSource(readComposerSource(), value, input instanceof InputEvent ? input : undefined));
                   setMessage(value);
                   if (!composing.current) syncMention(event.currentTarget);
                 }} onKeyDown={onComposerKeyDown} onPointerDown={() => { if (picker?.mention) setPicker(null); }}
@@ -1242,7 +1312,7 @@ function StudioSession(props: StudioSessionProps) {
                 </div>
                 <StudioModelPicker models={models} selection={selection} panelActive={panelActive} completedTurn={completedQuotaTurn}
                   onSelectionChange={() => setPolishOverride(null)} onOpen={() => { setPicker(null); setAttachmentMenu(false); }} />
-                {chat.phase ? <button type="button" className="studio-send" onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>
+                {!loadingPageChat && chat.phase ? <button type="button" className="studio-send" onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>
                   : <button ref={sendButton} type="submit" className="studio-send"
                     data-studio-refinement-submit={feedback ? '' : undefined} disabled={!canSend} aria-label={sendLabel}
                     aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')} title={shortcutTitle(sendLabel, shortcuts, 'sendMessage')}>
@@ -1256,7 +1326,6 @@ function StudioSession(props: StudioSessionProps) {
             <StudioComposerMaterials assets={assets} source={sourceChip} attachments={materials.attachments} materials={materials}
               viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
             <div className="studio-actions">
-              <button data-studio-connect type="button" className="studio-button" onClick={props.onSettings}><Settings2 size={15} />{t('studio.enable')}</button>
               <button type="button" className="studio-button" onClick={() => openDrawer('source', 'manuscript')}><Clipboard size={15} />{t('studio.pasteManuscript')}</button>
             </div>
           </>

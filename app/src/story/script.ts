@@ -209,56 +209,6 @@ export function deleteStoryCoverBlocks(script: string): string {
   }, script);
 }
 
-interface StoryPageShiftOptions {
-  start?: number;
-  end?: number;
-  offset: number;
-}
-
-export type StoryPageShiftResult = { script: string }
-  | { error: 'invalidRange' | 'outOfBounds' | 'noMatches' }
-  | { error: 'collision'; page: number };
-
-/** Shift existing positive numeric labels in place, validating the complete mapping before editing. */
-export function shiftStoryBodyPageNumbers(script: string, { start, end, offset }: StoryPageShiftOptions): StoryPageShiftResult {
-  if ((start !== undefined && (!Number.isSafeInteger(start) || start < 1))
-    || (end !== undefined && (!Number.isSafeInteger(end) || end < 1))
-    || (start !== undefined && end !== undefined && start > end)
-    || !Number.isSafeInteger(offset) || offset === 0) return { error: 'invalidRange' };
-
-  // The parser adds the title-page offset to a numeric label when looking up its caption.
-  const maxPage = Number.MAX_SAFE_INTEGER - (hasStoryTitle(script) ? 1 : 0);
-  const shiftedPages = new Map<number, number>();
-  const shiftedSlots = new Set<string>();
-  const untouchedPages = new Set<number>();
-  for (const { key } of getStoryTags(script)) {
-    const { label, slot } = storyTagParts(key);
-    const page = Number.parseInt(label, 10);
-    if (!(page >= 1)) continue;
-    if (page < (start ?? 1) || page > (end ?? Infinity)) {
-      untouchedPages.add(page);
-      continue;
-    }
-    const target = page + offset;
-    if (page > maxPage || target < 1 || target > maxPage || !Number.isSafeInteger(slot)) return { error: 'outOfBounds' };
-    const slotKey = `${page}.${slot}`;
-    if (shiftedSlots.has(slotKey)) return { error: 'collision', page: target };
-    shiftedSlots.add(slotKey);
-    shiftedPages.set(page, target);
-  }
-
-  if (!shiftedPages.size) return { error: 'noMatches' };
-  for (const target of shiftedPages.values()) {
-    if (untouchedPages.has(target)) return { error: 'collision', page: target };
-  }
-
-  return { script: script.replace(STORY_TAG_GLOBAL, (tag, key: string) => {
-    const { label, suffix } = storyTagParts(key);
-    const target = shiftedPages.get(Number.parseInt(label, 10));
-    return target === undefined ? tag : `[${target}${suffix === undefined ? '' : `.${suffix}`}]`;
-  }) };
-}
-
 /** Move text along with existing body pages while keeping front matter tags intact. */
 export function remapStoryBodyPages(
   script: string,

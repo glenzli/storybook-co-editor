@@ -3,17 +3,19 @@ import { Languages, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ProjectLanguageSeed } from '../project/languages';
 import type { ProjectState } from '../project/model';
-import type { CodexModelOption } from './ai/codexModels';
+import type { useStudioModels } from './studio/studioModels';
 import { AddContentLanguageDialog } from './AddContentLanguageDialog';
 import { ChangeContentLanguageDialog } from './ChangeContentLanguageDialog';
+
+const actionClass = 'grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-30';
 
 interface ContentLanguageSwitcherProps {
   languages: string[];
   activeLanguage: string;
   defaultLanguage: string;
   projectState: ProjectState | null;
-  isAiAvailable: boolean;
-  codexModels: CodexModelOption[];
+  aiEnabled: boolean;
+  models: Pick<ReturnType<typeof useStudioModels>, 'catalog' | 'selection' | 'codex' | 'agy' | 'agyEnabled' | 'retry'>;
   onChange: (language: string) => void;
   onAdd: (language: string, seed?: ProjectLanguageSeed) => void;
   onRemove: (language: string) => void;
@@ -25,8 +27,8 @@ export function ContentLanguageSwitcher({
   activeLanguage,
   defaultLanguage,
   projectState,
-  isAiAvailable,
-  codexModels,
+  aiEnabled,
+  models,
   onChange,
   onAdd,
   onRemove,
@@ -57,7 +59,7 @@ export function ContentLanguageSwitcher({
 
   return (
     <>
-      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
+      <div className="flex items-center gap-2 border-b border-border pb-3">
         <Languages size={14} className="shrink-0 text-muted-foreground" />
         <label htmlFor="content-language" className="sr-only">
           {t('contentLanguage.label')}
@@ -66,7 +68,7 @@ export function ContentLanguageSwitcher({
           id="content-language"
           value={activeLanguage}
           onChange={event => onChange(event.target.value)}
-          className="h-8 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none focus:ring-1 focus:ring-primary"
+          className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs outline-none focus:ring-1 focus:ring-primary"
           title={t('contentLanguage.label')}
         >
           {languages.map(language => (
@@ -78,14 +80,16 @@ export function ContentLanguageSwitcher({
           ))}
         </select>
         <button type="button" ref={renameButton} onClick={startRename} disabled={!projectState}
-          className="rounded p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-30"
+          className={`${actionClass} hover:bg-muted hover:text-foreground`}
           aria-haspopup="dialog" title={t('contentLanguage.change')} aria-label={t('contentLanguage.change')}>
           <Pencil size={14} aria-hidden="true" />
         </button>
         <button
           type="button"
           onClick={() => setIsAdding(true)}
-          className="rounded p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+          disabled={!projectState}
+          className={`${actionClass} hover:bg-muted hover:text-foreground`}
+          aria-haspopup="dialog"
           title={t('contentLanguage.add')}
           aria-label={t('contentLanguage.add')}
         >
@@ -95,7 +99,7 @@ export function ContentLanguageSwitcher({
           type="button"
           onClick={removeLanguage}
           disabled={languages.length <= 1}
-          className="rounded p-1.5 text-muted-foreground hover:bg-red-500/10 hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-30"
+          className={`${actionClass} hover:bg-red-500/10 hover:text-red-500 disabled:cursor-not-allowed`}
           title={t('contentLanguage.remove')}
           aria-label={t('contentLanguage.remove')}
         >
@@ -103,14 +107,13 @@ export function ContentLanguageSwitcher({
         </button>
       </div>
       {editing && <ChangeContentLanguageDialog language={editing.language} languages={languages} onSave={editing.save} onClose={closeRename} />}
-      {projectState && (
+      {projectState && isAdding && (
         <AddContentLanguageDialog
-          open={isAdding}
           projectState={projectState}
           languages={languages}
           activeLanguage={activeLanguage}
-          isAiAvailable={isAiAvailable}
-          models={codexModels}
+          aiEnabled={aiEnabled}
+          models={models}
           onClose={() => setIsAdding(false)}
           onAdd={onAdd}
         />

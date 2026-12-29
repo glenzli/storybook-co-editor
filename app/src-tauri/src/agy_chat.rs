@@ -829,7 +829,11 @@ impl AgySession {
             .filter_map(|spec| spec["name"].as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let instructions = format!("{instructions}\nAGY: call_mcp_tool with ServerName=`{SERVER_NAME}`, ToolName, and Arguments (edit_pages example: `{{\"edits\":[{{\"pageId\":\"actual-id\",\"changes\":{{\"scene\":\"new scene\"}}}}]}}`). Registered names: {names}. Use MCP describe_editor_tools for detailed arguments when necessary. If AGY spills an editor read to its own output.txt artifact, only read_file of that exact artifact from this same ACP session and delivered editor read is allowed; Path with optional line/byte range. No other files, shell or unrelated tools. Do not include private artifact paths in final prose.");
+        let instructions = if specs.is_empty() {
+            instructions.to_owned()
+        } else {
+            format!("{instructions}\nAGY: call_mcp_tool with ServerName=`{SERVER_NAME}`, ToolName, and Arguments (edit_pages example: `{{\"edits\":[{{\"pageId\":\"actual-id\",\"changes\":{{\"scene\":\"new scene\"}}}}]}}`). Registered names: {names}. Use MCP describe_editor_tools for detailed arguments when necessary. If AGY spills an editor read to its own output.txt artifact, only read_file of that exact artifact from this same ACP session and delivered editor read is allowed; Path with optional line/byte range. No other files, shell or unrelated tools. Do not include private artifact paths in final prose.")
+        };
         let started = session
             .rpc(
                 "session/new",
@@ -965,6 +969,45 @@ impl AgySession {
         &mut self,
         input: Vec<Value>,
         handler: &mut impl RegisteredToolHandler,
+    ) -> Result<DynamicTurnOutcome, String> {
+        self.run_turn(input, handler, MAX_NARRATIVE_BYTES).await
+    }
+
+    pub(crate) async fn run_text_turn(
+        &mut self,
+        prompt: String,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        struct NoTools;
+        impl RegisteredToolHandler for NoTools {
+            fn call(
+                &mut self,
+                _: RegisteredToolCall,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<Value>, String>> + Send + '_>,
+            > {
+                Box::pin(async { Err(TOOL_BLOCKED.into()) })
+            }
+        }
+
+        if !self.tool_names.is_empty() {
+            return Err(TOOL_BLOCKED.into());
+        }
+        let outcome = self
+            .run_turn(
+                vec![json!({"type":"text","text":prompt})],
+                &mut NoTools,
+                max_bytes,
+            )
+            .await?;
+        outcome.text.ok_or_else(|| "CODEX_INVALID_RESPONSE".into())
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: Vec<Value>,
+        handler: &mut impl RegisteredToolHandler,
+        max_narrative_bytes: usize,
     ) -> Result<DynamicTurnOutcome, String> {
         let (guard, mut requests) = ToolTurnGuard::begin(&self.bridge.gate, &self.session_id)?;
         let id = self
@@ -1214,7 +1257,7 @@ impl AgySession {
                             message_id = Some(next.to_owned());
                         }
                     }
-                    if narrative.len() + text.len() > MAX_NARRATIVE_BYTES {
+                    if narrative.len() + text.len() > max_narrative_bytes {
                         return Err(PROTOCOL_ERROR.into());
                     }
                     narrative.push_str(text);

@@ -27,6 +27,7 @@ import { useStudioCharacterDesign } from './useStudioCharacterDesign';
 import { applyStudioStyleReferences, drawStudioStyleDesign, useStudioStyleDesign } from './useStudioStyleDesign';
 import { applyStyleProfile } from './styleToolsApi';
 import { CONVERSATION_STORAGE_ERROR, StudioConversationArchive, type RestoredStudioConversation } from './studioConversationArchive';
+import { pageChatCanApply, samePageChatBasis } from './studioPageChatScope';
 
 export type { StudioClarification, StudioClarificationOption, StudioClarificationChoice } from './studioRequests';
 
@@ -161,6 +162,7 @@ interface ActiveStudioRequest {
   expiresAt?: number;
   extraction?: AbortController;
   formatting?: AbortController;
+  pageBasis?: { pageId: string; project: ProjectInfo };
 }
 
 interface PendingClarification {
@@ -173,12 +175,15 @@ interface PendingClarification {
 const noArchive = () => null;
 const noArchiveSubscription = () => () => {};
 
-function requireCurrentChatContext(live: StudioDockProps, context: StudioContext, stale: string, requireConnection = true) {
+function requireCurrentChatContext(live: StudioDockProps, context: StudioContext, stale: string, requireConnection = true,
+  pageBasis?: ActiveStudioRequest['pageBasis']) {
   const project = live.getProjectSnapshot();
   if (project?.workspace_id !== context.workspaceId || live.assets.workspaceId !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
   const current = live.context();
-  if ((requireConnection && !live.enabled) || !sameStudioRevision(context, current)
-      || context.lastModified !== project.state.last_modified) throw new Error(stale);
+  const sameRevision = sameStudioRevision(context, current) && context.lastModified === project.state.last_modified;
+  const canRebase = !sameRevision && pageBasis && current.lastModified === project.state.last_modified
+    && samePageChatBasis(pageBasis.project.state, context, project.state, current, pageBasis.pageId);
+  if ((requireConnection && !live.enabled) || (!sameRevision && !canRebase)) throw new Error(stale);
   return { current, project };
 }
 
@@ -188,16 +193,17 @@ export function useStudioChat(
   enabled: boolean,
   enqueue: (requests: IllustrationRequest[], selection: CodexStudioSelection) => number,
   queueTools?: StudioQueueTools,
-  persistence?: { workspaceId: string; illustrationRevision?: string },
+  persistence?: { workspaceId: string; illustrationRevision?: string; pageId?: string },
 ) {
   const { t } = useTranslation();
+  const pageScope = persistence?.pageId;
   const [turns, setTurns] = useState<StudioTurn[]>([]);
   const liveTurns = useRef<StudioTurn[]>([]);
   const replaceTurns = useCallback((next: StudioTurn[]) => {
     liveTurns.current = next;
     setTurns(next);
   }, []);
-  const [archive] = useState(() => persistence ? new StudioConversationArchive(persistence.workspaceId) : null);
+  const [archive] = useState(() => persistence ? new StudioConversationArchive(persistence.workspaceId, undefined, pageScope) : null);
   const archiveState = useSyncExternalStore(archive?.subscribe ?? noArchiveSubscription,
     archive?.getSnapshot ?? noArchive, archive?.getSnapshot ?? noArchive);
   const [phase, setPhase] = useState<StudioChatPhase>(null);
@@ -401,7 +407,8 @@ export function useStudioChat(
 
   const prepareConversationSwitch = async () => {
     if (active.current || liveProposal.current || characterDesign.hasCandidates() || styleDesign.hasCandidates()
-      || queueTools?.getPendingJobs().some(job => ['queued', 'drawing', 'applying', 'review'].includes(job.status))) return false;
+      || queueTools?.getPendingJobs().some(job => (!pageScope || job.page.id === pageScope)
+        && ['queued', 'drawing', 'applying', 'review'].includes(job.status))) return false;
     persistLatest.current();
     if (archive && !(await archive.flush())) return false;
     await releaseNativeThread();
@@ -447,7 +454,8 @@ export function useStudioChat(
     const snapshot = getProps().getProjectSnapshot();
     if (snapshot?.workspace_id !== context.workspaceId) return;
     previousExecution.current = { threadId, requestId: request.id, status: execution.status,
-      projectRevision: snapshot.state.last_modified, changed: snapshot.state.last_modified !== context.lastModified,
+      projectRevision: snapshot.state.last_modified,
+      changed: request.pageBasis ? execution.updates.status === 'applied' : snapshot.state.last_modified !== context.lastModified,
       queued: execution.updates.enqueued ?? 0, target: execution.updates.target, review: execution.review };
   }, [getProps]);
 
@@ -455,7 +463,7 @@ export function useStudioChat(
     source?: string, stillActive: () => boolean = () => true, attachments?: string[], request?: ActiveStudioRequest,
     intent?: Pick<StudioIntent, 'pageFeedback' | 'restyleDraft'>) => {
     const live = getProps();
-    const { current, project } = requireCurrentChatContext(live, context, t('studio.staleChat'), request ? !request.external : false);
+    const { current, project } = requireCurrentChatContext(live, context, t('studio.staleChat'), request ? !request.external : false, request?.pageBasis);
     if (!stillActive()) throw new Error('CODEX_REQUEST_CANCELLED');
 
     const planned = splitStudioChatActions(actions, attachments);
@@ -507,7 +515,7 @@ export function useStudioChat(
     if (!stage) throw new Error(t('studio.noJobsAdded'));
     let edited = false;
     if (edits.length) {
-      live.apply(edits, context.lastModified);
+      live.apply(edits, current.lastModified);
       const updated = live.getProjectSnapshot();
       if (updated?.workspace_id !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
       edited = updated.state.last_modified !== project.state.last_modified;
@@ -534,7 +542,13 @@ export function useStudioChat(
     const stillActive = () => active.current === request && !request.signal?.aborted
       && (request.expiresAt === undefined || Date.now() < request.expiresAt);
     if (!stillActive()) return;
-    const { actions, targetChoices } = result;
+    const { targetChoices } = result;
+    const scope = request.pageBasis?.pageId;
+    if (scope && (result.actions.some(action => !pageChatCanApply(action, scope))
+      || result.characterDesign || result.characterExtraction || result.styleDesign || result.styleReferences || result.styleProfileApply
+      || result.pageFeedback && result.pageFeedback.pageId !== scope)) throw new Error(t('studio.pageConversationOnly'));
+    // A background page edit must not move the canvas away from the page being edited now.
+    const actions = scope ? result.actions.filter(action => action.type !== 'select') : result.actions;
     const illustration = actions.find(action => action.type === 'illustrate');
     const restyleTarget: StudioTarget | undefined = illustration?.restyle ? illustration.regionId === undefined
       ? { kind: 'page', id: illustration.pageId } : { kind: 'region', pageId: illustration.pageId, id: illustration.regionId } : undefined;
@@ -555,7 +569,7 @@ export function useStudioChat(
       return { destination, revealTarget, updates: finalUpdates, status, ...(status === 'review' && { review }) };
     };
 
-    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external);
+    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external, request.pageBasis);
     const needsGenerator = Boolean(result.characterDesign || result.styleDesign || illustration
       || result.pageFeedback?.plan.action === 'illustration' || result.pageFeedback?.plan.action === 'refine');
     if (needsGenerator && (!live.enabled || !live.models.canUse(chosen))) throw new Error('STUDIO_ILLUSTRATION_QUEUE_UNAVAILABLE');
@@ -631,7 +645,7 @@ export function useStudioChat(
         return finish({ status: 'replied', enqueued: 1, illustrationPageId: pageId });
       }
       if (livePage.scene === plan.scene) return finish({ status: 'replied', reply: result.reply || undefined });
-      live.apply([{ type: 'edit', pageId, scene: plan.scene }], context.lastModified);
+      live.apply([{ type: 'edit', pageId, scene: plan.scene }], latest.current.lastModified);
       const applied = live.getProjectSnapshot();
       if (applied?.workspace_id !== context.workspaceId || getStoryboard(applied.state).scenes[pageId] !== plan.scene) {
         throw new Error(t('studio.staleChat'));
@@ -682,7 +696,7 @@ export function useStudioChat(
     let preparedActions = actions;
     if (actions.some(action => action.type === 'edit' && action.readability === 'wash' && action.backdropTint === undefined)) {
       if (!splitStudioChatActions(actions, intent.attachments)) throw new Error(t('studio.singlePageIllustration'));
-      if (!sameProjectContent(project.state, latest.project.state)) throw new Error(t('studio.staleChat'));
+      if (!scope && !sameProjectContent(project.state, latest.project.state)) throw new Error(t('studio.staleChat'));
       const controller = new AbortController();
       request.formatting = controller;
       try {
@@ -694,8 +708,8 @@ export function useStudioChat(
           setPhase('applying-formatting');
           preparedActions = await prepared;
           if (!stillActive()) return;
-          const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), !request.external);
-          if (!sameProjectContent(latest.project.state, fresh.project.state)) throw new Error(t('studio.staleChat'));
+          const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), !request.external, request.pageBasis);
+          if (!scope && !sameProjectContent(latest.project.state, fresh.project.state)) throw new Error(t('studio.staleChat'));
         } else preparedActions = prepared;
       } finally {
         request.formatting = undefined;
@@ -737,6 +751,15 @@ export function useStudioChat(
       return rejectStaleContinuation();
     }
     if (project?.workspace_id !== current.workspaceId || project.state.last_modified !== current.lastModified) return rejectStaleContinuation();
+    if (pageScope) {
+      if (input.target && studioTargetPageId(input.target) !== pageScope || input.proposal
+        || input.pageFeedback?.pageId && input.pageFeedback.pageId !== pageScope
+        || !current.pages.some(page => page.id === pageScope && page.editable)) {
+        if (retryOf) updateTurn(retryOf.id, { error: t('studio.pageConversationOnly') });
+        return;
+      }
+      input = { ...input, target: input.target ?? { kind: 'page', id: pageScope } };
+    }
     const attachments = input.attachments ?? retryOf?.intent.attachments;
     if (attachments !== undefined && !isStudioAttachments(attachments)) return;
     if (!input.message.trim() && !input.source?.trim() && !input.target && !attachments?.length) return;
@@ -755,7 +778,7 @@ export function useStudioChat(
       return;
     }
     const retryPageId = retryOf?.requestPageId !== undefined ? retryOf.requestPageId : retryOf?.pageId;
-    let selectedPageId = continuation ? continuation.context.selectedPageId : retryOf ? retryPageId ?? null : current.selectedPageId;
+    let selectedPageId = pageScope ?? (continuation ? continuation.context.selectedPageId : retryOf ? retryPageId ?? null : current.selectedPageId);
     if (retryOf && selectedPageId && !current.pages.some(page => page.id === selectedPageId)) {
       // The page originally selected while composing can be unrelated to an explicit target.
       // Never silently fall back to the editor's newly selected page.
@@ -776,7 +799,7 @@ export function useStudioChat(
     }
 
     const capturedRegionId = continuation ? continuation.context.selectedRegionId
-      : retryOf ? retryOf.requestRegionId : current.selectedRegionId;
+      : retryOf ? retryOf.requestRegionId : current.selectedPageId === selectedPageId ? current.selectedRegionId : undefined;
     const selectedRegionId = capturedRegionId && selectedPageId && getStudioRegion(current, selectedPageId, capturedRegionId)
       ? capturedRegionId : null;
     if (retryOf && capturedRegionId && !selectedRegionId && !input.target) {
@@ -854,8 +877,11 @@ export function useStudioChat(
       ...(input.proposal && { proposal: structuredClone(input.proposal) }) };
     const threadId = archive?.getSnapshot().summary?.id ?? (thread.current?.workspaceId === context.workspaceId ? thread.current.id : undefined);
     if (archive && (!threadId || thread.current?.id !== threadId || context.workspaceId !== archive.workspaceId)) return;
-    const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false, illustrationUserInput };
+    const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false, illustrationUserInput,
+      ...(pageScope && { pageBasis: { pageId: pageScope, project } }) };
     let nativeThreadId = threadId;
+    let sentContext = context;
+    let sentProject = project;
     active.current = request;
     pendingClarification.current = null;
     if (continuation) updateTurn(continuation.turn.id, { clarificationAnswered: true, error: undefined });
@@ -875,11 +901,27 @@ export function useStudioChat(
       onStarted?.();
       if (archive && !(await archive.flush())) throw new Error(archive.getSnapshot().saveError ?? CONVERSATION_STORAGE_ERROR);
       if (active.current !== request) return;
-      // The model may need the artwork of any page in this revision, including a page that
-      // was not selected when the conversation started.
-      await getProps().prepareGeneration(context.workspaceId, context.lastModified);
-      if (active.current !== request) return;
-      requireCurrentChatContext(getProps(), context, t('studio.staleChat'));
+      // The model may need artwork from the synchronized revision. A concurrent page can
+      // finish while this request is being prepared, so retry once against a valid newer basis.
+      for (let attempt = 0; ; attempt++) {
+        if (pageScope) {
+          const fresh = requireCurrentChatContext(getProps(), context, t('studio.staleChat'), true, request.pageBasis);
+          sentContext = { ...fresh.current, selectedPageId, selectedRegionId };
+          sentProject = fresh.project;
+        }
+        try {
+          await getProps().prepareGeneration(sentContext.workspaceId, sentContext.lastModified);
+          if (active.current !== request) return;
+          requireCurrentChatContext(getProps(), sentContext, pageScope ? 'STALE_PROJECT_STATE' : t('studio.staleChat'));
+          break;
+        } catch (error) {
+          if (!pageScope || attempt > 0 || (error instanceof Error ? error.message : error) !== 'STALE_PROJECT_STATE') throw error;
+        }
+      }
+      if (pageScope) {
+        request.pageBasis = { pageId: pageScope, project: sentProject };
+        if (sentContext.lastModified !== context.lastModified) updateTurn(request.id, { requestRevision: sentContext.lastModified });
+      }
       if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
       request.dispatched = true;
       request.sent = true;
@@ -888,11 +930,12 @@ export function useStudioChat(
         workspaceId: context.workspaceId,
         requestId: request.id,
         threadId,
+        ...(pageScope && { pageScope }),
         model: chosen.model,
         effort: chosen.effort,
         ...(chosen.provider === 'agy' && { provider: 'agy' }),
         message: intent.message,
-        context: { ...context, pendingCandidates: getPendingCandidates(), ...(intent.proposal && { draftStoryboard: intent.proposal }) },
+        context: { ...sentContext, pendingCandidates: getPendingCandidates(), ...(intent.proposal && { draftStoryboard: intent.proposal }) },
         executionReceipt: executionReceipt(threadId),
         source: intent.source,
         target: intent.target,
@@ -914,7 +957,7 @@ export function useStudioChat(
         nativeThreadId = rawResult.threadId;
         thread.current = { workspaceId: context.workspaceId, id: nativeThreadId };
       }
-      const result = readStudioChatResult(rawResult, context, intent.target, intent.attachments);
+      const result = readStudioChatResult(rawResult, sentContext, intent.target, intent.attachments);
       const usage = result ? result.usage : isProjectRecord(rawResult) ? readStudioUsage(rawResult.usage) : undefined;
       if (usage) updateTurn(request.id, { usage });
       if (!result) throw new Error(t('studio.invalidReply'));
@@ -923,12 +966,13 @@ export function useStudioChat(
       if (archive && result.threadId !== threadId) throw new Error('STORYBOARD_CONVERSATION_INVALID');
       thread.current = { workspaceId: context.workspaceId, id: result.threadId };
 
-      const executed = await executeResult(result, context, project, intent, imageSelection, request, currentCandidate);
+      const executed = await executeResult(result, sentContext, sentProject, intent, imageSelection, request, currentCandidate);
       if (!executed || active.current !== request) return;
       if (executed.status === 'clarify') {
-        pendingClarification.current = { turn: { ...startedTurn, ...executed.updates, usage }, threadId: result.threadId, context, project };
+        pendingClarification.current = { turn: { ...startedTurn, requestRevision: sentContext.lastModified, ...executed.updates, usage },
+          threadId: result.threadId, context: sentContext, project: sentProject };
       }
-      recordExecution(request, result.threadId, context, executed);
+      recordExecution(request, result.threadId, sentContext, executed);
       persistLatest.current();
       return { destination: executed.destination, revealTarget: executed.revealTarget };
     } catch (error) {
@@ -942,7 +986,7 @@ export function useStudioChat(
           if (snapshot?.workspace_id === context.workspaceId) {
             previousExecution.current = { threadId: nativeThreadId, requestId: request.id,
               status: code === 'CODEX_REQUEST_CANCELLED' || code === 'AGY_REQUEST_CANCELLED' ? 'stopped' : 'failed', projectRevision: snapshot.state.last_modified,
-              changed: snapshot.state.last_modified !== context.lastModified, queued: 0, error: code.slice(0, 1000) };
+              changed: !request.pageBasis && snapshot.state.last_modified !== context.lastModified, queued: 0, error: code.slice(0, 1000) };
           }
         }
         updateTurn(request.id, code === 'CODEX_REQUEST_CANCELLED' || code === 'AGY_REQUEST_CANCELLED'
@@ -959,7 +1003,7 @@ export function useStudioChat(
         setPhase(null);
       }
     }
-  }, [archive, enabled, executeResult, executionReceipt, getPendingCandidates, getProps, queueTools, recordExecution, replaceTurns, selection, t, updateTurn]);
+  }, [archive, enabled, executeResult, executionReceipt, getPendingCandidates, getProps, pageScope, queueTools, recordExecution, replaceTurns, selection, t, updateTurn]);
 
   const executeExternal = useCallback(async (input: StudioToolRequest, signal: AbortSignal,
     pageFeedback?: PageFeedbackOptions, restyleDraft?: StudioIntent['restyleDraft']): Promise<StudioToolReceipt> => {

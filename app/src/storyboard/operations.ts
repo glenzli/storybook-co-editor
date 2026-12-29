@@ -1,4 +1,5 @@
 import { changePageCollection, clearPageArtwork, pageHasArtwork, replacePageArtwork, setStoryPageBlank } from '../editor/pageCollection';
+import { applyScriptStructure, type ScriptPageRemoval } from '../editor/scriptStructure';
 import { getProjectLanguage, getProjectLanguageTags, updateProjectLanguage } from '../project/languages';
 import type { ImageAdjustments, PageTextOverride, ProjectLanguage, ProjectState, TextSettings } from '../project/model';
 import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionTextStyle,
@@ -252,11 +253,12 @@ export function applyStudioBatch(
   allowRepagination = false,
   systemFonts?: readonly string[],
 ) {
-  if (actions.length !== 1 && actions.some(action => action.type === 'editScenes' || action.type === 'illustrationLocks'
+  if (actions.length !== 1 && actions.some(action => action.type === 'scriptStructure' || action.type === 'editScenes' || action.type === 'illustrationLocks'
     || action.type === 'illustrationBaseline')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }
   let state = project;
+  let scriptPageRemoval: ScriptPageRemoval | undefined;
   const fontOptions = getStudioFontOptions(project, systemFonts);
   let selectedPageId: string | undefined;
   let selectedRegionId: string | undefined;
@@ -287,6 +289,12 @@ export function applyStudioBatch(
     } else if (action.type === 'paginate') {
       state = paginate(state, language, action, allowRepagination);
       selectedPageId = state.storyboard?.page_ids[0];
+    } else if (action.type === 'scriptStructure') {
+      parseStudioActions([action]);
+      const { state: next, selectedPageId: selection, ...removal } = applyScriptStructure(state, language, action.operations);
+      state = next;
+      selectedPageId = selection;
+      scriptPageRemoval = removal;
     } else if (action.type === 'editScript') {
       // Preserve every page's identity, art and scene, and every unedited script block.
       const content = getProjectLanguage(state, language);
@@ -400,5 +408,5 @@ export function applyStudioBatch(
   }
   if (illustrations.length > 1 && (illustrations.some(action => action.pageId !== illustrations[0].pageId)
       || illustrations.some(action => action.regionId === undefined))) throw new Error('STUDIO_SINGLE_PAGE_ILLUSTRATION_REQUIRED');
-  return { state, selectedPageId, selectedRegionId, illustrations };
+  return { state, selectedPageId, selectedRegionId, illustrations, ...(scriptPageRemoval && { scriptPageRemoval }) };
 }

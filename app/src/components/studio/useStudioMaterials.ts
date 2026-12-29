@@ -23,28 +23,35 @@ function readDataUrl(file: File): Promise<string> {
   });
 }
 
-export function useStudioMaterials(getProps: () => MaterialHost) {
+export function useStudioMaterials(getProps: () => MaterialHost, scope = '') {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<{ text: string; filename?: string; attached: boolean } | null>(null);
+  type ManuscriptDraft = { text: string; filename?: string; attached: boolean } | null;
+  const [drafts, setDrafts] = useState(new Map<string, ManuscriptDraft>());
+  const draft = drafts.get(scope) ?? null;
   const [referenceNames, setReferenceNames] = useState<Record<string, string>>({});
-  const [attachments, setAttachments] = useState<string[]>([]);
-  const attachmentDraft = useRef<string[]>([]);
+  const [attachmentLists, setAttachmentLists] = useState(new Map<string, string[]>());
+  const attachments = attachmentLists.get(scope) ?? [];
+  const attachmentDrafts = useRef(new Map<string, string[]>());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const importing = useRef(false);
 
+  const setDraft = useCallback((next: ManuscriptDraft | ((current: ManuscriptDraft) => ManuscriptDraft)) => {
+    setDrafts(current => new Map(current).set(scope, typeof next === 'function' ? next(current.get(scope) ?? null) : next));
+  }, [scope]);
+  const readAttachments = useCallback(() => attachmentDrafts.current.get(scope) ?? [], [scope]);
   const updateAttachments = useCallback((next: string[]) => {
-    attachmentDraft.current = next;
-    setAttachments(next);
-  }, []);
+    attachmentDrafts.current.set(scope, next);
+    setAttachmentLists(current => new Map(current).set(scope, next));
+  }, [scope]);
 
   const appendAttachment = useCallback((filename: string) => {
-    const current = attachmentDraft.current;
+    const current = readAttachments();
     if (current.includes(filename)) return true;
     if (current.length >= MAX_STUDIO_ATTACHMENTS) return false;
     updateAttachments([...current, filename]);
     return true;
-  }, [updateAttachments]);
+  }, [readAttachments, updateAttachments]);
 
   const runImport = useCallback(async <T>(operation: () => Promise<T>) => {
     if (importing.current) return;
@@ -66,7 +73,7 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
       throw new Error(t('studio.sourceTooLong', { limit: MAX_STUDIO_SOURCE_LENGTH }));
     }
     setDraft({ text, filename, attached: true });
-  }, [t]);
+  }, [setDraft, t]);
 
   const importSource = useCallback(async (path: string) => {
     const text = await invoke<string>('storyboard_read_source', { path });
@@ -120,14 +127,14 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
     const workspaceId = getProps().workspaceId;
     const limitError = () => new Error(t('studio.attachmentsFull', { count: MAX_STUDIO_ATTACHMENTS }));
     for (const input of inputs.slice(0, MAX_STUDIO_ATTACHMENTS)) {
-      if (attachmentDraft.current.length >= MAX_STUDIO_ATTACHMENTS) throw limitError();
+      if (readAttachments().length >= MAX_STUDIO_ATTACHMENTS) throw limitError();
       const { filename, name } = await importReference(workspaceId, input);
       if (getProps().workspaceId !== workspaceId) return;
       if (!appendAttachment(filename)) throw limitError();
       if (name) setReferenceNames(current => ({ ...current, [filename]: name }));
     }
     if (inputs.length > MAX_STUDIO_ATTACHMENTS) throw limitError();
-  }, [appendAttachment, getProps, importReference, t]);
+  }, [appendAttachment, getProps, importReference, readAttachments, t]);
 
   const importPaths = useCallback((paths: string[]) => runImport(async () => {
     const sources = paths.filter(path => SOURCE_FILE.test(path));
@@ -149,7 +156,7 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
       saveSourceDraft(await sources[0].text(), sources[0].name);
     }
     for (const file of images.slice(0, MAX_STUDIO_ATTACHMENTS)) {
-      if (attachmentDraft.current.length >= MAX_STUDIO_ATTACHMENTS) {
+      if (readAttachments().length >= MAX_STUDIO_ATTACHMENTS) {
         throw new Error(t('studio.attachmentsFull', { count: MAX_STUDIO_ATTACHMENTS }));
       }
       if (file.size > MAX_REFERENCE_BYTES) throw new Error(t('studio.imageTooLarge'));
@@ -159,7 +166,7 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
     if (sources.length > 1) throw new Error(t('studio.singleManuscript'));
     if (files.some(file => /\.docx$/i.test(file.name))) throw new Error(t('studio.chooseDocument'));
     if (files.length !== images.length + sources.length) throw new Error(t('studio.badAttachment'));
-  }), [importAttachments, runImport, saveSourceDraft, t]);
+  }), [importAttachments, readAttachments, runImport, saveSourceDraft, t]);
 
   const chooseSource = () => runImport(async () => {
     const path = await open({ title: t('studio.openManuscript'), multiple: false, filters: [
@@ -204,7 +211,7 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
     const { workspaceId, lastModified, language, pages } = live.context();
     const page = pages.find(item => item.id === pageId && item.role === 'body' && item.hasImage);
     if (!page) throw new Error(t('studio.staleImage'));
-    if (attachmentDraft.current.length >= MAX_STUDIO_ATTACHMENTS) {
+    if (readAttachments().length >= MAX_STUDIO_ATTACHMENTS) {
       throw new Error(t('studio.attachmentsFull', { count: MAX_STUDIO_ATTACHMENTS }));
     }
     await live.prepareGeneration(workspaceId, lastModified);
@@ -255,8 +262,8 @@ export function useStudioMaterials(getProps: () => MaterialHost) {
       setError('');
       return true;
     },
-    removeAttachment: (filename: string) => updateAttachments(attachmentDraft.current.filter(current => current !== filename)),
-    consumeAttachments: (sent: string[]) => updateAttachments(attachmentDraft.current.filter(filename => !sent.includes(filename))),
+    removeAttachment: (filename: string) => updateAttachments(readAttachments().filter(current => current !== filename)),
+    consumeAttachments: (sent: string[]) => updateAttachments(readAttachments().filter(filename => !sent.includes(filename))),
     setSource: (text: string) => setDraft(current => ({ ...current, text, attached: true })),
     pasteSource: (text: string) => { void runImport(async () => saveSourceDraft(text)); },
     attachSource: (text: string) => setDraft(current => ({ ...current, text, attached: true })),

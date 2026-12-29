@@ -98,14 +98,18 @@ function setup(illustrated = true, empty = false, bodyPages = 2, queueTools?: Pa
   });
   const enqueue = vi.fn().mockReturnValue(1);
   const stageIllustration = vi.fn<NonNullable<StudioIntent['pageFeedback']>['stageIllustration']>().mockReturnValue(true);
-  let chat!: ReturnType<typeof useStudioChat>;
-  function Session() {
-    chat = useStudioChat(getProps, conversationSelection, enabled, enqueue, queueTools, persistence);
-    return null;
+  function mountChat(options: Parameters<typeof useStudioChat>[5]) {
+    let chat!: ReturnType<typeof useStudioChat>;
+    function Session() {
+      chat = useStudioChat(getProps, conversationSelection, enabled, enqueue, queueTools, options);
+      return null;
+    }
+    renderToStaticMarkup(createElement(Session));
+    return chat;
   }
-  renderToStaticMarkup(createElement(Session));
+  const chat = mountChat(persistence);
   return {
-    chat, pageId, otherPageId, original, history, apply, preview, enqueue, stageIllustration, extractCharacterReferences, project: () => project, getProps, prepareGeneration,
+    chat, mountChat, pageId, otherPageId, original, history, apply, preview, enqueue, stageIllustration, extractCharacterReferences, project: () => project, getProps, prepareGeneration,
     chooseModel: (chosen: StudioModelSelection) => Object.assign(conversationSelection, { provider: undefined, effort: undefined }, chosen),
     chooseImageModel: (chosen: CodexStudioSelection) => { imageSelection = chosen; },
     setAgyAvailable: (available: boolean) => { agyAvailable = available; },
@@ -133,27 +137,33 @@ beforeEach(() => { transport.invoke.mockReset(); transport.sampleBackdrop.mockRe
 
 describe('Persistent Studio conversation entry points', () => {
   function mockArchive() {
-    type Stored = { summary: { id: string; title: string; createdAt: number; updatedAt: number; turnCount: number };
+    type Stored = { summary: { id: string; title: string; createdAt: number; updatedAt: number; turnCount: number; pageId?: string };
       turns: StudioTurn[]; receipt: unknown };
-    const books = new Map<string, { activeId: string | null; records: Map<string, Stored> }>();
+    const books = new Map<string, { activeId: string | null; pages: Map<string, string>; records: Map<string, Stored> }>();
     const modelRequests: Record<string, unknown>[] = [];
     let action: Record<string, unknown> | undefined;
     let failSave = false;
+    let respond: ((wire: Record<string, unknown>) => Promise<unknown>) | undefined;
     transport.invoke.mockImplementation(async (command: string, wire: Record<string, unknown>) => {
       const workspaceId = wire.workspaceId as string;
       let book = books.get(workspaceId);
-      if (!book) { book = { activeId: null, records: new Map() }; books.set(workspaceId, book); }
-      if (command === 'list_storyboard_conversations') return { activeId: book.activeId, conversations: [...book.records.values()].map(record => record.summary) };
+      if (!book) { book = { activeId: null, pages: new Map(), records: new Map() }; books.set(workspaceId, book); }
+      const pageId = wire.pageId as string | undefined;
+      if (command === 'list_storyboard_conversations') return { activeId: pageId ? book.pages.get(pageId) : book.activeId,
+        conversations: [...book.records.values()].filter(record => record.summary.pageId === pageId).map(record => record.summary) };
       if (command === 'create_storyboard_conversation') {
         const id = `${workspaceId}-conversation-${book.records.size + 1}`;
-        const record = { summary: { id, title: '', createdAt: 1, updatedAt: 1, turnCount: 0 }, turns: [], receipt: null };
+        const record = { summary: { id, title: '', createdAt: 1, updatedAt: 1, turnCount: 0, ...(pageId && { pageId }) }, turns: [], receipt: null };
         book.records.set(id, record);
-        book.activeId = id;
+        if (pageId) book.pages.set(pageId, id);
+        else book.activeId = id;
         return record;
       }
       if (command === 'open_storyboard_conversation') {
-        book.activeId = wire.conversationId as string;
-        return book.records.get(book.activeId);
+        const id = wire.conversationId as string;
+        if (pageId) book.pages.set(pageId, id);
+        else book.activeId = id;
+        return book.records.get(id);
       }
       if (command === 'save_storyboard_conversation') {
         if (failSave) throw new Error('STORYBOARD_CONVERSATION_STORAGE_FAILED');
@@ -168,6 +178,7 @@ describe('Persistent Studio conversation entry points', () => {
         const record = book.records.get(wire.threadId as string)!;
         expect(record.turns[record.turns.length - 1]).toMatchObject({ id: wire.requestId, status: 'pending' });
         modelRequests.push(wire);
+        if (respond) return respond(wire);
         const actions = action ? [action] : [];
         action = undefined;
         return { threadId: wire.threadId, reply: 'Actual reply', actions, usage: { totalTokens: 85 } };
@@ -176,8 +187,53 @@ describe('Persistent Studio conversation entry points', () => {
       throw new Error(command);
     });
     return { books, modelRequests, setAction: (value: Record<string, unknown>) => { action = value; },
+      setResponse: (value: typeof respond) => { respond = value; },
       setSaveFailure: (value: boolean) => { failSave = value; } };
   }
+
+  it('applies two in-flight page conversations to their own pages and rejects a late edit to a changed page', async () => {
+    const archive = mockArchive();
+    const workspaceId = 'page-chats';
+    const editor = setup(true, false, 2, undefined, { workspaceId });
+    const { pageId, otherPageId } = editor;
+    const first = editor.mountChat({ workspaceId, pageId });
+    const second = editor.mountChat({ workspaceId, pageId: otherPageId });
+    const replies = new Map<string, () => void>();
+    archive.setResponse(wire => new Promise(resolve => {
+      const id = wire.pageScope as string;
+      replies.set(id, () => resolve({ threadId: wire.threadId, reply: 'Edited', target: { kind: 'page', id },
+        actions: [{ type: 'edit', pageId: id, text: wire.message }, { type: 'select', pageId: id }] }));
+    }));
+    await Promise.all([editor.chat.retryArchive(), first.retryArchive(), second.retryArchive()]);
+    const a = first.send({ message: 'Caption on page one.' });
+    editor.choosePage(otherPageId);
+    const b = second.send({ message: 'Caption on page two.' });
+    await vi.waitFor(() => expect(replies.size).toBe(2));
+    expect(new Set(archive.modelRequests.map(request => request.threadId)).size).toBe(2);
+    replies.get(otherPageId)!();
+    await b;
+    replies.get(pageId)!();
+    await a;
+    expect(editor.getProps().context()).toMatchObject({ selectedPageId: otherPageId, lastModified: 'revision-2' });
+    expect(editor.getProps().context().pages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: pageId, text: 'Caption on page one.' }),
+      expect.objectContaining({ id: otherPageId, text: 'Caption on page two.' }),
+    ]));
+    const book = archive.books.get(workspaceId)!;
+    const history = (id: string) => book.records.get(book.pages.get(id)!)!.turns;
+    expect(history(pageId)).toMatchObject([{ status: 'applied', requestPageId: pageId }]);
+    expect(history(otherPageId)).toMatchObject([{ status: 'applied', requestPageId: otherPageId }]);
+    expect(book.records.get(book.activeId!)!.turns).toHaveLength(0);
+
+    replies.delete(pageId);
+    const late = first.send({ message: 'Obsolete edit.' });
+    await vi.waitFor(() => expect(replies.has(pageId)).toBe(true));
+    editor.apply([{ type: 'edit', pageId, text: 'Keep the manual edit.' }], 'revision-2');
+    replies.get(pageId)!();
+    await late;
+    expect(history(pageId).slice(-1)[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('studio.staleChat') });
+    expect(editor.getProps().context().pages.find(page => page.id === pageId)?.text).toBe('Keep the manual edit.');
+  });
 
   it('loads the active history, saves before native calls, continues across models, creates a second conversation and isolates books', async () => {
     const archive = mockArchive();
@@ -213,6 +269,33 @@ describe('Persistent Studio conversation entry points', () => {
     await other.chat.send({ message: 'Different book.' });
     expect(archive.books.get('book-b')!.records.get('book-b-conversation-1')!.turns.map(turn => turn.intent.message)).toEqual(['Different book.']);
     expect(firstRecord.turns).toHaveLength(3);
+  });
+
+  it('moves a page through the book AI without changing the identity of an in-flight independent conversation', async () => {
+    const archive = mockArchive();
+    const workspaceId = 'move-page-chat';
+    const editor = setup(true, false, 2, undefined, { workspaceId });
+    const { pageId, otherPageId } = editor;
+    const scoped = editor.mountChat({ workspaceId, pageId });
+    let finishPage: (() => void) | undefined;
+    archive.setResponse(async wire => {
+      if (wire.pageScope === pageId) return new Promise(resolve => {
+        finishPage = () => resolve({ threadId: wire.threadId, reply: 'Updated caption', target: { kind: 'page', id: pageId },
+          actions: [{ type: 'edit', pageId, text: 'Edited after the move.' }] });
+      });
+      return { threadId: wire.threadId, reply: 'Moved page', target: { kind: 'script' }, actions: [{ type: 'scriptStructure',
+        operations: [{ action: 'move', pageId, at: { pageId: otherPageId, side: 'after' } }] }] };
+    });
+    await Promise.all([editor.chat.retryArchive(), scoped.retryArchive()]);
+    const pending = scoped.send({ message: 'Edit this caption.' });
+    await vi.waitFor(() => expect(finishPage).toBeDefined());
+    await editor.chat.send({ message: 'Move page one after page two.', target: { kind: 'script' } });
+    expect(editor.getProps().context().pages.find(page => page.id === pageId)?.number).toBe(2);
+    finishPage!();
+    await pending;
+    expect(editor.getProps().context().pages.find(page => page.id === pageId)).toMatchObject({ number: 2, text: 'Edited after the move.' });
+    const book = archive.books.get(workspaceId)!;
+    expect(book.records.get(book.pages.get(pageId)!)!.turns).toMatchObject([{ requestPageId: pageId, status: 'applied' }]);
   });
 
   it('does not dispatch an unsaved request or discard it on a failed workspace flush', async () => {

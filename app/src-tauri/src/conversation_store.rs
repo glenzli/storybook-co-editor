@@ -43,6 +43,8 @@ pub struct ConversationSummary {
     created_at: i64,
     updated_at: i64,
     turn_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,10 +93,20 @@ impl SummaryRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActiveRecord {
-    active_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pages: std::collections::BTreeMap<String, String>,
+}
+
+fn validate_page_scope(page_id: Option<&str>) -> Result<Option<&str>, String> {
+    if page_id.is_some_and(|id| !crate::storyboard_jobs::valid_id(id, 128)) {
+        return Err(INVALID.into());
+    }
+    Ok(page_id)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -456,16 +468,25 @@ impl BookStore {
         Ok((directory, record))
     }
 
-    fn set_active(&self, id: &str) -> Result<(), String> {
-        write_json(
-            &self.directory().join("active.json"),
-            &ActiveRecord {
-                active_id: id.to_string(),
-            },
-        )
+    fn set_active(&self, id: &str, page_id: Option<&str>) -> Result<(), String> {
+        let path = self.directory().join("active.json");
+        let mut active = read_json::<ActiveRecord>(&path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some(page_id) = page_id {
+            active.pages.insert(page_id.to_owned(), id.to_owned());
+        } else {
+            active.active_id = Some(id.to_owned());
+        }
+        write_json(&path, &active)
     }
 
-    fn list(&self, warning: Option<&str>) -> Result<ConversationList, String> {
+    fn list(
+        &self,
+        warning: Option<&str>,
+        page_id: Option<&str>,
+    ) -> Result<ConversationList, String> {
         let mut result = ConversationList {
             active_id: None,
             conversations: Vec::new(),
@@ -496,7 +517,10 @@ impl BookStore {
                 None
             };
             match summary.filter(|summary| summary.id == id) {
-                Some(summary) => result.conversations.push(summary),
+                Some(summary) if summary.page_id.as_deref() == page_id => {
+                    result.conversations.push(summary)
+                }
+                Some(_) => (),
                 None => unavailable += 1,
             }
         }
@@ -509,14 +533,16 @@ impl BookStore {
         let mut corrupted_active = false;
         match read_json::<ActiveRecord>(&self.directory().join("active.json")) {
             Ok(Some(record)) => {
-                if result
-                    .conversations
-                    .iter()
-                    .any(|summary| summary.id == record.active_id)
-                {
-                    result.active_id = Some(record.active_id);
-                } else {
-                    corrupted_active = true;
+                let active_id = match page_id {
+                    Some(page_id) => record.pages.get(page_id),
+                    None => record.active_id.as_ref(),
+                };
+                if let Some(id) = active_id {
+                    if result.conversations.iter().any(|summary| summary.id == *id) {
+                        result.active_id = Some(id.clone());
+                    } else {
+                        corrupted_active = true;
+                    }
                 }
             }
             Ok(None) => (),
@@ -541,6 +567,7 @@ impl BookStore {
         &self,
         workspace: &Path,
         warning: Option<&str>,
+        page_id: Option<&str>,
     ) -> Result<ConversationSnapshot, String> {
         self.ensure()?;
         let id = Uuid::new_v4().to_string();
@@ -554,6 +581,7 @@ impl BookStore {
                 created_at: now,
                 updated_at: now,
                 turn_count: 0,
+                page_id: page_id.map(str::to_owned),
             },
             turns: Vec::new(),
             receipt: Value::Null,
@@ -562,7 +590,7 @@ impl BookStore {
             let _ = fs::remove_dir(&directory);
             return Err(error);
         }
-        self.set_active(&id)?;
+        self.set_active(&id, page_id)?;
         self.snapshot(directory, record, workspace, warning)
     }
 
@@ -571,10 +599,14 @@ impl BookStore {
         id: &str,
         workspace: &Path,
         warning: Option<&str>,
+        page_id: Option<&str>,
     ) -> Result<ConversationSnapshot, String> {
         let (directory, record) = self.read_ui(id)?;
+        if record.summary.page_id.as_deref() != page_id {
+            return Err(NOT_FOUND.into());
+        }
         let snapshot = self.snapshot(directory, record, workspace, warning)?;
-        self.set_active(id)?;
+        self.set_active(id, page_id)?;
         Ok(snapshot)
     }
 
@@ -1340,10 +1372,12 @@ pub(crate) fn save_native_history(
 pub async fn list_storyboard_conversations(
     app: AppHandle,
     workspace_id: String,
+    page_id: Option<String>,
 ) -> Result<ConversationList, String> {
     tokio::task::spawn_blocking(move || {
+        let page_id = validate_page_scope(page_id.as_deref())?;
         with_active_store(&app, &workspace_id, true, |store, _, warning| {
-            store.list(warning)
+            store.list(warning, page_id)
         })
     })
     .await
@@ -1354,10 +1388,12 @@ pub async fn list_storyboard_conversations(
 pub async fn create_storyboard_conversation(
     app: AppHandle,
     workspace_id: String,
+    page_id: Option<String>,
 ) -> Result<ConversationSnapshot, String> {
     tokio::task::spawn_blocking(move || {
+        let page_id = validate_page_scope(page_id.as_deref())?;
         with_active_store(&app, &workspace_id, false, |store, workspace, warning| {
-            store.create(workspace, warning)
+            store.create(workspace, warning, page_id)
         })
     })
     .await
@@ -1369,10 +1405,12 @@ pub async fn open_storyboard_conversation(
     app: AppHandle,
     workspace_id: String,
     conversation_id: String,
+    page_id: Option<String>,
 ) -> Result<ConversationSnapshot, String> {
     tokio::task::spawn_blocking(move || {
+        let page_id = validate_page_scope(page_id.as_deref())?;
         with_active_store(&app, &workspace_id, false, |store, workspace, warning| {
-            store.open(&conversation_id, workspace, warning)
+            store.open(&conversation_id, workspace, warning, page_id)
         })
     })
     .await
@@ -1422,11 +1460,48 @@ mod tests {
     }
 
     #[test]
+    fn reopens_book_and_page_histories_with_independent_active_ids() {
+        let (_directory, root, workspace, store) = fixture();
+        let book = store.create(&workspace, None, None).unwrap().summary;
+        let first = store
+            .create(&workspace, None, Some("page-one"))
+            .unwrap()
+            .summary;
+        let second = store
+            .create(&workspace, None, Some("page-two"))
+            .unwrap()
+            .summary;
+        let newest = store
+            .create(&workspace, None, Some("page-one"))
+            .unwrap()
+            .summary;
+        store
+            .open(&first.id, &workspace, None, Some("page-one"))
+            .unwrap();
+        assert!(
+            matches!(store.open(&second.id, &workspace, None, Some("page-one")), Err(error) if error == NOT_FOUND)
+        );
+        let reopened = BookStore::new(&root, &store.key);
+        let listing = reopened.list(None, Some("page-one")).unwrap();
+        assert_eq!(listing.active_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(listing.conversations.len(), 2);
+        assert!(listing
+            .conversations
+            .iter()
+            .any(|summary| summary.id == newest.id));
+        assert_eq!(
+            reopened.list(None, Some("page-two")).unwrap().conversations,
+            vec![second]
+        );
+        assert_eq!(reopened.list(None, None).unwrap().conversations, vec![book]);
+    }
+
+    #[test]
     fn creates_lists_opens_and_saves_independent_conversations() {
         let (_directory, root, workspace, store) = fixture();
-        assert!(store.list(None).unwrap().active_id.is_none());
-        let first = store.create(&workspace, None).unwrap();
-        let second = store.create(&workspace, None).unwrap();
+        assert!(store.list(None, None).unwrap().active_id.is_none());
+        let first = store.create(&workspace, None, None).unwrap();
+        let second = store.create(&workspace, None, None).unwrap();
         assert_ne!(first.summary.id, second.summary.id);
         let turns = vec![turn("request-1", "  First\n picture book  ", "replied")];
         let receipt = json!({"requestId":"request-1","status":"stopped"});
@@ -1453,19 +1528,21 @@ mod tests {
             summary
         );
         assert_eq!(
-            store.list(None).unwrap().active_id.as_deref(),
+            store.list(None, None).unwrap().active_id.as_deref(),
             Some(second.summary.id.as_str())
         );
         let reopened = BookStore::new(&root, &store.key);
-        let snapshot = reopened.open(&first.summary.id, &workspace, None).unwrap();
+        let snapshot = reopened
+            .open(&first.summary.id, &workspace, None, None)
+            .unwrap();
         assert_eq!(snapshot.turns, turns);
         assert_eq!(snapshot.receipt, receipt);
         assert_eq!(
-            reopened.list(None).unwrap().active_id.as_deref(),
+            reopened.list(None, None).unwrap().active_id.as_deref(),
             Some(first.summary.id.as_str())
         );
         assert!(reopened
-            .open(&second.summary.id, &workspace, None)
+            .open(&second.summary.id, &workspace, None, None)
             .unwrap()
             .turns
             .is_empty());
@@ -1478,13 +1555,15 @@ mod tests {
         assert!(
             matches!(reopened.save_ui(&first.summary.id,&workspace,vec![turn("request-1","Old","pending")],Value::Null),Err(error) if error==STALE)
         );
-        assert!(matches!(reopened.open("../private",&workspace,None),Err(error) if error==INVALID));
+        assert!(
+            matches!(reopened.open("../private",&workspace, None, None),Err(error) if error==INVALID)
+        );
     }
 
     #[test]
     fn native_commit_index_merges_suffixes_and_never_overwrites_ui() {
         let (_directory, _root, workspace, store) = fixture();
-        let id = store.create(&workspace, None).unwrap().summary.id;
+        let id = store.create(&workspace, None, None).unwrap().summary.id;
         let ui = vec![turn("r1", "Hello", "pending")];
         store
             .save_ui(&id, &workspace, ui.clone(), Value::Null)
@@ -1541,7 +1620,7 @@ mod tests {
         store
             .save_ui(&id, &workspace, applied.clone(), receipt.clone())
             .unwrap();
-        let snapshot = store.open(&id, &workspace, None).unwrap();
+        let snapshot = store.open(&id, &workspace, None, None).unwrap();
         assert_eq!(snapshot.turns, applied);
         assert_eq!(snapshot.receipt, receipt);
         let projected = snapshot.native_history.unwrap();
@@ -1577,7 +1656,7 @@ mod tests {
     fn first_save_and_save_as_preserve_independent_canonical_book_histories() {
         let (directory, root, workspace, store) = fixture();
         let mut binding = binding_for(&store);
-        let id = store.create(&workspace, None).unwrap().summary.id;
+        let id = store.create(&workspace, None, None).unwrap().summary.id;
         let initial = vec![turn("r1", "Initial", "replied")];
         store
             .save_ui(&id, &workspace, initial.clone(), Value::Null)
@@ -1605,13 +1684,13 @@ mod tests {
         let reopened = reopen_binding(&root, &Uuid::new_v4().to_string(), a.clone());
         assert_eq!(reopened.key, a);
         assert_eq!(
-            original.list(None).unwrap().active_id.as_deref(),
+            original.list(None, None).unwrap().active_id.as_deref(),
             Some(id.as_str())
         );
         assert_eq!(original.read_ui(&id).unwrap().1.turns, initial);
         let existing_destination = BookStore::new(&root, &b);
         let replaced_id = existing_destination
-            .create(&workspace, None)
+            .create(&workspace, None, None)
             .unwrap()
             .summary
             .id;
@@ -1620,10 +1699,12 @@ mod tests {
         assert!(binding.pending.is_none());
         let copied = BookStore::new(&root, &b);
         assert_eq!(
-            copied.list(None).unwrap().active_id.as_deref(),
+            copied.list(None, None).unwrap().active_id.as_deref(),
             Some(id.as_str())
         );
-        assert!(matches!(copied.open(&replaced_id,&workspace,None),Err(error) if error==NOT_FOUND));
+        assert!(
+            matches!(copied.open(&replaced_id,&workspace, None, None),Err(error) if error==NOT_FOUND)
+        );
         assert_eq!(fs::read_dir(root.join("backups")).unwrap().count(), 1);
         assert_eq!(
             read_native_suffix(&copied.conversation(&id).unwrap(), 10, 1000)
@@ -1640,7 +1721,7 @@ mod tests {
         assert_eq!(copied.read_ui(&id).unwrap().1.turns, newer);
         assert!(
             BookStore::new(&root, &saved_key(directory.path(), "different.scproj"))
-                .list(None)
+                .list(None, None)
                 .unwrap()
                 .conversations
                 .is_empty()
@@ -1651,7 +1732,7 @@ mod tests {
     fn pending_migration_recovers_unchanged_source_but_never_copies_later_source_changes() {
         let (directory, root, workspace, store) = fixture();
         let mut binding = binding_for(&store);
-        let id = store.create(&workspace, None).unwrap().summary.id;
+        let id = store.create(&workspace, None, None).unwrap().summary.id;
         let initial = vec![turn("r1", "Original", "replied")];
         store
             .save_ui(&id, &workspace, initial.clone(), Value::Null)
@@ -1708,11 +1789,11 @@ mod tests {
             Some(json!({"prior":true}))
         );
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        let valid = store.create(&workspace, None).unwrap().summary.id;
-        let corrupt = store.create(&workspace, None).unwrap().summary.id;
+        let valid = store.create(&workspace, None, None).unwrap().summary.id;
+        let corrupt = store.create(&workspace, None, None).unwrap().summary.id;
         let damaged = store.conversation(&corrupt).unwrap().join("ui.json");
         fs::write(&damaged, b"{broken").unwrap();
-        let listing = store.list(None).unwrap();
+        let listing = store.list(None, None).unwrap();
         assert_eq!(listing.unavailable_count, Some(1));
         assert_eq!(listing.warning.as_deref(), Some(CORRUPT));
         assert_eq!(listing.active_id.as_deref(), Some(valid.as_str()));
@@ -1720,7 +1801,7 @@ mod tests {
             matches!(store.save_ui(&corrupt,&workspace,vec![],Value::Null),Err(error) if error==CORRUPT)
         );
         assert_eq!(fs::read(damaged).unwrap(), b"{broken");
-        assert!(store.open(&valid, &workspace, None).is_ok());
+        assert!(store.open(&valid, &workspace, None, None).is_ok());
     }
 
     fn fixture_reference(workspace: &Path, bytes: &[u8]) -> String {
@@ -1734,7 +1815,7 @@ mod tests {
     #[test]
     fn restores_only_valid_conversation_attachments_and_refuses_missing_new_assets() {
         let (directory, _root, workspace, store) = fixture();
-        let id = store.create(&workspace, None).unwrap().summary.id;
+        let id = store.create(&workspace, None, None).unwrap().summary.id;
         let ui_reference = fixture_reference(&workspace, b"UI image");
         let native_reference = fixture_reference(&workspace, b"native image");
         let _unrelated = fixture_reference(&workspace, b"unrelated reference");
@@ -1757,7 +1838,7 @@ mod tests {
         assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
         let fresh = directory.path().join("fresh-workspace");
         fs::create_dir(&fresh).unwrap();
-        let snapshot = store.open(&id, &fresh, None).unwrap();
+        let snapshot = store.open(&id, &fresh, None, None).unwrap();
         assert_eq!(snapshot.available_attachments.len(), 2);
         assert_eq!(
             fs::read(reference_path(&fresh, &ui_reference).unwrap()).unwrap(),
@@ -1773,7 +1854,7 @@ mod tests {
         fs::remove_file(cache.join(&ui_reference)).unwrap();
         let missing = directory.path().join("missing-workspace");
         fs::create_dir(&missing).unwrap();
-        let snapshot = store.open(&id, &missing, None).unwrap();
+        let snapshot = store.open(&id, &missing, None, None).unwrap();
         assert_eq!(
             snapshot.available_attachments,
             vec![native_reference.clone()]
@@ -1794,7 +1875,7 @@ mod tests {
         let existing_file = missing.join(REFERENCE_DIRECTORY).join(&native_reference);
         fs::write(&existing_file, b"different content").unwrap();
         assert!(!store
-            .open(&id, &missing, None)
+            .open(&id, &missing, None, None)
             .unwrap()
             .available_attachments
             .contains(&native_reference));

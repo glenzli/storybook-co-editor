@@ -6,7 +6,10 @@ import { enUS } from '../../i18n/locales/en-US';
 import { zhCN } from '../../i18n/locales/zh-CN';
 import { createProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
+import { getStoryboard } from '../../project/storyboard';
 import { ScriptPanel, type ScriptDraftRequest } from './ScriptPanel';
+
+vi.mock('../../i18n', () => ({ localizeAppError: (error: unknown) => String(error) }));
 
 const script = '[Cover]\nBook\n[1]\nFirst';
 
@@ -22,28 +25,39 @@ async function markupFor(project: ProjectState, language: string, value: string,
   const apply = vi.fn();
   const markup = renderToStaticMarkup(<I18nextProvider i18n={i18n}>
     <ScriptPanel project={project} value={value} request={request} contentLanguage={language} apply={apply}
-      onCursorChange={vi.fn()} onSwitchLanguage={vi.fn()} />
+      applyPageText={vi.fn()} changeStructure={vi.fn()} selectedPageId={getStoryboard(project).page_ids[1] ?? null}
+      onSelectPage={vi.fn()} onCursorChange={vi.fn()} onSwitchLanguage={vi.fn()} />
   </I18nextProvider>);
   expect(apply).not.toHaveBeenCalled();
   return markup;
 }
 
-describe('script page adjustment toolbar', () => {
-  it.each([
-    { language: 'en-US', label: enUS.rightSidebar.scriptShiftPages, start: enUS.rightSidebar.scriptShiftStart },
-    { language: 'zh-CN', label: zhCN.rightSidebar.scriptShiftPages, start: zhCN.rightSidebar.scriptShiftStart },
-  ])('starts collapsed above the script in $language', async ({ language, label, start }) => {
+describe('script editor views', () => {
+  it.each(['en-US', 'zh-CN'])('starts with editable pages and keeps Raw focused on the tagged script in %s', async language => {
     const markup = await markupFor(book(language), language, script);
-    expect(markup).toContain('aria-expanded="false"');
-    expect(markup).toContain(label);
-    expect(markup.indexOf(label)).toBeLessThan(markup.indexOf('<textarea'));
-    expect(markup).not.toContain(start);
-    expect(markup).toMatch(/data-apply-script="true" disabled=""/);
+    expect(markup).toContain('data-script-view="pages"');
+    expect(markup).toContain('data-script-view="raw"');
+    expect(markup).toContain('data-script-page-list');
+    expect(markup).toContain('data-script-caption');
+    expect(markup).toContain('data-script-insert-after');
+    expect(markup).toContain('data-script-delete-page');
+    expect(markup).not.toContain('data-script-draft');
+
+    const text = script.replace('First', 'Revised line');
+    const raw = await markupFor(book(language), language, script, { id: 1, text, language });
+    expect(raw).toContain('data-script-draft');
+    expect(raw).toContain(text);
+    expect(raw).toContain('data-apply-script');
+    expect(raw).not.toMatch(/data-apply-script="true" disabled=""/);
+    expect(raw).not.toMatch(/调整页号|Shift page numbers/);
   });
 
   it('offers a repair for missing thumbnail pages from the recorded script', async () => {
     const value = script + '\n[2]\nSecond';
-    const markup = await markupFor(book('en-US', value, ['cover.png', 'first.png']), 'en-US', value);
+    const project = book('en-US', value, ['cover.png', 'first.png']);
+    const pages = await markupFor(project, 'en-US', value);
+    expect(pages).toContain('Review and apply the script in Raw');
+    const markup = await markupFor(project, 'en-US', value, { id: 1, text: value, language: 'en-US' });
     expect(markup).toContain('data-apply-script');
     expect(markup).not.toMatch(/data-apply-script="true" disabled=""/);
     expect(markup).toContain('Update pages from script');

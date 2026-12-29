@@ -1,24 +1,19 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { ShortcutOverrides } from '../../editor/keyboardShortcuts';
 import { ShortcutSettingsStore } from '../../editor/shortcutSettingsStore';
-import { KeyboardShortcutDialog } from './KeyboardShortcutDialog';
 
 interface KeyboardShortcutContextValue {
   overrides: ShortcutOverrides;
-  dialogOpen: boolean;
-  openDialog: () => void;
+  store: ShortcutSettingsStore;
 }
 
 const KeyboardShortcutContext = createContext<KeyboardShortcutContextValue>({
-  overrides: {}, dialogOpen: false, openDialog: () => {},
+  overrides: {}, store: new ShortcutSettingsStore(),
 });
 
 export function KeyboardShortcutProvider({ children }: { children: ReactNode }) {
   const [store] = useState(() => new ShortcutSettingsStore());
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const openDialog = useCallback(() => setDialogOpen(true), []);
-  const closeDialog = useCallback(() => setDialogOpen(false), []);
 
   useEffect(() => {
     const refresh = () => { void store.refresh(); };
@@ -34,15 +29,8 @@ export function KeyboardShortcutProvider({ children }: { children: ReactNode }) 
     };
   }, [store]);
 
-  useEffect(() => {
-    if (dialogOpen) void store.refresh();
-  }, [dialogOpen, store]);
-
-  const value = useMemo(() => ({ overrides: state.overrides, dialogOpen, openDialog }), [state.overrides, dialogOpen, openDialog]);
-  return <KeyboardShortcutContext.Provider value={value}>
-    {children}
-    {dialogOpen && <KeyboardShortcutDialog state={state} store={store} onClose={closeDialog} />}
-  </KeyboardShortcutContext.Provider>;
+  const value = useMemo(() => ({ overrides: state.overrides, store }), [state.overrides, store]);
+  return <KeyboardShortcutContext.Provider value={value}>{children}</KeyboardShortcutContext.Provider>;
 }
 
 // Standalone component previews use the normal bindings as well.

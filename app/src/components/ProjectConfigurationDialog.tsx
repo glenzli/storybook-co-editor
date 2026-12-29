@@ -33,7 +33,7 @@ export function ProjectConfigurationDialog({ languageSettings, canvasSettings, o
           <h2 id={titleId} className="text-base font-semibold">{t('header.projectConfiguration')}</h2>
         </div>
         <button type="button" onClick={() => dialog.current?.close()} aria-label={t('common.close')} title={t('common.close')}
-          className="rounded-md p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
           <X size={16} aria-hidden="true" />
         </button>
       </header>
@@ -46,7 +46,7 @@ export function ProjectConfigurationDialog({ languageSettings, canvasSettings, o
       </div>
       <footer className="flex justify-end border-t border-border px-5 py-3">
         <button type="button" onClick={() => dialog.current?.close()}
-          className="h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+          className="inline-flex h-8 min-w-16 items-center justify-center rounded-md border border-transparent bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background">
           {t('common.close')}
         </button>
       </footer>

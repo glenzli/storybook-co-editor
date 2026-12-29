@@ -99,7 +99,7 @@ const mockContinuousResult = (filename: string, scene = originalScene) => transp
   .mockResolvedValueOnce(continuityPlan(scene)).mockResolvedValueOnce({ filename, scene })
   .mockResolvedValueOnce({ ...passingContinuity, adoptableScene: scene });
 
-function setup(artwork = true, scene = originalScene, text = 'A small light.') {
+function setup(artwork = true, scene = originalScene, text = 'A small light.', independentPages = false) {
   let project = applyStudioBatch({
     project_name: 'Lantern', last_modified: 'revision-0', canvas_width: 640, canvas_height: 480,
     visible_images: [], trashed_images: [], default_language: 'en-US',
@@ -108,6 +108,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     { text, scene }, { text: 'The path home.', scene: 'A winding path.' },
   ] }]).state;
   const [, pageId, otherPageId] = project.storyboard!.page_ids;
+  const parallelPages = independentPages ? new Map([[pageId, true], [otherPageId, true]]) : undefined;
   if (artwork) project = applyStudioBatch(project, 'en-US', [{ type: 'artwork', pageId, filename: 'approved.png' }]).state;
   let revision = 0;
   let language = 'en-US';
@@ -138,7 +139,7 @@ function setup(artwork = true, scene = originalScene, text = 'A small light.') {
     undo: vi.fn(), canUndo: false, registerStudioTools: vi.fn(),
   });
   function QueueSession() {
-    return useIllustrationQueue(getProps, selectedModel, connected, { project, context: context() });
+    return useIllustrationQueue(getProps, selectedModel, connected, { project, context: context() }, parallelPages);
   }
   const render = () => {
     hooks.begin();
@@ -159,6 +160,30 @@ async function waitForJob(render: () => ReturnType<typeof useIllustrationQueue>,
   });
   return queue;
 }
+
+it('draws independent pages in parallel and stops only the selected job', async () => {
+  const { render, pageId, otherPageId, getProject, apply } = setup(false, originalScene, 'A small light.', true);
+  const draws = new Map<string, { requestId: string; finish: (filename: string) => void }>();
+  transport.invoke.mockImplementation((command: string, wire: { pageId: string; requestId: string }) => {
+    if (command === 'storyboard_cancel') return Promise.resolve();
+    expect(command).toBe('storyboard_illustrate');
+    return new Promise(resolve => draws.set(wire.pageId, { requestId: wire.requestId, finish: filename => resolve({ filename }) }));
+  });
+  render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the lantern.', review: true }], selection);
+  render().enqueue([{ type: 'illustrate', pageId: otherPageId, instructions: 'Draw the path.', review: true }], selection);
+  const running = await waitForJob(render, queue => draws.size === 2 && queue.jobs.every(job => job.status === 'drawing'));
+  running.stopJob(running.jobs.find(job => job.page.id === pageId)!.id);
+  expect(transport.invoke).toHaveBeenCalledWith('storyboard_cancel', { requestId: draws.get(pageId)!.requestId });
+  draws.get(otherPageId)!.finish(candidateB);
+  draws.get(pageId)!.finish(candidateA);
+  const ended = await waitForJob(render, queue => queue.jobs.every(job => job.status !== 'drawing'));
+  expect(ended.jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ page: expect.objectContaining({ id: pageId }), status: 'failed', stopState: 'stopped' }),
+    expect.objectContaining({ page: expect.objectContaining({ id: otherPageId }), status: 'review', candidate: candidateB }),
+  ]));
+  expect(getProject().visible_images).not.toContain(candidateB);
+  expect(apply).not.toHaveBeenCalled();
+});
 
 afterEach(() => {
   hooks.reset();

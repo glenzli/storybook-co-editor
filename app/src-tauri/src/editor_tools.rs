@@ -4,7 +4,7 @@ use crate::editor_context::{
     EditorContextPart, EditorContextRequest, EditorContextScope, DEFAULT_FONT_LIMIT, MAX_FONT_LIMIT,
 };
 use crate::storyboard_assets::{is_reference_filename, MAX_SOURCE_UNITS};
-use crate::storyboard_chat::valid_editor_page_edit;
+use crate::storyboard_chat::{valid_editor_page_edit, valid_script_page_text};
 use crate::storyboard_jobs::valid_id;
 use crate::style_fit::{StyleToolOperation, MAX_FIT_ROUNDS, MAX_VALIDATION_IMAGES};
 use serde::{Deserialize, Serialize};
@@ -144,6 +144,22 @@ fn array(items: Value, min: usize, max: usize, unique: bool) -> Value {
 
 fn page_ids(min: usize, max: usize) -> Value {
     array(id(), min, max, true)
+}
+
+fn script_structure_schema() -> Value {
+    let placement = object(
+        json!({"pageId":id(),"side":choice(&["before","after"])}),
+        &["pageId", "side"],
+    );
+    let operations = json!({"anyOf":[
+        object(json!({"action":choice(&["insert"]),"at":placement,"text":text(8000,false),"scene":text(4000,false)}), &["action"]),
+        object(json!({"action":choice(&["move"]),"pageId":id(),"at":placement}), &["action", "pageId", "at"]),
+        object(json!({"action":choice(&["delete"]),"pageId":id()}), &["action", "pageId"]),
+    ]});
+    object(
+        json!({"operations":array(operations,1,120,false)}),
+        &["operations"],
+    )
 }
 
 pub(crate) fn attachment_filenames_schema() -> Value {
@@ -375,6 +391,7 @@ fn build_full_tool_specs() -> Vec<Value> {
             "Use edit_page_regions for region-specific geometry, typography, image filters and secondary captions in composed pages. Use generate_page for a creative single-picture page revision and generate_region for a picture in a composed page."
         ), object(json!({"edits":array(object(json!({"pageId":id(),"changes":page_changes_schema()}), &["pageId","changes"]),1,120,false)}), &["edits"])),
         spec("edit_cover", "Change the reader-facing book title on the cover and/or author byline independently, without changing pagination or publication metadata. Use edit_pages for the separate title page. Supply only the fields to update; empty string clears a field.", object(json!({"cover":text(8000,false),"author":text(8000,false)}), &[])),
+        spec("edit_script_structure", "Insert, move, or delete body pages of the existing book in one undoable batch, in the supplied operation order. Use exact existing page IDs from get_editor_context. An insertion with no at appends before the back cover, and can supply initial caption text in the current language and a standalone illustration scene. For a move or positioned insert, at is {pageId,side} with side before or after. Move preserves artwork, scenes, composition, translated captions, and identity. Page numbers update automatically. Cover, title page, and back cover stay fixed. Delete removes the whole indicated body page in all editions. Only use delete for explicit page removal. Submit this batch by itself, then read fresh IDs before drawing a newly inserted page.", script_structure_schema()),
         spec("paginate", "Propose ordered body pages for review, with separate reader text and complete independent illustration scene. Include cover title and author. Omit title to preserve the existing title page and its text, or leave a book without one unchanged. Supply a string (including empty) to explicitly retain or create a title page. Supply null only when explicitly requested to remove or omit it. The editor assigns actual body page IDs when the proposal is adopted.", object(json!({"cover":text(8000,false),"author":text(8000,false),"title":nullable(text(8000,false)),"pages":array(page,1,120,false)}), &["cover","author","pages"])),
         spec("set_page_layout", "Set the composition preset on an actual page. single collapses to one full-page image and one primary caption, keeping a separate cover author region. Optional keepImageRegionId is only valid for single and must identify an existing image region; otherwise the first region with artwork is kept, then the first empty region or a new one. The other image regions are retired; all caption slots are combined in reading order within each edition, retaining the primary caption and retiring extras. single preserves the surviving IDs; removed IDs are never reused. Other presets retain existing content: columns/rows provide two panels, grid four, diagonal-down starts upper-left and diagonal-up mirrors it with opposing captions, and free retains custom geometry. Receipts include the projected regions for subsequent calls. Use edit_page_regions for individual changes.", object(json!({"pageId":id(),"preset":choice(&["single","columns","rows","grid","diagonal-down","diagonal-up","free"]),"keepImageRegionId":region_id()}), &["pageId","preset"])),
         spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Rectangles must fit within the page. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height is shared between editions. Other image fields: scene (standalone direction for drawing from a blank canvas), fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
@@ -451,6 +468,7 @@ fn concise_description(name: &str) -> &'static str {
         "get_editor_history" => "Read retained dialogue by exact sequences or afterSequence cursor; default latest 10, limit 1–32; detail compact/full.",
         "edit_pages" => "Sparse edits to actual page IDs. hideText true/false hides/shows captions and byline in every edition, preserving content. clearContent alone: artwork preserves layout/text/scenes; all clears content/layout/background but keeps page ID. Text and scene independent; region edits for composed geometry.",
         "edit_cover" => "Set cover title and/or author wording. Omit unchanged fields; empty text clears. Separate title page uses edit_pages.",
+        "edit_script_structure" => "One batch of insert/move/delete body-page operations by stable ID, with before/after anchors. Insert without an anchor appends. Captions, artwork, layout and translations follow each page. Delete only on explicit request. Use this for edits to an existing script's page order.",
         "paginate" => "Draft ordered body pages for review with text and scene. title omitted preserves, null removes, string retains/creates. Editor assigns actual IDs.",
         "set_page_layout" => "Set a page preset. single keeps one full-page image (optional exact keepImageRegionId; default first with art) and merges captions in each edition, retiring extras. Other presets retain content; diagonal-down starts upper-left, diagonal-up mirrors it. Receipts give projected IDs.",
         "edit_page_regions" => "Create/update/remove exact regions. Text auto_height true sizes to content, false uses stored height; new defaults auto. Image/update clear_artwork=true alone detaches art. Create needs name+rect; remove retires exact ID and omits other fields.",
@@ -1030,6 +1048,19 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
             }
             plan_actions(vec![action])
         }
+        "edit_script_structure" => {
+            let operations = args["operations"].as_array().ok_or(INVALID)?;
+            if operations.iter().any(|operation| {
+                operation["text"]
+                    .as_str()
+                    .is_some_and(|text| !valid_script_page_text(text))
+            }) {
+                return Err(argument_error("$.operations", "INVALID_SCRIPT_PAGE_TEXT"));
+            }
+            plan_actions(vec![
+                json!({"type":"scriptStructure","operations":operations}),
+            ])
+        }
         "paginate" => {
             let mut action = json!({"type":"paginate","cover":args["cover"],"author":args["author"],"pages":args["pages"]});
             // Omission keeps the existing title page; explicit null requests
@@ -1188,6 +1219,7 @@ pub(crate) fn parse_legacy_batch(actions: &[Value]) -> Result<Value, String> {
                 )
             }
             Some("paginate") => ("paginate", Value::Object(fields)),
+            Some("scriptStructure") => ("edit_script_structure", Value::Object(fields)),
             Some("style") => ("set_style", Value::Object(fields)),
             Some("layout") => ("set_page_layout", Value::Object(fields)),
             Some("regions") => ("edit_page_regions", Value::Object(fields)),
@@ -1545,6 +1577,7 @@ mod tests {
                 "get_editor_history",
                 "edit_pages",
                 "edit_cover",
+                "edit_script_structure",
                 "paginate",
                 "set_page_layout",
                 "edit_page_regions",

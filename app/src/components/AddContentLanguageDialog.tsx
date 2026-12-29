@@ -1,19 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowLeft, Check, Languages, Loader2, Sparkles, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../i18n';
 import {
   getProjectLanguage,
+  isProjectLanguageTagTaken,
+  MAX_PROJECT_LANGUAGE_TAG_LENGTH,
   normalizeProjectLanguageTag,
+  suggestNewContentLanguage,
   type ProjectLanguageSeed,
 } from '../project/languages';
 import type { ProjectState, PublicationMetadata } from '../project/model';
 import { validateStoryScript } from '../story/script';
 import {
-  preferredCodexModel,
-  type CodexModelOption,
-} from './ai/codexModels';
+  formatStudioModelName, modelEfforts, type StudioModelSelection, type useStudioModels,
+} from './studio/studioModels';
+import { ContentLanguagePicker } from './ContentLanguagePicker';
 
 type CreationMode = 'blank' | 'translate';
 
@@ -26,65 +29,71 @@ interface TranslationResult {
 interface TranslationProposal extends TranslationResult {
   sourceLanguage: string;
   targetLanguage: string;
+  revision: string;
 }
 
 interface AddContentLanguageDialogProps {
-  open: boolean;
   projectState: ProjectState;
   languages: string[];
   activeLanguage: string;
-  isAiAvailable: boolean;
-  models: CodexModelOption[];
+  aiEnabled: boolean;
+  models: Pick<ReturnType<typeof useStudioModels>, 'catalog' | 'selection' | 'codex' | 'agy' | 'agyEnabled' | 'retry'>;
   onClose: () => void;
   onAdd: (language: string, seed?: ProjectLanguageSeed) => void;
 }
 
 const fieldClass = 'h-9 w-full rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-1 focus:ring-primary disabled:cursor-not-allowed disabled:opacity-50';
+const translationModelKey = 'storybook-translation-model';
+const translationProviders = ['codex', 'agy'] as const;
+
+function modelKey(selection: StudioModelSelection) {
+  return `${selection.provider ?? 'codex'}:${selection.model}`;
+}
 
 export function AddContentLanguageDialog({
-  open,
   projectState,
   languages,
   activeLanguage,
-  isAiAvailable,
+  aiEnabled,
   models,
   onClose,
   onAdd,
 }: AddContentLanguageDialogProps) {
   const { t } = useTranslation();
-  const [targetLanguage, setTargetLanguage] = useState('');
+  const [targetLanguage, setTargetLanguage] = useState(() => suggestNewContentLanguage(languages, activeLanguage));
   const [sourceLanguage, setSourceLanguage] = useState(activeLanguage);
-  const [mode, setMode] = useState<CreationMode>('blank');
-  const [requestedModel, setSelectedModel] = useState('');
-  const selectedModel = models.some(option => option.model === requestedModel) ? requestedModel
-    : preferredCodexModel(models, 'storybook-codex-translate-model');
+  const [mode, setMode] = useState<CreationMode>(aiEnabled ? 'translate' : 'blank');
+  const [requestedModel, setSelectedModel] = useState(() => {
+    const legacyModel = localStorage.getItem('storybook-codex-translate-model');
+    return localStorage.getItem(translationModelKey) ?? (legacyModel ? `codex:${legacyModel}` : '');
+  });
+  const choices = models.catalog.flatMap(option => (option.variants ?? [option]).map(variant => {
+    const effort = option.variants ? ('effort' in variant ? variant.effort : undefined)
+      : models.selection.model === option.model && (models.selection.provider ?? 'codex') === 'codex'
+          && modelEfforts(option).includes(models.selection.effort ?? '') ? models.selection.effort : option.defaultReasoningEffort;
+    const selection = { provider: option.provider, model: variant.model, effort };
+    return { selection, key: modelKey(selection), label: formatStudioModelName(variant.displayName || variant.model) };
+  }));
+  const selectedModel = requestedModel
+    ? choices.find(option => option.key === requestedModel)
+    : choices.find(option => option.key === modelKey(models.selection)) ?? choices[0];
+  const loadingModels = models.codex.loading || models.agy.loading;
   const [isTranslating, setIsTranslating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [proposal, setProposal] = useState<TranslationProposal | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const latestRevisionRef = useRef(projectState.last_modified);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     latestRevisionRef.current = projectState.last_modified;
   }, [projectState.last_modified]);
 
-  useEffect(() => {
-    if (!open) return;
-    const suggested = activeLanguage.toLowerCase().startsWith('zh') ? 'en-US' : 'zh-CN';
-    setTargetLanguage(suggested);
-    setSourceLanguage(activeLanguage);
-    setSelectedModel('');
-    setMode(isAiAvailable ? 'translate' : 'blank');
-    setError(null);
-    setProposal(null);
-  }, [activeLanguage, isAiAvailable, open]);
-
   useLayoutEffect(() => {
-    if (open && dialog.current && !dialog.current.open) {
+    if (dialog.current && !dialog.current.open) {
       dialog.current.showModal();
-      dialog.current.querySelector<HTMLInputElement>('input[name="targetLanguage"]')?.focus();
+      dialog.current.querySelector<HTMLButtonElement>('[data-target-language-picker]')?.focus();
     }
-  }, [open]);
+  }, []);
 
   const sourceContent = useMemo(
     () => getProjectLanguage(projectState, sourceLanguage),
@@ -92,22 +101,23 @@ export function AddContentLanguageDialog({
   );
   const proposalIssues = proposal ? validateStoryScript(proposal.script) : [];
 
-  if (!open) return null;
-
   const normalizedTarget = normalizeProjectLanguageTag(targetLanguage);
-  const targetIsDuplicate = normalizedTarget ? languages.includes(normalizedTarget) : false;
-  const canTranslate = isAiAvailable
-    && Boolean(selectedModel)
-    && Boolean(sourceContent.script.trim());
+  const targetIsDuplicate = normalizedTarget ? isProjectLanguageTagTaken(languages, normalizedTarget) : false;
+  const canTranslate = aiEnabled && selectedModel && sourceContent.script.trim();
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isTranslating) return;
     const target = normalizeProjectLanguageTag(targetLanguage);
     if (!target) {
       setError(t('contentLanguage.invalid'));
       return;
     }
-    if (languages.includes(target)) {
+    if (target.length > MAX_PROJECT_LANGUAGE_TAG_LENGTH) {
+      setError(t('contentLanguage.tagTooLong', { max: MAX_PROJECT_LANGUAGE_TAG_LENGTH }));
+      return;
+    }
+    if (isProjectLanguageTagTaken(languages, target)) {
       setError(t('contentLanguage.duplicate', { language: target }));
       return;
     }
@@ -116,25 +126,25 @@ export function AddContentLanguageDialog({
       dialog.current?.close();
       return;
     }
-    if (!canTranslate) return;
+    if (!canTranslate || !selectedModel) return;
 
     const expectedRevision = projectState.last_modified;
     setIsTranslating(true);
     setError(null);
-    localStorage.setItem('storybook-codex-translate-model', selectedModel);
+    localStorage.setItem(translationModelKey, selectedModel.key);
     try {
-      const result = await invoke<TranslationResult>('translate_story_with_codex', {
+      const result = await invoke<TranslationResult>('translate_story', {
         script: sourceContent.script,
         sourceLanguage,
         targetLanguage: target,
         publicationMetadata: sourceContent.publication_metadata || null,
-        model: selectedModel,
+        ...selectedModel.selection,
       });
       if (latestRevisionRef.current !== expectedRevision) {
         setError(localizeAppError('STALE_PROJECT_STATE'));
         return;
       }
-      setProposal({ ...result, sourceLanguage, targetLanguage: target });
+      setProposal({ ...result, sourceLanguage, targetLanguage: target, revision: expectedRevision });
     } catch (reason) {
       setError(t('contentLanguage.translationFailed', { error: localizeAppError(reason) }));
     } finally {
@@ -144,7 +154,12 @@ export function AddContentLanguageDialog({
 
   const applyProposal = () => {
     if (!proposal || !proposal.script.trim() || proposalIssues.length > 0) return;
-    if (languages.includes(proposal.targetLanguage)) {
+    if (projectState.last_modified !== proposal.revision) {
+      setProposal(null);
+      setError(localizeAppError('STALE_PROJECT_STATE'));
+      return;
+    }
+    if (isProjectLanguageTagTaken(languages, proposal.targetLanguage)) {
       setError(t('contentLanguage.duplicate', { language: proposal.targetLanguage }));
       setProposal(null);
       return;
@@ -274,22 +289,8 @@ export function AddContentLanguageDialog({
         ) : (
           <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
             <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
-              <label className="grid gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">
-                  {t('contentLanguage.targetLanguage')}
-                </span>
-                <input
-                  name="targetLanguage"
-                  value={targetLanguage}
-                  onChange={event => {
-                    setTargetLanguage(event.target.value);
-                    setError(null);
-                  }}
-                  className={fieldClass}
-                  placeholder="en-US"
-                  disabled={isTranslating}
-                />
-              </label>
+              <ContentLanguagePicker value={targetLanguage} existing={languages} disabled={isTranslating}
+                onChange={language => { setTargetLanguage(language); setError(null); }} />
 
               <section className="grid gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
@@ -298,6 +299,7 @@ export function AddContentLanguageDialog({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    disabled={isTranslating}
                     onClick={() => {
                       setMode('blank');
                       setError(null);
@@ -309,13 +311,11 @@ export function AddContentLanguageDialog({
                   <button
                     type="button"
                     onClick={() => {
-                      if (!isAiAvailable) return;
                       setMode('translate');
                       setError(null);
                     }}
-                    disabled={!isAiAvailable}
+                    disabled={isTranslating}
                     className={`inline-flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-40 ${mode === 'translate' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-muted'}`}
-                    title={!isAiAvailable ? t('ai.unavailable') : undefined}
                   >
                     <Sparkles size={14} /> {t('contentLanguage.translateWithAi')}
                   </button>
@@ -342,17 +342,41 @@ export function AddContentLanguageDialog({
                       {t('contentLanguage.model')}
                     </span>
                     <select
-                      value={selectedModel}
+                      value={selectedModel?.key ?? ''}
                       onChange={event => setSelectedModel(event.target.value)}
                       className={fieldClass}
-                      disabled={!isAiAvailable || isTranslating}
+                      disabled={!aiEnabled || !choices.length || isTranslating}
                     >
-                      {!models.length && <option value="">{t('ai.noModels')}</option>}
-                      {models.map(option => (
-                        <option key={option.model} value={option.model}>{option.displayName}</option>
-                      ))}
+                      {!selectedModel && <option value="" disabled>{t(loadingModels ? 'contentLanguage.loadingModels'
+                        : choices.length ? 'contentLanguage.chooseTranslationModel' : 'ai.noModels')}</option>}
+                      {translationProviders.map(provider => {
+                        const options = choices.filter(option => option.selection.provider === provider);
+                        return options.length > 0 && <optgroup key={provider} label={t(`ai.runtimeNames.${provider}`)}>
+                          {options.map(option => <option key={option.key} value={option.key}>{option.label}</option>)}
+                        </optgroup>;
+                      })}
                     </select>
                   </label>
+                  {!aiEnabled && <p role="status" className="text-sm text-muted-foreground">{t('contentLanguage.translationAiOff')}</p>}
+                  {aiEnabled && translationProviders.map(provider => {
+                    if (choices.some(option => option.selection.provider === provider)) return null;
+                    const name = t(`ai.runtimeNames.${provider}`);
+                    const entry = models[provider];
+                    const enabled = provider === 'codex' || models.agyEnabled;
+                    const message = !enabled ? t('contentLanguage.translationAgyOff')
+                      : entry.loading ? t('ai.runtimeModelsLoading')
+                        : entry.error ? localizeAppError(entry.error) : t('ai.runtimeModelsEmpty');
+                    return <div key={provider} data-translation-provider-status={provider} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <p role="status" className="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
+                        <span className="me-2 font-medium text-foreground">{name}</span>{message}
+                      </p>
+                      {enabled && !entry.loading && <button type="button" onClick={() => models.retry(provider)} disabled={isTranslating}
+                        aria-label={t('contentLanguage.retryProviderModels', { name })}
+                        className="h-7 rounded-md border border-border px-2.5 text-xs hover:bg-muted disabled:opacity-40">
+                        {t('studio.retry')}
+                      </button>}
+                    </div>;
+                  })}
                   {!sourceContent.script.trim() && (
                     <p className="text-sm text-amber-600 dark:text-amber-400">
                       {t('contentLanguage.sourceEmpty')}
@@ -384,7 +408,7 @@ export function AddContentLanguageDialog({
               </button>
               <button
                 type="submit"
-                disabled={isTranslating || targetIsDuplicate || (mode === 'translate' && !canTranslate)}
+                disabled={isTranslating || !normalizedTarget || targetIsDuplicate || (mode === 'translate' && !canTranslate)}
                 className="inline-flex h-9 items-center gap-1.5 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isTranslating && <Loader2 size={14} className="animate-spin" />}

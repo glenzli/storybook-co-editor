@@ -12,6 +12,7 @@
 
 @layer base {
   :root {
+    color-scheme: light;
     --background: 0 0% 100%;
     --foreground: 240 10% 3.9%;
     --card: 0 0% 100%;
@@ -31,10 +32,12 @@
     --border: 240 5.9% 90%;
     --input: 240 5.9% 90%;
     --ring: 240 10% 3.9%;
+    --palette-primary-tone: 49% 30%;
     --radius: 0.5rem;
   }
 
   .dark {
+    color-scheme: dark;
     --background: 240 10% 3.9%;
     --foreground: 0 0% 98%;
     --card: 240 10% 3.9%;
@@ -54,6 +57,21 @@
     --border: 240 3.7% 15.9%;
     --input: 240 3.7% 15.9%;
     --ring: 240 4.9% 83.9%;
+    --palette-primary-tone: 58% 75%;
+  }
+
+  [data-ui-palette='ocean'] { --palette-hue: 211; }
+  [data-ui-palette='moss'] { --palette-hue: 149; }
+  [data-ui-palette='violet'] { --palette-hue: 263; }
+  [data-ui-palette='terracotta'] { --palette-hue: 16; }
+
+  :root[data-ui-palette]:not([data-ui-palette='monochrome']) {
+    --primary: var(--palette-hue) var(--palette-primary-tone);
+    --ring: var(--palette-hue) 49% 41%;
+  }
+
+  :root.dark[data-ui-palette]:not([data-ui-palette='monochrome']) {
+    --ring: var(--palette-hue) 52% 69%;
   }
 }
 
@@ -65,6 +83,19 @@
     @apply bg-background text-foreground;
   }
 }
+
+.app-palette-preview {
+  --preview-accent: hsl(var(--palette-hue) var(--palette-primary-tone));
+  background-color: hsl(var(--card));
+  border-color: hsl(var(--border));
+  color: var(--preview-accent);
+}
+
+.app-palette-preview[data-ui-palette='monochrome'] {
+  --preview-accent: hsl(var(--foreground));
+}
+
+.app-palette-preview-accent { background-color: var(--preview-accent); }
 
 /* Print Export Overrides */
 .pdf-exporting .sheet-export-target {

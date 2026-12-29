@@ -23,6 +23,7 @@ interface CanvasDraft {
 }
 
 const fieldClass = 'h-8 w-full min-w-0 rounded-md border border-border bg-background px-2 text-sm tabular-nums outline-none focus:ring-1 focus:ring-primary aria-[invalid=true]:border-destructive';
+const buttonClass = 'inline-flex h-8 items-center justify-center rounded-md border px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50';
 
 export function CanvasSettings({ width, height, fixed, imageSize, open, onToggle, onApply }: CanvasSettingsProps) {
   const { t, i18n } = useTranslation();
@@ -51,7 +52,7 @@ export function CanvasSettings({ width, height, fixed, imageSize, open, onToggle
   };
 
   return (
-    <div className="border-b border-border pb-2">
+    <div>
       <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={formId}
         className="flex w-full items-center gap-2 rounded py-1.5 text-left hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
         <Maximize2 size={14} className="shrink-0 text-emerald-500" aria-hidden="true" />
@@ -67,7 +68,7 @@ export function CanvasSettings({ width, height, fixed, imageSize, open, onToggle
                 const resized = resizeCanvasToAspect({ width, height }, ratio);
                 stage(resized.width, resized.height);
               }}
-              className="rounded-md border border-border bg-background px-2 py-1.5 text-xs font-medium tabular-nums hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary aria-pressed:border-primary aria-pressed:bg-primary/5">
+              className={`${buttonClass} border-border bg-background tabular-nums hover:bg-muted aria-pressed:border-primary aria-pressed:bg-primary/5`}>
               {ratio.label}
             </button>
           ))}
@@ -95,11 +96,11 @@ export function CanvasSettings({ width, height, fixed, imageSize, open, onToggle
         )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button type="button" disabled={!imageSize} onClick={() => { if (imageSize) stage(imageSize.width, imageSize.height); }}
-            className="rounded-md border border-border px-2.5 py-1.5 text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50">
+            className={`${buttonClass} border-border hover:bg-muted`}>
             {t('rightSidebar.matchImage')}{imageSize && <span className="ml-1.5 text-muted-foreground">{imageSize.width} × {imageSize.height}</span>}
           </button>
           <button type="submit" disabled={unchanged}
-            className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-50">
+            className={`${buttonClass} min-w-16 border-transparent bg-primary text-primary-foreground hover:bg-primary/90 focus-visible:ring-offset-2 focus-visible:ring-offset-background`}>
             {t('rightSidebar.applyCanvas')}
           </button>
         </div>

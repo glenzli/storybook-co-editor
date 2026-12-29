@@ -8,6 +8,12 @@ export type ProjectLanguageSeed = Pick<ProjectLanguage, 'script' | 'publication_
 export const DEFAULT_PROJECT_LANGUAGE = 'zh-CN';
 export const MAX_PROJECT_LANGUAGE_TAG_LENGTH = 80;
 
+export const COMMON_PROJECT_LANGUAGE_TAGS = [
+  DEFAULT_PROJECT_LANGUAGE, 'zh-TW', 'zh-HK', 'en-US', 'en-GB', 'ja-JP', 'ko-KR', 'fr-FR', 'de-DE', 'es-ES', 'es-419',
+  'it-IT', 'pt-BR', 'pt-PT', 'ru-RU', 'uk-UA', 'nl-NL', 'sv-SE', 'pl-PL', 'cs-CZ', 'tr-TR', 'ar', 'he-IL', 'hi-IN',
+  'th-TH', 'vi-VN', 'id-ID', 'ms-MY', 'fil-PH', 'bn-BD',
+];
+
 const LANGUAGE_STATE_KEYS = [
   'global_script',
   'cover_text_settings',
@@ -29,8 +35,13 @@ export function normalizeProjectLanguageTag(value: string): string | null {
   }
 }
 
-export function isProjectLanguageTagTaken(tags: string[], target: string, source: string): boolean {
+export function isProjectLanguageTagTaken(tags: string[], target: string, source?: string): boolean {
   return tags.some(tag => tag !== source && (normalizeProjectLanguageTag(tag) || tag) === target);
+}
+
+export function suggestNewContentLanguage(tags: string[], source: string): string {
+  const preferred = source.toLowerCase().startsWith('zh') ? 'en-US' : DEFAULT_PROJECT_LANGUAGE;
+  return [preferred, ...COMMON_PROJECT_LANGUAGE_TAGS].find(tag => !isProjectLanguageTagTaken(tags, tag)) ?? '';
 }
 
 function estimatedTextTop(text: string, settings: TextSettings | undefined, fontSize: number, canvasWidth: number) {
