@@ -43,6 +43,19 @@ describe('keyboard shortcut bindings', () => {
     }
   });
 
+  it('dispatches the new workbench and canvas shortcuts from the catalog', () => {
+    expect(shortcutActionForEvent({}, key(',', { metaKey: true }))).toBe('openSettings');
+    expect(shortcutActionForEvent({}, key('/', { ctrlKey: true }))).toBe('openShortcuts');
+    expect(shortcutActionForEvent({}, key('1', { ctrlKey: true }))).toBe('showEditor');
+    expect(shortcutActionForEvent({}, key('2', { metaKey: true }))).toBe('showPrepress');
+    expect(shortcutActionForEvent({}, key('Home'))).toBe('firstPage');
+    expect(shortcutActionForEvent({}, key('End'))).toBe('lastPage');
+    expect(shortcutActionForEvent({}, key('-', { metaKey: true }))).toBe('zoomOut');
+    expect(shortcutActionForEvent({}, key('=', { metaKey: true }))).toBe('zoomIn');
+    expect(shortcutActionForEvent({}, key('+', { code: 'NumpadAdd', ctrlKey: true }))).toBe('zoomIn');
+    expect(shortcutActionForEvent({}, key('0', { ctrlKey: true }))).toBe('fitCanvas');
+  });
+
   it('rejects cross-command and same-command alias collisions and honors unbound and reset', () => {
     expect(validateShortcutBindings({}, 'newWindow', ['Meta+S'])).toEqual({ kind: 'conflict', action: 'save' });
     expect(validateShortcutBindings({}, 'sendMessage', ['Primary+Enter', 'Meta+Enter'])).toEqual({ kind: 'conflict', action: 'sendMessage' });
@@ -77,6 +90,7 @@ describe('keyboard shortcut bindings', () => {
     expect(shortcutLabel('Ctrl+K', false)).toBe('Ctrl+K');
     expect(shortcutAliasesLabel('Primary+K', true)).toBe('⌘K / ⌃K');
     expect(shortcutAria({}, 'newWindow')).toBe('Meta+N Control+N');
+    expect(shortcutAria({}, 'openShortcuts')).toBe('Meta+/ Control+/');
     expect(shortcutAria({ sendMessage: ['Ctrl+Enter'] }, 'sendMessage')).toBe('Control+Enter');
     expect(shortcutTitle('Save', { save: [] }, 'save')).toBe('Save');
     expect(shortcutAria({ save: [] }, 'save')).toBeUndefined();
@@ -108,6 +122,18 @@ describe('keyboard shortcut bindings', () => {
     expect(() => readShortcutSettings({ revision: 'r', overrides: { save: ['F8', 'F9', 'F10', 'F11'] } })).toThrow('KEYBOARD_SHORTCUT_SETTINGS_INVALID');
     expect(() => readShortcutSettings({ revision: 'r', overrides: { save: 'F8' } })).toThrow('KEYBOARD_SHORTCUT_SETTINGS_INVALID');
   });
+
+  it('keeps existing custom chords when a new default would collide', () => {
+    const overrides = { save: ['Meta+1'], previousPage: ['Home'], focusConversation: ['Ctrl+0'], nextPage: [] };
+    expect(shortcutSettingsValid(overrides)).toBe(true);
+    for (const action of ['showEditor', 'firstPage', 'fitCanvas', 'nextPage'] as const) expect(shortcutBindings(overrides, action)).toEqual([]);
+    expect(shortcutActionForEvent(overrides, key('1', { metaKey: true }))).toBe('save');
+    expect(shortcutActionForEvent(overrides, key('Home'))).toBe('previousPage');
+    expect(shortcutActionForEvent(overrides, key('0', { ctrlKey: true }))).toBe('focusConversation');
+    const restored = withShortcutBindings(overrides, 'save', DEFAULT_SHORTCUTS.save);
+    expect(shortcutActionForEvent(restored, key('1', { metaKey: true }))).toBe('showEditor');
+    expect(validateShortcutBindings(restored, 'save', ['Meta+1'])).toEqual({ kind: 'conflict', action: 'showEditor' });
+  });
 });
 
 describe('application shortcut contexts', () => {
@@ -122,6 +148,11 @@ describe('application shortcut contexts', () => {
     expect(canDispatchAppShortcut('undo', text, key('z', { metaKey: true }))).toBe(false);
     expect(canDispatchAppShortcut('nextPage', composer, key('ArrowDown'))).toBe(false);
     expect(canDispatchAppShortcut('previousPage', { ...plainContext, control: true }, key('ArrowUp'))).toBe(false);
+    expect(canDispatchAppShortcut('firstPage', { ...plainContext, control: true }, key('Home'))).toBe(false);
+    expect(canDispatchAppShortcut('lastPage', text, key('End'))).toBe(false);
+    expect(canDispatchAppShortcut('fitCanvas', text, key('0', { metaKey: true }))).toBe(false);
+    expect(canDispatchAppShortcut('showPrepress', composer, key('2', { metaKey: true }))).toBe(false);
+    expect(canDispatchAppShortcut('openShortcuts', { ...plainContext, modal: true }, key('/', { metaKey: true }))).toBe(false);
     expect(canDispatchAppShortcut('nextPage', plainContext, key('ArrowDown'))).toBe(true);
     expect(canDispatchAppShortcut('newWindow', { ...plainContext, modal: true }, key('n', { metaKey: true }))).toBe(false);
     expect(canDispatchAppShortcut('sendMessage', plainContext, key('Enter'))).toBe(false);

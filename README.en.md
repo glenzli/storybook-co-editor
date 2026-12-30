@@ -10,7 +10,13 @@ Today's generative AI can already produce complete picture books for many straig
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.13.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.13.0) · [Run the development build](#local-development)
+[Download v1.14.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.14.0) · [Run the development build](#local-development)
+
+## Version History and Keyboard Shortcuts in 1.14.0
+
+- **Compare versions side by side.** Browse page and book history in the same window. Restore one image region with its illustration direction, restore a whole page, or choose where to reinsert a deleted page. Each recovery can be undone.
+- **Keep milestones with the book.** Automatic history stays on your Mac for up to 30 days, with an adjustable per-book limit that defaults to 512 MB. Pinned page and book versions travel with the `.scproj` file.
+- **Search shortcuts by command or key.** New shortcuts switch between the editor and prepress, jump to the first or last page, zoom, and fit the canvas to the window.
 
 ## Parallel Page and Image-Region Editing in 1.13.0
 
@@ -51,7 +57,7 @@ The macOS release workspace displaying the English edition of the *Havoc in Heav
 
 This example arranges two existing illustrations from a copy of *Havoc in Heaven* in a diagonal layout with separate caption regions on one page.
 
-1. Select a page and open **Layout** above the canvas. Choose Full page, Left / right, Top / bottom, Grid, Diagonal ↘, Diagonal ↙, or Free. **Diagonal ↘** places the first illustration at the upper left and the second at the lower right. **Diagonal ↙** mirrors the arrangement. Each caption occupies the opposite side of its illustration. Add, select, rename, or remove regions, drag regions and their corners, or set their position and size using percentages. Choose Full page to restore a single-picture layout. The editor keeps the selected populated image region when possible, otherwise the first with artwork. Artwork no longer in use can be recovered from Trash, and captions in each edition merge in reading order.
+1. Select a page and open **Layout** above the canvas. Choose Full page, Left / right, Top / bottom, Grid, Diagonal ↘, Diagonal ↙, or Free. **Diagonal ↘** places the first illustration at the upper left and the second at the lower right. **Diagonal ↙** mirrors the arrangement. Each caption occupies the opposite side of its illustration. Add, select, rename, or remove regions, drag regions and their corners, or set their position and size using percentages. Choose Full page to restore a single-picture layout. The editor keeps the selected populated image region when possible, otherwise the first with artwork. Captions in each edition merge in reading order. You can recover unused artwork under **Version history → Discarded images**.
 2. Select an image region and open **Image** to import or paste local artwork, choose a fit mode, and adjust crop and color. Select a text region and open **Text** to edit its caption, font, color, alignment, and readability effects. Additional caption regions use tags such as `[n.2]` and `[n.3]` in the script, where `n` is the story page number. Existing storybooks open with their original single-picture layouts, captions, and adjustments.
 3. Describe page layouts and specific illustration directions in **Conversation**. The following example sets the layout and requests candidates for a page waiting for art.
 
@@ -104,11 +110,13 @@ For a storyboard-only edit, try “Update only this page’s illustration direct
 
 The right-hand **Conversation** workspace shares one input across **This page**, **Script**, **Style**, **Characters**, and **History**. In **Script**, edit captions by page, switch to **Raw** for the complete tagged text, or choose **Polish in conversation** to request AI edits. The **Text**, **Image**, and **Layout** tools above the canvas open temporary tabs in the right sidebar for text, image, and region layout editing. Choose **Conversation** or close the tool tab to return to the ongoing conversation and its background tasks.
 
-Use **Script → Pages** to insert, drag to reorder, or delete body pages. Page numbers update automatically. Artwork, illustration directions, layouts, captions in every edition, and independent conversations follow the page. You can also request these changes in the book conversation. Use the left sidebar to select pages, work with their artwork, or open Trash. **Clear page artwork** preserves layout, captions, and illustration directions. The canvas context menu includes **Print only**.
+Use **Script → Pages** to insert, drag to reorder, or delete body pages. Page numbers update automatically. Artwork, illustration directions, layouts, captions in every edition, and independent conversations follow the page. You can also request these changes in the book conversation. **Clear page artwork** preserves layout, captions, and illustration directions. The canvas context menu includes **Print only**.
+
+Use the clock in the page sidebar to open **Version history**, or right-click a thumbnail to open that page’s history. History follows the page when it moves. The timeline records previous versions when you delete or move pages or apply a Raw script. You can save an earlier book as a separate editable copy. Open **Discarded images** to copy an older original into the image region you choose.
 
 Use the gear in the toolbar to open app settings. Choose Appearance, AI support, Keyboard shortcuts, or About on the left. Under **Appearance**, you can pick a color palette, set light or dark mode, or change the interface language.
 
-Open **App settings → Keyboard shortcuts** to view, customize, or reset bindings. On macOS, the default `⌘N` opens another editor window for working on a different book.
+Open **App settings → Keyboard shortcuts** to search, customize, or reset bindings. On macOS, `⌘/` opens the shortcut list, `⌘1` and `⌘2` switch between the editor and prepress, `⌘0` fits the canvas to the window, and `⌘N` opens another editor window.
 
 In the text tool, switch between **Book title** and **Author** on the cover to edit each layer’s content, font, weight, size, line spacing, alignment, color, and placement independently. Configure the font, weight, size, and line spacing under **Body default**, override them per page, or restore them with **Use body default**. Line wrapping prefers word and East Asian character boundaries and respects common punctuation constraints. New text regions fit their height to the content by default, and existing fixed-height regions can enable **Auto height** in the layout tool. You can hide a page’s captions while preserving its text. Adjust the text width, outline, halo, and soft backdrop sampled from nearby artwork for better readability. Choose **AI layout** to request typography and readability changes in the conversation. The text tool can also preview layout on pages waiting for art.
 
@@ -125,9 +133,9 @@ When a page or region changes during editing, choose **Retry using current page*
 ## Current Capabilities
 
 - **Local images** can be imported through the artwork controls or dropped onto an existing page thumbnail or image region. Copy the original artwork and use `⌘V` (`Ctrl+V` on Windows/Linux) to paste it into the selected page or region. A complete rendered page preview can be copied separately. The app copies PNG, JPEG, WebP, GIF, BMP, and TIFF images into the project. Common import and replacement operations can be undone.
-- **Storybook editing** uses the primary script for page count and order. It includes covers, title pages, body pages, Trash, and composition with multiple independent image and text regions on a page. Adjust image scale and position, and choose left, center, or right text alignment. Readability effects also include a clear panel. Existing books retain their legacy painted washes.
+- **Storybook editing** uses the primary script for page count and order. It supports covers, title pages, body pages, and composition with multiple independent image and text regions on a page. Adjust image scale and position, and choose left, center, or right text alignment. Readability effects also include a clear panel. Existing books retain their legacy painted washes.
 - **Image adjustments** include reversible per-page or per-region composition, brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL, with background processing based on a selected color. Common image adjustments are also available through the conversation.
-- **Project storage** uses `.scproj` packages for project data, image assets, and trash. The app supports recent projects, autosave, Save As, undo, and redo. The trash retains the latest 30 eligible images. Copy an original from it and paste into any target region.
+- **Project storage** uses `.scproj` packages for project data, image assets, and pinned versions. The app supports recent projects, autosave, Save As, undo, and redo.
 - **Publication export** includes page-by-page electronic PDFs, print PDFs imposed for the paper and binding, and multilingual `.scpub` packages for web readers. Publication metadata, copyright pages, and electronic PDF permissions are supported. In web publication packages, multiple image regions are composited into one page artwork while each edition retains its own readable, positioned text layers. The exporter uses format `20261222.01` when any edition of a non-copyright page has clipping on a text layer or more than two text layers. Compatible layouts continue to use `20260908.02`. [Web publication format](docs/publication-format.md)
 - **AI (optional)** provides shared editing tools through Codex and Antigravity (AGY/Gemini), including pagination, polishing, character and art direction, page refinement, and illustration candidates and review. Codex draws the artwork. **MCP (optional)** exposes the same editor tools to trusted local clients.
 

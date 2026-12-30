@@ -1,4 +1,5 @@
 use crate::project_model::ProjectState;
+use crate::project_versions::{VersionHistory, VersionKind};
 use crate::storyboard_assets;
 use crate::{project_manager::ProjectManager, project_operations};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,14 @@ pub(crate) fn get_workspace_dir_for_active(
 }
 
 pub fn save_state(workspace_dir: &Path, state: &ProjectState) -> Result<(), String> {
+    save_revision(workspace_dir, state, None)
+}
+
+pub(crate) fn save_revision(
+    workspace_dir: &Path,
+    state: &ProjectState,
+    version: Option<(&mut VersionHistory, &ProjectState, Option<VersionKind>)>,
+) -> Result<(), String> {
     if let Some(storyboard) = &state.storyboard {
         storyboard_assets::validate_characters(&storyboard.characters)?;
     }
@@ -35,11 +44,20 @@ pub fn save_state(workspace_dir: &Path, state: &ProjectState) -> Result<(), Stri
     projected.synchronize_composition_sources();
     let state_file = workspace_dir.join(PROJECT_STATE_FILENAME);
     let content = serde_json::to_string_pretty(&projected).map_err(|error| error.to_string())?;
+    let pending = match version {
+        Some((history, before, kind)) => history
+            .record(before, &projected, kind)?
+            .map(|id| (history, id)),
+        None => None,
+    };
     let temporary = workspace_dir.join(format!(".project-state-{}", Uuid::new_v4()));
     let result =
         std::fs::write(&temporary, content).and_then(|()| std::fs::rename(&temporary, state_file));
     if let Err(error) = result {
         let _ = std::fs::remove_file(&temporary);
+        if let Some((history, id)) = pending {
+            history.rollback(id);
+        }
         return Err(error.to_string());
     }
     Ok(())

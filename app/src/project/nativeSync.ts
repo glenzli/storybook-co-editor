@@ -13,6 +13,8 @@ export interface ActiveProject {
     needsMigration: boolean;
     publishing?: ProjectState;
     deferredNativeUpdate?: ExternalProjectUpdate;
+    versionKind?: 'raw' | 'restore' | 'structure';
+    versionMetadataRevision?: number;
 }
 
 function isEarlierRevision(incoming: string, current: string): boolean {
@@ -87,17 +89,20 @@ export async function synchronizeProject(
         }
         const state = project.state;
         const expected = project.nativeState;
+        const versionKind = project.versionKind;
         project.publishing = state;
         let written = false;
         try {
             await invoke('update_project_state', {
                 state, workspaceId: project.workspaceId, expectedLastModified: expected.last_modified,
+                ...(versionKind && { versionKind }),
             });
             verifyWorkspace();
             written = true;
             if (project.nativeState === expected) {
                 project.nativeState = state;
                 project.needsMigration = false;
+                if (project.state === state) project.versionKind = undefined;
             }
         } catch (error) {
             const code = error instanceof Error ? error.message : String(error);

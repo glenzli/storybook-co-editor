@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
-import { Image as ImageIcon, BookOpen, Copy, LayoutTemplate, Type, XOctagon, Trash2 } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, LayoutTemplate, Type } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
@@ -30,6 +30,7 @@ import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
 import { EditorStatusBar } from './components/EditorStatusBar';
 import { LeftSidebar } from './components/LeftSidebar';
+import { VersionHistoryDialog } from './components/version-history/VersionHistoryDialog';
 import { RightSidebar } from './components/RightSidebar';
 import { CanvasTools, type CanvasTool } from './components/CanvasTools';
 import { CompositionCanvas } from './components/CompositionCanvas';
@@ -93,6 +94,7 @@ import {
 } from './publication/export';
 
 const logger = createLogger('App');
+const MANUAL_ZOOM_RANGE = { minPercent: 10, maxPercent: 200 };
 
 interface ConversationRequests {
   workspaceId: string | null;
@@ -203,30 +205,11 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (index === null || ids[index]) selectPageId(index === null ? null : ids[index]);
   }, [getProjectSnapshot, getSelectedPageId, selectPageId]);
 
-  const [showTrashModal, setShowTrashModal] = useState(false);
-  const trashDialogRef = useRef<HTMLDivElement>(null);
-  const trashCloseRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!showTrashModal) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    trashCloseRef.current?.focus({ preventScroll: true });
-    const keyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) {
-        event.preventDefault(); event.stopPropagation(); setShowTrashModal(false);
-      } else if (event.key === 'Tab') {
-        const items = Array.from(trashDialogRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
-        const first = items[0], last = items[items.length - 1];
-        if (first && (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
-          event.preventDefault(); (event.shiftKey ? last : first).focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', keyDown);
-    return () => {
-      document.removeEventListener('keydown', keyDown);
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, [showTrashModal]);
+  const [versionHistory, setVersionHistory] = useState<{ workspaceId: string; pageId?: string }>();
+  const showVersionHistory = versionHistory?.workspaceId === activeWorkspaceId;
+  const openVersionHistory = (pageId?: string) => {
+    if (activeWorkspaceId) setVersionHistory({ workspaceId: activeWorkspaceId, pageId });
+  };
   const isLoaded = projectState !== null;
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [activeContentLanguage, setActiveContentLanguage] = useState(DEFAULT_PROJECT_LANGUAGE);
@@ -410,7 +393,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (!plan.ok || !confirmScriptPageRemoval(plan)) return false;
     try {
       const updated = updateProjectState(plan.updates, {
-        workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+        workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified, versionKind: 'raw',
       });
       if (!updated) return false;
       if (plan.structureChanged) selectAfterScriptChange(snapshot.state, updated);
@@ -431,7 +414,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     const plan = applyScriptStructure(base, resolvedContentLanguage, [operation]);
     if (!confirmScriptPageRemoval(plan)) return false;
     const updated = updateProjectState(plan.state, {
-      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified, versionKind: 'structure',
     });
     if (!updated) return false;
     selectAfterScriptChange(snapshot.state, updated, plan.selectedPageId);
@@ -696,14 +679,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   useEffect(() => {
     if (activeTab !== 'edit' || !regionSelectionCanClear) return;
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !regionSelectionRef.current || appSettingsOpen || showTrashModal
+      if (event.key !== 'Escape' || !regionSelectionRef.current || appSettingsOpen || showVersionHistory
           || !canClearRegionSelectionOnEscape(event, readShortcutDispatchContext(event), Boolean(menus?.hasActive()))) return;
       event.preventDefault();
       clearCanvasSelection();
     };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
-  }, [activeTab, clearCanvasSelection, menus, regionSelectionCanClear, appSettingsOpen, showTrashModal]);
+  }, [activeTab, clearCanvasSelection, menus, regionSelectionCanClear, appSettingsOpen, showVersionHistory]);
 
   // Measure viewport and compute canvas scale
   const canvasW = projectState?.canvas_width || DEFAULT_CANVAS_SIZE;
@@ -933,8 +916,6 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }), source);
   }, [copyArtworkTransfer, copyOriginal, getProjectSnapshot, reportCopyError]);
 
-  const handleOpenTrash = () => setShowTrashModal(true);
-
   const handleCopyTrash = (filename: string) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || !snapshot.state.trashed_images.includes(filename)) return;
@@ -986,7 +967,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     return { added: plan.added, duplicates: plan.duplicates, trashed: plan.trashed };
   }, [getProjectSnapshot, getSelectedPageId, selectRegionId, updateProjectState]);
 
-  const localImportEnabled = isLoaded && activeTab === 'edit' && !isSaving && !showTrashModal
+  const localImportEnabled = isLoaded && activeTab === 'edit' && !isSaving && !showVersionHistory
     && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
     && !isProjectConfigurationOpen && !appSettingsOpen;
   const readClipboardImage = useCallback((workspaceId: string) => readArtworkTransfer(() => invoke<ImageImportResult>('import_clipboard_image', { workspaceId })), [readArtworkTransfer]);
@@ -1069,30 +1050,59 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     };
   }, [activeCanvasTool, localImportEnabled, menus, performArtworkClipboard]);
 
-  // Keyboard shortcuts for the conversation, saving, history, and page navigation.
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      const action = shortcutActionForEvent(shortcuts, e);
-      if (!action || action === 'newWindow' || action === 'openProject' || action === 'sendMessage'
-        || !canDispatchAppShortcut(action, readShortcutDispatchContext(e), e)) return;
-      e.preventDefault();
-      if (action === 'focusConversation') {
-        if (!e.repeat) openConversation('composer');
-      } else if (action === 'save') {
-        if (!e.repeat && isDirty && !isSaving) void saveProject();
-      } else if (action === 'saveAs') {
-        if (!e.repeat && !isSaving) void saveProjectAs();
-      } else if (action === 'undo') undo();
-      else if (action === 'redo') redo();
-      else {
-        const previous = action === 'previousPage';
-        setSelectedIdx(index => index === null ? null : previous
-          ? Math.max(0, index - 1) : Math.min(images.length - 1, index + 1));
+    const handler = (event: KeyboardEvent) => {
+      const action = shortcutActionForEvent(shortcuts, event);
+      if (!action || !canDispatchAppShortcut(action, readShortcutDispatchContext(event), event)) return;
+      switch (action) {
+        case 'focusConversation':
+          if (!event.repeat) openConversation('composer');
+          break;
+        case 'showEditor':
+        case 'showPrepress':
+          if (!event.repeat) setActiveTab(action === 'showEditor' ? 'edit' : 'print');
+          break;
+        case 'save':
+          if (!event.repeat && isDirty && !isSaving) void saveProject();
+          break;
+        case 'saveAs':
+          if (!event.repeat && !isSaving) void saveProjectAs();
+          break;
+        case 'undo': undo(); break;
+        case 'redo': redo(); break;
+        case 'firstPage':
+        case 'lastPage':
+        case 'previousPage':
+        case 'nextPage':
+          if (activeTab !== 'edit' || images.length === 0) return;
+          if (action === 'firstPage') setSelectedIdx(0);
+          else if (action === 'lastPage') setSelectedIdx(images.length - 1);
+          else setSelectedIdx(index => index === null ? null : action === 'previousPage'
+            ? Math.max(0, index - 1) : Math.min(images.length - 1, index + 1));
+          break;
+        case 'fitCanvas':
+          if (activeTab !== 'edit') return;
+          if (!event.repeat) fitCanvas();
+          break;
+        case 'zoomIn':
+        case 'zoomOut': {
+          if (activeTab !== 'edit') return;
+          const zoomingIn = action === 'zoomIn';
+          setCanvasScale(scale => {
+            const percent = Math.round(scale * 100) + (zoomingIn ? 10 : -10);
+            const next = Math.max(MANUAL_ZOOM_RANGE.minPercent, Math.min(MANUAL_ZOOM_RANGE.maxPercent, percent)) / 100;
+            // Fit may put the canvas outside the slider range. Going further out leaves that fit intact.
+            return zoomingIn ? Math.max(scale, next) : Math.min(scale, next);
+          });
+          break;
+        }
+        default: return;
       }
+      event.preventDefault();
     };
     window.addEventListener('keydown', handler, { capture: true });
     return () => window.removeEventListener('keydown', handler, { capture: true });
-  }, [images.length, isDirty, isSaving, openConversation, saveProject, saveProjectAs, setSelectedIdx, undo, redo, shortcuts]);
+  }, [activeTab, fitCanvas, images.length, isDirty, isSaving, openConversation, saveProject, saveProjectAs, setSelectedIdx, undo, redo, shortcuts]);
 
   const handleClearArtwork = (target: ArtworkTarget) => {
     const current = resolveArtworkTarget(getProjectSnapshot(), target);
@@ -1217,7 +1227,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             handlePasteArtwork={handlePasteArtwork}
             handleImportArtwork={handleImportArtwork}
             handleClearPageArtwork={handleClearPageArtwork}
-            handleOpenTrash={handleOpenTrash}
+            onVersionHistory={openVersionHistory}
             isImporting={localImport.busy || isSaving || !isLoaded}
             isCopying={isCopyingArtwork}
             pageSettings={projectState?.page_settings}
@@ -1345,6 +1355,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               onDismiss={() => setCanvasContextMenu(null)}
               onRedrawArtwork={handleRedrawArtwork}
               onExportArtwork={target => { void handleExportArtwork(target); }}
+              onVersionHistory={target => openVersionHistory(target.pageId)}
             />
           )}
 
@@ -1460,7 +1471,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         </div>
       )}
       <div className="absolute top-14 right-4 z-40 flex max-w-md flex-col items-end gap-2 pointer-events-none">
-      {clipboardNotice && !(showTrashModal && clipboardNotice.kind === 'trash') && <div role="status" data-clipboard-copy-state={clipboardNotice.state}
+      {clipboardNotice && !(showVersionHistory && clipboardNotice.kind === 'trash') && <div role="status" data-clipboard-copy-state={clipboardNotice.state}
         className="rounded-lg border border-border bg-card p-2.5 text-sm shadow-lg">
         {clipboardNoticeText(clipboardNotice)}
       </div>}
@@ -1507,51 +1518,16 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       )}
       <EditorStatusBar image={imgMeta}
         edition={isLoaded ? { languages: contentLanguages, language: resolvedContentLanguage, onChange: setActiveContentLanguage } : undefined}
-        zoom={activeTab === 'edit' ? { scale: canvasScale, onChange: setCanvasScale, onFit: fitCanvas } : undefined} />
+        zoom={activeTab === 'edit' ? { ...MANUAL_ZOOM_RANGE, scale: canvasScale, onChange: setCanvasScale, onFit: fitCanvas } : undefined} />
 
-      {/* Trash Modal Overlay */}
-      {showTrashModal && (
-        <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm flex items-center justify-center p-8">
-          <div ref={trashDialogRef} role="dialog" aria-modal="true" aria-labelledby="artwork-trash-title" data-artwork-trash
-            className="bg-card border border-border shadow-2xl rounded-xl w-full max-w-3xl max-h-[80vh] flex flex-col">
-            <div className="p-4 border-b border-border flex justify-between items-center">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <Trash2 size={17} className="text-muted-foreground" aria-hidden="true" />
-                  <h2 id="artwork-trash-title" className="font-semibold text-base">{t('editor.trashWithCount', { count: trashedImages.length, limit: ARTWORK_TRASH_LIMIT })}</h2>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">{t('editor.trashRecentHint', { limit: ARTWORK_TRASH_LIMIT })}</p>
-              </div>
-              <button type="button" ref={trashCloseRef} onClick={() => setShowTrashModal(false)} className="p-2 hover:bg-muted rounded-full" title={t('editor.closeTrash')} aria-label={t('editor.closeTrash')}>
-                <XOctagon size={20} className="text-muted-foreground" />
-              </button>
-            </div>
-            {clipboardNotice?.kind === 'trash' && <p role="status" data-clipboard-copy-state={clipboardNotice.state}
-              className="px-4 py-2 border-b border-border text-xs text-muted-foreground">{clipboardNoticeText(clipboardNotice)}</p>}
-            <div className="p-4 flex-1 overflow-y-auto">
-              {trashedImages.length === 0 ? (
-                <div className="flex items-center justify-center h-full text-muted-foreground">
-                  {t('editor.trashEmpty')}
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4">
-                  {trashedImages.map(filename => (
-                    <div key={filename} className="rounded-md overflow-hidden border border-border bg-muted/30">
-                      <img src={workspaceImageUrl(filename)} alt="" className="w-full aspect-square object-contain" loading="lazy" />
-                      <button type="button" data-trash-copy={filename} disabled={isCopyingArtwork}
-                        onClick={() => handleCopyTrash(filename)}
-                        className="flex w-full items-center justify-center gap-1.5 border-t border-border bg-card px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
-                        title={filename} aria-label={`${t('sidebar.copyImage')} ${filename}`}>
-                        <Copy size={14} aria-hidden="true" />{t('sidebar.copyImage')}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {showVersionHistory && activeWorkspaceId && <VersionHistoryDialog
+        key={activeWorkspaceId} workspaceId={activeWorkspaceId} currentPageId={selectedPageId}
+        initialPageId={versionHistory?.pageId} language={resolvedContentLanguage} imageUrl={workspaceImageUrl}
+        trashedImages={trashedImages} onCopyTrash={handleCopyTrash} copyDisabled={isCopyingArtwork}
+        copyMessage={clipboardNotice?.kind === 'trash' ? clipboardNoticeText(clipboardNotice) : undefined}
+        onRestore={pageId => { selectPageId(pageId); }}
+        onClose={() => setVersionHistory(undefined)}
+      />}
 
       {activeProjectState && (
         <PublicationMetadataDialog

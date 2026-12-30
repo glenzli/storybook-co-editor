@@ -113,14 +113,18 @@ export function EditorHeader({
       <div data-titlebar-modes className={`flex w-full max-w-[200px] items-center justify-center justify-self-center gap-1 bg-muted p-1 rounded-md border border-border
         ${overlayTitlebar ? 'col-span-2 row-start-2 min-[900px]:col-start-2 min-[900px]:col-span-1 min-[900px]:row-start-1 max-[500px]:col-span-1 max-[500px]:row-start-3'
           : 'col-span-2 row-start-2 sm:col-span-1 sm:row-auto'}`}>
-          <button 
+          <button type="button"
               onClick={() => setActiveTab('edit')}
+              aria-pressed={activeTab === 'edit'} title={shortcutTitle(t('header.edit'), shortcuts, 'showEditor')}
+              aria-keyshortcuts={shortcutAria(shortcuts, 'showEditor')}
               className={`flex-1 py-1 px-3 rounded text-xs font-medium transition-colors ${activeTab === 'edit' ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-muted-foreground/10'}`}
           >
               {t('header.edit')}
           </button>
-          <button 
+          <button type="button"
               onClick={() => setActiveTab('print')}
+              aria-pressed={activeTab === 'print'} title={shortcutTitle(t('header.print'), shortcuts, 'showPrepress')}
+              aria-keyshortcuts={shortcutAria(shortcuts, 'showPrepress')}
               className={`flex-1 py-1 px-3 rounded text-xs font-medium transition-colors ${activeTab === 'print' ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-muted-foreground/10'}`}
           >
               {t('header.print')}
@@ -233,7 +237,8 @@ export function EditorHeader({
             )}
           </div>
           <button type="button" data-app-settings-trigger aria-haspopup="dialog"
-            aria-label={t('appSettings.title')} title={t('appSettings.title')}
+            aria-label={t('appSettings.title')} title={shortcutTitle(t('appSettings.title'), shortcuts, 'openSettings')}
+            aria-keyshortcuts={shortcutAria(shortcuts, 'openSettings')}
             onClick={() => { closeMenu(); openAppSettings(); }} className={TOOLBAR_SQUARE_CLASS}>
             <Settings size={16} aria-hidden="true" />
           </button>

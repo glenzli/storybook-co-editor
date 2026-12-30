@@ -20,7 +20,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({
 }) }));
 
 describe('shortcut settings and action labels', () => {
-  it('renders all four command groups, custom and unassigned bindings, and explicit recovery controls', () => {
+  it('renders the searchable command groups, custom and unassigned bindings, defaults and recovery controls', () => {
     const overrides = { sendMessage: ['Meta+Enter'], previousPage: [] };
     const state: ShortcutStoreState = {
       record: { revision: 'r1', overrides }, overrides, valid: true, loading: false, saving: false, readError: null, saveError: null,
@@ -28,10 +28,12 @@ describe('shortcut settings and action labels', () => {
     const store = new ShortcutSettingsStore();
     const markup = renderToStaticMarkup(<KeyboardShortcutSettings state={state} store={store} />);
     expect(markup).toContain('data-keyboard-shortcuts-settings');
-    expect(markup.match(/data-shortcut-command=/g)).toHaveLength(10);
-    for (const group of ['File', 'Edit', 'Conversation', 'Page navigation']) expect(markup).toContain(`aria-label="${group}"`);
+    expect(markup).toContain('aria-label="Search commands or keys"');
+    expect(markup.match(/data-shortcut-command=/g)).toHaveLength(19);
+    for (const group of ['File', 'Edit', 'Workspace', 'Page navigation', 'Canvas', 'Conversation']) expect(markup).toContain(`aria-label="${group}"`);
     expect(markup).toContain('data-shortcut-binding="Meta+Enter"');
     expect(markup).toContain('Unassigned');
+    expect(markup.match(/data-shortcut-default=/g)).toHaveLength(2);
     expect(markup).toContain('data-shortcut-reset-all');
     const corrupted = renderToStaticMarkup(<KeyboardShortcutSettings state={{ ...state, record: null, overrides: {},
       readError: 'KEYBOARD_SHORTCUT_SETTINGS_CORRUPT' }} store={store} />);
@@ -46,7 +48,7 @@ describe('shortcut settings and action labels', () => {
     };
     const markup = renderToStaticMarkup(<KeyboardShortcutSettings state={state} store={new ShortcutSettingsStore()} />);
     const chords = Array.from(markup.matchAll(/<button[^>]*data-shortcut-binding="([^"]*)"[^>]*>[\s\S]*?<\/button>/g));
-    expect(chords).toHaveLength(12);
+    expect(chords).toHaveLength(22);
     for (const [button, binding] of chords) {
       const slots = Array.from(button.matchAll(/data-shortcut-key-slot="([^"]+)" data-shortcut-key-occupied="([^"]+)"/g));
       const expected = shortcutKeycapSlots(binding || undefined);
@@ -57,11 +59,11 @@ describe('shortcut settings and action labels', () => {
     const pageDown = chords.find(chord => chord[1] === 'PageDown')?.[0];
     expect(pageDown).toContain('PgDn');
     expect(pageDown).toContain('PageDown');
-    expect(markup.match(/data-shortcut-binding-line=/g)).toHaveLength(12);
+    expect(markup.match(/data-shortcut-binding-line=/g)).toHaveLength(22);
   });
 
   it('uses the effective shortcut configuration for real editor toolbar titles and aria-keyshortcuts', () => {
-    selected.overrides = { newWindow: ['Ctrl+J'], openProject: [], save: ['F8'], saveAs: ['Meta+J'] };
+    selected.overrides = { newWindow: ['Ctrl+J'], openProject: [], save: ['F8'], saveAs: ['Meta+J'], showPrepress: ['F9'] };
     const action = vi.fn();
     const markup = renderToStaticMarkup(<EditorHeader projectState={null} isDirty currentProjectPath={null}
       activeTab="edit" setActiveTab={action} undo={action} redo={action} canUndo canRedo
@@ -76,6 +78,8 @@ describe('shortcut settings and action labels', () => {
     expect(open).not.toContain('aria-keyshortcuts');
     expect(markup).toContain('aria-keyshortcuts="F8"');
     expect(markup).toContain('aria-keyshortcuts="Meta+J"');
+    expect(markup).toContain('aria-keyshortcuts="F9"');
+    expect(markup).toContain('aria-keyshortcuts="Meta+, Control+,"');
     expect(markup).not.toContain('Meta+Shift+S');
   });
 });

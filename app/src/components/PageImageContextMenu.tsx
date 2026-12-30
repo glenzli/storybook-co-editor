@@ -1,4 +1,4 @@
-import { Check, ClipboardPaste, Copy, Download, Eraser, ImagePlus, Printer, Sparkles } from 'lucide-react';
+import { Check, ClipboardPaste, Copy, Download, Eraser, History, ImagePlus, Printer, Sparkles } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
@@ -43,6 +43,7 @@ interface PageImageContextMenuProps {
   onDismiss: () => void;
   onCopyPage?: (target: PageImageMenuTarget) => void;
   onExportPage?: (target: PageImageMenuTarget) => void;
+  onVersionHistory?: (target: PageImageMenuTarget) => void;
 }
 
 export function PageImageContextMenu({
@@ -66,6 +67,7 @@ export function PageImageContextMenu({
   onDismiss,
   onCopyPage,
   onExportPage,
+  onVersionHistory,
 }: PageImageContextMenuProps) {
   const { t } = useTranslation();
   const artwork = target.artwork;
@@ -184,6 +186,13 @@ export function PageImageContextMenu({
           className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted focus-visible:outline-none focus-visible:bg-muted">
           <Printer size={14} aria-hidden="true" />{t('rightSidebar.printOnly')}
           {printOnly && <Check size={14} className="ml-auto" aria-hidden="true" />}
+        </button>
+      </>}
+      {onVersionHistory && <>
+        <div className="my-1 h-px bg-border" />
+        <button type="button" role="menuitem" data-open-page-history onClick={() => run(() => onVersionHistory(target))}
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-muted focus-visible:bg-muted">
+          <History size={14} aria-hidden="true" />{t('versions.openPage')}
         </button>
       </>}
     </div>

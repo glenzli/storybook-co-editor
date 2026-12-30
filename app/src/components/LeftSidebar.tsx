@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, LayoutTemplate, Trash2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, History, LayoutTemplate } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
 import { useEditorMenu } from '../editor/editorMenus';
@@ -21,7 +21,7 @@ interface LeftSidebarProps {
   selectPageId: (id: string) => void;
   handleExportImage: (target: PageImageMenuTarget) => void;
   handleCopyToClipboard: (target: PageImageMenuTarget) => void;
-  handleOpenTrash: () => void;
+  onVersionHistory: (pageId?: string) => void;
   handleClearPageArtwork: (target: PageImageMenuTarget) => void;
   handleCopyArtwork: (target: ArtworkTarget) => void;
   handlePasteArtwork: (target: ArtworkTarget) => void;
@@ -38,7 +38,7 @@ interface LeftSidebarProps {
 
 export function LeftSidebar({
   active, isLeftOpen, setIsLeftOpen, workspaceId, pageIds, pageActivity, selectedIdx, selectPageId,
-  handleExportImage, handleCopyToClipboard, handleOpenTrash, handleClearPageArtwork,
+  handleExportImage, handleCopyToClipboard, onVersionHistory, handleClearPageArtwork,
   handleCopyArtwork, handlePasteArtwork, handleImportArtwork, getPageMenuInfo,
   isImporting, isCopying, pageSettings, hasTitle, backCoverIndex, storyPages, storyPlaceholders,
 }: LeftSidebarProps) {
@@ -127,9 +127,9 @@ export function LeftSidebar({
           <h2 className="truncate text-sm font-medium">{t('sidebar.pages')}</h2>
         </div>
         <div className="storybook-pages-actions flex shrink-0 items-center gap-1">
-          <button type="button" onClick={handleOpenTrash} title={t('sidebar.trash')} aria-label={t('sidebar.trash')}
+          <button type="button" data-open-version-history onClick={() => onVersionHistory()} title={t('versions.title')} aria-label={t('versions.title')}
             className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-            <Trash2 size={16} aria-hidden="true" />
+            <History size={16} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -153,7 +153,8 @@ export function LeftSidebar({
       composed={Boolean(storyPages[menuTarget.index]?.imageLayers)} hasArtwork={menuInfo.hasArtwork} canCopyPage={menuInfo.canCopyPage}
       onClearPageArtwork={handleClearPageArtwork} onCopyArtwork={handleCopyArtwork}
       onPasteArtwork={handlePasteArtwork} onImportArtwork={handleImportArtwork} copyDisabled={isCopying}
-      importDisabled={isImporting} onDismiss={() => setContextMenu(null)} onCopyPage={handleCopyToClipboard} onExportPage={handleExportImage} />}
+      importDisabled={isImporting} onDismiss={() => setContextMenu(null)} onCopyPage={handleCopyToClipboard} onExportPage={handleExportImage}
+      onVersionHistory={target => onVersionHistory(target.pageId)} />}
 
     <button type="button" onClick={() => setIsLeftOpen(!isLeftOpen)}
       aria-controls={sidebarId} aria-expanded={isLeftOpen} aria-label={toggleLabel}

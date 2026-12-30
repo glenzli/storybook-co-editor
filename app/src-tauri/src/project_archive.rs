@@ -175,7 +175,25 @@ pub fn write(
     workspace_dir: &Path,
     target_path: &str,
     storyboard: Option<&Storyboard>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
+    write_archive(workspace_dir, target_path, storyboard, on_progress, false)
+}
+
+pub(crate) fn write_new(
+    workspace_dir: &Path,
+    target_path: &str,
+    storyboard: Option<&Storyboard>,
+) -> Result<(), String> {
+    write_archive(workspace_dir, target_path, storyboard, |_, _| {}, true)
+}
+
+fn write_archive(
+    workspace_dir: &Path,
+    target_path: &str,
+    storyboard: Option<&Storyboard>,
     mut on_progress: impl FnMut(usize, usize),
+    create_only: bool,
 ) -> Result<(), String> {
     let state = crate::project_storage::load_state(workspace_dir)?;
     let raw =
@@ -183,6 +201,8 @@ pub fn write(
     let mut manifest: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     let mut retained = retained_project_artwork(&state);
     retained.extend(state.trashed_images.iter().cloned());
+    let pinned = crate::project_versions::portable_assets(workspace_dir)?;
+    retained.extend(pinned.iter().cloned());
     let legacy_compatibility =
         legacy_trash_compatibility(workspace_dir, &manifest, &state, &retained)?;
     let normalized_trash =
@@ -230,7 +250,11 @@ pub fn write(
             }
         }
     }
-    let mut references = HashSet::new();
+    let mut references: HashSet<&str> = pinned
+        .iter()
+        .map(String::as_str)
+        .filter(|name| storyboard_assets::is_reference_filename(name))
+        .collect();
     if let Some(baselines) = baselines {
         for baseline in baselines.values().flat_map(|page| page.values()) {
             let filename = baseline.reference.as_str();
@@ -352,7 +376,18 @@ pub fn write(
         return Err(format!("Failed to finish zip: {}", error));
     }
 
-    std::fs::rename(&temp_path, target_path)
+    if create_only {
+        let published = fs::hard_link(&temp_path, target_path);
+        let _ = fs::remove_file(&temp_path);
+        return published.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "VERSION_HISTORY_EXPORT_EXISTS".into()
+            } else {
+                format!("VERSION_HISTORY_IO|{error}")
+            }
+        });
+    }
+    fs::rename(&temp_path, target_path)
         .map_err(|error| format!("Failed to atomic rename project file: {}", error))
 }
 

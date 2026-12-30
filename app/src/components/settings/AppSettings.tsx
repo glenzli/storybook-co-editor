@@ -1,6 +1,7 @@
 import { Info, Keyboard, Palette, Sparkles, X } from 'lucide-react';
-import { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { canDispatchAppShortcut, readShortcutDispatchContext, shortcutActionForEvent } from '../../editor/keyboardShortcuts';
 import { AiIntegrationSettings } from '../ai/AiIntegrationSettings';
 import type { useAiSettings } from '../ai/aiSettings';
 import { useKeyboardShortcuts } from '../shortcuts/KeyboardShortcutProvider';
@@ -41,7 +42,9 @@ function AppSettingsDialog({ category, setCategory, onClose, appearance, ai, mod
     const settingsDialog = dialog.current;
     if (settingsDialog && !settingsDialog.open) {
       settingsDialog.showModal();
-      settingsDialog.querySelector<HTMLButtonElement>('[role=tab][aria-selected=true]')?.focus();
+      const initialFocus = settingsDialog.querySelector<HTMLElement>('[data-shortcut-search]')
+        ?? settingsDialog.querySelector<HTMLElement>('[role=tab][aria-selected=true]');
+      initialFocus?.focus();
     }
   }, []);
 
@@ -121,12 +124,24 @@ function AppSettingsDialog({ category, setCategory, onClose, appearance, ai, mod
 
 export function AppSettingsProvider({ ai, models, children }: Services & { children: ReactNode }) {
   const appearance = useAppearancePreferences();
+  const { overrides } = useKeyboardShortcuts();
   const [isOpen, setIsOpen] = useState(false);
   const [category, setCategory] = useState<Category>('appearance');
   const openSettings = useCallback((nextCategory?: Category) => {
     if (nextCategory) setCategory(nextCategory);
     setIsOpen(true);
   }, []);
+  useEffect(() => {
+    const keydown = (event: globalThis.KeyboardEvent) => {
+      const action = shortcutActionForEvent(overrides, event);
+      if ((action !== 'openSettings' && action !== 'openShortcuts')
+        || !canDispatchAppShortcut(action, readShortcutDispatchContext(event), event)) return;
+      event.preventDefault();
+      if (!event.repeat) openSettings(action === 'openShortcuts' ? 'shortcuts' : undefined);
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [openSettings, overrides]);
   const value = useMemo(() => ({ isOpen, openSettings }), [isOpen, openSettings]);
 
   return <AppSettingsContext.Provider value={value}>

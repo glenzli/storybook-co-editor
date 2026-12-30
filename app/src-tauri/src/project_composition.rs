@@ -440,7 +440,7 @@ fn story_tags(script: &str) -> Vec<StoryTag<'_>> {
         .collect()
 }
 
-pub(super) fn story_has_title(script: &str) -> bool {
+pub(crate) fn story_has_title(script: &str) -> bool {
     story_tags(script).into_iter().any(StoryTag::is_title)
 }
 
@@ -459,6 +459,27 @@ fn target_text(script: &str, index: usize, slot: u64, author: bool) -> Option<&s
 
 pub fn story_region_text(script: &str, index: usize, slot: u64) -> Option<&str> {
     target_text(script, index, slot, slot == 0)
+}
+
+pub(crate) fn story_page_captions(script: &str) -> BTreeMap<usize, BTreeMap<u64, &str>> {
+    let tags = story_tags(script);
+    let has_title = tags.iter().any(|tag| tag.is_title());
+    let mut pages = BTreeMap::<usize, BTreeMap<u64, &str>>::new();
+    for (i, tag) in tags.iter().enumerate() {
+        let target = if tag.is_author() {
+            Some((0, 0))
+        } else {
+            tag.page_index(has_title).map(|index| (index, tag.slot))
+        };
+        if let Some((page, slot)) = target {
+            let end = tags.get(i + 1).map_or(script.len(), |next| next.start);
+            pages
+                .entry(page)
+                .or_default()
+                .insert(slot, script[tag.end..end].trim());
+        }
+    }
+    pages
 }
 
 fn replace_tag_text(script: &str, tags: &[StoryTag<'_>], index: usize, content: &str) -> String {

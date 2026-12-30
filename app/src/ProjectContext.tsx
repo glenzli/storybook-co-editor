@@ -28,6 +28,7 @@ import {
 interface ProjectGuard {
     workspaceId?: string;
     expectedLastModified?: string;
+    versionKind?: ActiveProject['versionKind'];
 }
 
 type ProjectUpdate = Partial<ProjectState> | ((state: ProjectState) => Partial<ProjectState>);
@@ -52,6 +53,7 @@ interface ProjectContextType {
     saveProject: (path?: string) => Promise<void>;
     closeProject: () => Promise<void>;
     updateProjectState: (update: ProjectUpdate, guard?: ProjectGuard) => ProjectState | null;
+    markVersionMetadataDirty: (workspaceId: string) => void;
     currentProjectPath: string | null;
     isDirty: boolean;
     undo: () => void;
@@ -144,12 +146,20 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         if (sameProjectValue(current, state)) return current;
         state.last_modified = sameProjectContent(current, state) ? current.last_modified : nextProjectRevision(current.last_modified);
         project.state = state;
+        if (guard?.versionKind) project.versionKind = guard.versionKind;
         history.current.push(state);
         setProjectState(state);
         setIsDirty(true);
         refreshHistoryAvailability();
         return state;
     }, [refreshHistoryAvailability]);
+
+    const markVersionMetadataDirty = useCallback((workspaceId: string) => {
+        const project = active.current;
+        if (project?.workspaceId !== workspaceId) return;
+        project.versionMetadataRevision = (project.versionMetadataRevision ?? 0) + 1;
+        setIsDirty(true);
+    }, []);
 
     const acceptNativeUpdate = useCallback((project: ActiveProject, update: ExternalProjectUpdate) => {
         if (active.current !== project) return;
@@ -227,7 +237,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
                     console.error('Failed to synchronize project', error);
                 }
             });
-        }, 300);
+        }, active.current?.versionKind ? 0 : 300);
         return () => clearTimeout(id);
     }, [projectState, activeWorkspaceId, synchronize]);
 
@@ -369,11 +379,12 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
                 setProjectState(project.state);
             }
             const snapshot = await synchronize(project.workspaceId);
+            const versionsRevision = project.versionMetadataRevision;
             await invoke('save_project', { targetPath: chosenPath, workspaceId: project.workspaceId });
             if (active.current !== project) return;
             project.path = chosenPath;
             setCurrentProjectPath(chosenPath);
-            setIsDirty(project.state !== snapshot && !sameProjectValue(project.state, snapshot));
+            setIsDirty(project.versionMetadataRevision !== versionsRevision || (project.state !== snapshot && !sameProjectValue(project.state, snapshot)));
             await addRecentProject(chosenPath, projectName);
         } catch (error) {
             console.error('Failed to save project', error);
@@ -451,6 +462,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             saveProject,
             closeProject,
             updateProjectState,
+            markVersionMetadataDirty,
             currentProjectPath,
             isDirty,
             undo,

@@ -22,6 +22,7 @@ mod project_manager;
 mod project_model;
 mod project_operations;
 mod project_storage;
+mod project_versions;
 mod publication_archive;
 mod publication_image;
 mod recent_projects;
@@ -99,6 +100,12 @@ pub fn run() {
             project_manager::close_project,
             project_manager::update_project_state,
             project_manager::get_active_project_state,
+            project_versions::list_project_versions,
+            project_versions::set_project_version_limit,
+            project_versions::get_project_version,
+            project_versions::pin_project_version,
+            project_versions::unpin_project_version,
+            project_versions::export_project_version,
             conversation_store::list_storyboard_conversations,
             conversation_store::create_storyboard_conversation,
             conversation_store::open_storyboard_conversation,

@@ -2,7 +2,9 @@ import { ChevronDown, Info, ZoomIn } from 'lucide-react';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { version } from '../../package.json';
+import { shortcutAria, shortcutTitle } from '../editor/keyboardShortcuts';
 import { normalizeProjectLanguageTag } from '../project/languages';
+import { useKeyboardShortcuts } from './shortcuts/KeyboardShortcutProvider';
 
 interface EditionControl {
   languages: readonly string[];
@@ -13,7 +15,7 @@ interface EditionControl {
 interface EditorStatusBarProps {
   image: { width: number; height: number; sizeMB?: string } | null;
   edition?: EditionControl;
-  zoom?: { scale: number; onChange: (scale: number) => void; onFit: () => void };
+  zoom?: { scale: number; minPercent: number; maxPercent: number; onChange: (scale: number) => void; onFit: () => void };
 }
 
 function EditionPicker({ languages, language, onChange }: EditionControl) {
@@ -43,6 +45,7 @@ function EditionPicker({ languages, language, onChange }: EditionControl) {
 
 export function EditorStatusBar({ image, edition, zoom }: EditorStatusBarProps) {
   const { t } = useTranslation();
+  const { overrides: shortcuts } = useKeyboardShortcuts();
   return <footer data-editor-status-bar
     className="relative z-20 flex h-10 shrink-0 items-center justify-between gap-2 border-t border-border bg-card px-3 text-xs sm:px-4">
     <div className="flex min-w-0 items-center gap-2 text-muted-foreground sm:gap-4">
@@ -53,10 +56,11 @@ export function EditorStatusBar({ image, edition, zoom }: EditorStatusBarProps) 
       {edition && <EditionPicker {...edition} />}
       {zoom && <div className="flex min-w-0 items-center gap-1.5 border-s border-border ps-2 sm:ms-4 sm:gap-2 sm:ps-4">
         <ZoomIn size={14} aria-hidden="true" className="hidden shrink-0 sm:block" />
-        <input type="range" min="10" max="200" step="1" value={Math.round(zoom.scale * 100)} aria-label={t('editor.canvasZoom')}
+        <input type="range" min={zoom.minPercent} max={zoom.maxPercent} step="1" value={Math.round(zoom.scale * 100)} aria-label={t('editor.canvasZoom')}
           onChange={event => zoom.onChange(Number(event.target.value) / 100)} className="w-12 min-w-0 accent-primary sm:w-20" />
         <span className="w-9 shrink-0 text-right font-mono sm:w-10">{Math.round(zoom.scale * 100)}%</span>
-        <button type="button" onClick={zoom.onFit} title={t('editor.fitWindow')}
+        <button type="button" onClick={zoom.onFit} title={shortcutTitle(t('editor.fitWindow'), shortcuts, 'fitCanvas')}
+          aria-keyshortcuts={shortcutAria(shortcuts, 'fitCanvas')}
           className="shrink-0 whitespace-nowrap px-1 transition-colors hover:text-foreground">
           {t('editor.fit')}
         </button>

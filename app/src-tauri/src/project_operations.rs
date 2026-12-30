@@ -2,6 +2,7 @@ use crate::local_image_import::PreparedImage;
 use crate::project_manager::ProjectManager;
 use crate::project_model::{PageTextOverride, ProjectState, Storyboard};
 use crate::project_storage;
+use crate::project_versions::{VersionHistory, VersionKind};
 use crate::storyboard_assets;
 use crate::style_library::VerifiedPresetSample;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -73,6 +74,7 @@ pub fn save_frontend_state(
     workspace_id: Option<&str>,
     expected_last_modified: Option<&str>,
     state: ProjectState,
+    version_kind: Option<VersionKind>,
 ) -> Result<(), String> {
     let _guard = manager
         .operation_lock
@@ -96,7 +98,17 @@ pub fn save_frontend_state(
     }
 
     let workspace_dir = project_storage::get_workspace_dir(app, &current.workspace_id)?;
-    project_storage::save_state(&workspace_dir, &state)
+    let mut history = manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    project_storage::save_revision(
+        &workspace_dir,
+        &state,
+        history
+            .as_mut()
+            .map(|history| (history, &current.state, version_kind)),
+    )
 }
 
 fn next_revision(previous: &str) -> String {
@@ -160,11 +172,20 @@ where
 
     require_project_revision(&snapshot.state, expected_last_modified)?;
 
+    let before = snapshot.state.clone();
     update(&mut snapshot.state)?;
     snapshot.state.synchronize_composition_sources();
     snapshot.state.last_modified = next_revision(expected_last_modified);
     let workspace_dir = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
-    project_storage::save_state(&workspace_dir, &snapshot.state)?;
+    let mut history = manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
+    project_storage::save_revision(
+        &workspace_dir,
+        &snapshot.state,
+        history.as_mut().map(|history| (history, &before, None)),
+    )?;
     emit_external_project_update(app, &snapshot, expected_last_modified, source)?;
     Ok(snapshot)
 }
@@ -211,11 +232,13 @@ fn persist_applied_style(
     expected_last_modified: &str,
     prompt: String,
     sample: Option<PreparedImage>,
+    history: Option<&mut VersionHistory>,
 ) -> Result<ProjectState, String> {
     require_project_revision(&state, expected_last_modified)?;
     if !std::fs::symlink_metadata(workspace).is_ok_and(|metadata| metadata.is_dir()) {
         return Err("PROJECT_CHANGED".into());
     }
+    let before = history.is_some().then(|| state.clone());
     let stored = sample
         .map(|sample| storyboard_assets::persist_reference_with_status(workspace, sample))
         .transpose()?;
@@ -223,7 +246,13 @@ fn persist_applied_style(
     replace_applied_style(&mut state, prompt, filename);
     state.synchronize_composition_sources();
     state.last_modified = next_revision(expected_last_modified);
-    if let Err(error) = project_storage::save_state(workspace, &state) {
+    if let Err(error) = project_storage::save_revision(
+        workspace,
+        &state,
+        history
+            .zip(before.as_ref())
+            .map(|(history, before)| (history, before, None)),
+    ) {
         if let Some((filename, true)) = stored {
             // Only discard the asset created by this failed transaction. A
             // reused digest may already be a hand-saved reference in the book.
@@ -256,12 +285,17 @@ pub(crate) fn apply_style_profile(
     require_workspace(manager, expected_workspace)?;
     let mut snapshot = load_active_unlocked(app, manager)?;
     let directory = project_storage::get_workspace_dir(app, &snapshot.workspace_id)?;
+    let mut history = manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?;
     snapshot.state = persist_applied_style(
         &directory,
         snapshot.state,
         expected_last_modified,
         prompt,
         sample.map(VerifiedPresetSample::into_image),
+        history.as_mut(),
     )?;
     emit_external_project_update(app, &snapshot, expected_last_modified, source)?;
     Ok(snapshot)
@@ -555,6 +589,7 @@ mod tests {
             "legacy-revision",
             "Preset A".into(),
             Some(reference_image(42)),
+            None,
         )
         .unwrap();
         let a = first.storyboard.as_ref().unwrap();
@@ -578,6 +613,7 @@ mod tests {
             &revision,
             "Preset B".into(),
             Some(reference_image(3)),
+            None,
         )
         .unwrap();
         let b = second.storyboard.as_ref().unwrap();
@@ -594,9 +630,15 @@ mod tests {
         assert!(!ordered.contains(&a_sample));
 
         let revision = second.last_modified.clone();
-        let text_only =
-            super::persist_applied_style(workspace, second, &revision, "Only words".into(), None)
-                .unwrap();
+        let text_only = super::persist_applied_style(
+            workspace,
+            second,
+            &revision,
+            "Only words".into(),
+            None,
+            None,
+        )
+        .unwrap();
         let board = text_only.storyboard.unwrap();
         assert_eq!(board.style, "Only words");
         assert!(board.preset_style_sample.is_none());
@@ -627,7 +669,8 @@ mod tests {
             state.clone(),
             "stale",
             "New preset".into(),
-            Some(reference_image(8))
+            Some(reference_image(8)),
+            None,
         )
         .is_err());
         assert_eq!(std::fs::read_dir(&references).unwrap().count(), 1);
@@ -640,7 +683,8 @@ mod tests {
             state.clone(),
             "captured",
             "New preset".into(),
-            Some(reference_image(8))
+            Some(reference_image(8)),
+            None,
         )
         .is_err());
         assert!(super::persist_applied_style(
@@ -648,7 +692,8 @@ mod tests {
             state,
             "captured",
             "Deduped preset".into(),
-            Some(reference_image(7))
+            Some(reference_image(7)),
+            None,
         )
         .is_err());
         assert_eq!(std::fs::read_dir(&references).unwrap().count(), 1);

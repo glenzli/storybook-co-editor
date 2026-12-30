@@ -134,19 +134,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 同一本绘本可同时运行全书会话和多个独立的本页会话。同一页的不同图框可并行出图，并分别采用候选。
-- 左侧缩略图会显示每页的处理、绘制、复核和待查看状态，切换页面后也能跟进后台进度。
-- 其他页的保存通知晚到时，会话和出图请求会在同步后继续。内置会话按页检查预览，同一目标有新改动时仍会保护当前内容。
-- 在剧本的「按页」视图中插页、拖动调序或删页，也可切到 Raw 编辑带标签的原文。插图、分镜、版式、译文和独立会话随页面移动。
-- 从状态栏切换内容语言，通过顶部项目配置添加语言并选择 Codex 或 Gemini 翻译。应用设置集中在一个面板，可选界面配色。标题栏与编辑工作区连成一体。
+- 通过页面栏的时钟或缩略图的右键菜单查看版本历史。并排比较当前画面和历史版本，调序后仍能查到原页面的记录。
+- 单独恢复图框及对应分镜，或恢复整页、选位置插回已删除的页。恢复可以撤销，整本历史版本也可另存为绘本副本。
+- 自动历史在本机最多保留 30 天，空间上限可按绘本调整。固定的单页或全书版本随项目文件保存。
+- 在设置里按命令或按键搜索快捷键。新增内容编辑与印前切换、跳到首末页、缩放和适应窗口的快捷操作。
 
 ### What's New
 
-- Run the book conversation and multiple independent page conversations in the same book. Generate artwork for several image regions on one page and adopt each candidate separately.
-- Page thumbnails show when each page is being edited, drawn, or reviewed and when candidates are ready to inspect.
-- Conversations and illustration requests can recover when another page's save arrives late. The built-in conversation checks the specific page it previews and protects newer edits to the same target.
-- Insert, reorder, and remove pages in the script's **Pages** view, or switch to **Raw** to edit the tagged script. Artwork, directions, layouts, translations, and independent conversations follow their page.
-- Switch the content language from the status bar and choose Codex or Gemini translation in project settings. A unified settings panel includes appearance presets, and the title bar blends into the editing workspace.
+- Open version history from the clock in the page sidebar or a thumbnail’s context menu. Compare current and earlier versions side by side. A page keeps its history when it moves.
+- Restore a single image region with its illustration direction, recover a page, or choose where to reinsert a deleted page. Recovery is undoable, and earlier books can be saved as editable copies.
+- Automatic history stays on your Mac for up to 30 days with a configurable limit for each book. Pinned page and book versions are saved with the project file.
+- Find shortcuts in Settings by command or key. New bindings switch between the editor and prepress, jump to the first or last page, zoom, and fit the canvas to the window.
 
 ### 下载内容 / Downloads
 

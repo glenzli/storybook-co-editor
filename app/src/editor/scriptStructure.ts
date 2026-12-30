@@ -56,7 +56,7 @@ export function retainScriptBodySlots(state: ProjectState, language: string, scr
 }
 
 /** Build one undoable edit by page ID. Page numbers in each saved script are derived from the resulting order. */
-export function applyScriptStructure(state: ProjectState, language: string, operations: readonly ScriptPageOperation[]) {
+export function applyScriptStructure(state: ProjectState, language: string, operations: readonly ScriptPageOperation[], restoredPageId?: string) {
   const reviewEdition = scriptStructureRawReviewEdition(state);
   if (reviewEdition) throw new Error(`SCRIPT_STRUCTURE_REVIEW_RAW|${reviewEdition}`);
   const editions = getProjectLanguageTags(state);
@@ -71,7 +71,8 @@ export function applyScriptStructure(state: ProjectState, language: string, oper
   for (const operation of operations) {
     if (operation.action === 'insert') {
       const slot = insertionSlot(pages, first, back, operation.at);
-      const id = newStoryPageId(true);
+      const id = restoredPageId ?? newStoryPageId(true);
+      if (pages.includes(id)) throw new Error('VERSION_HISTORY_PAGE_EXISTS');
       pages.splice(slot, 0, id);
       inserts.set(id, operation);
       continue;

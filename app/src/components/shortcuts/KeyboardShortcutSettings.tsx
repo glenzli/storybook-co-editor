@@ -1,10 +1,10 @@
-import { Plus, RefreshCw, RotateCcw, X } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
 import {
-  isCompositionShortcutEvent, isModifierKey, MAX_SHORTCUT_BINDINGS, SHORTCUT_GROUPS, shortcutAliasesLabel,
-  shortcutBindings, shortcutFromEvent, shortcutKeycapSlots, validateShortcutBindings,
+  DEFAULT_SHORTCUTS, isCompositionShortcutEvent, isModifierKey, MAX_SHORTCUT_BINDINGS, SHORTCUT_GROUPS, shortcutAliasesLabel,
+  shortcutBindings, shortcutFromEvent, shortcutKeycapSlots, shortcutLabel, validateShortcutBindings,
   type ShortcutAction, type ShortcutIssue,
 } from '../../editor/keyboardShortcuts';
 import { canEditShortcuts, canResetShortcuts, type ShortcutMutationResult, type ShortcutSettingsStore, type ShortcutStoreState } from '../../editor/shortcutSettingsStore';
@@ -12,6 +12,14 @@ import { canEditShortcuts, canResetShortcuts, type ShortcutMutationResult, type 
 interface Recording { action: ShortcutAction; index: number; revision: string }
 type LocalIssue = ShortcutIssue | { kind: 'changed' };
 const isCorruption = (state: ShortcutStoreState) => state.readError?.split('|', 1)[0] === 'KEYBOARD_SHORTCUT_SETTINGS_CORRUPT';
+
+function normalizeKeySearch(text: string) {
+  return text.toLowerCase().replace(/\s+/g, '')
+    .replace(/⌘\+?|(?:command|cmd)\+/g, 'meta+')
+    .replace(/⌃\+?|control\+/g, 'ctrl+')
+    .replace(/⌥\+?|option\+/g, 'alt+')
+    .replace(/⇧\+?/g, 'shift+');
+}
 
 function ShortcutKeycaps({ binding, placeholder, recording = false }: { binding?: string; placeholder?: string; recording?: boolean }) {
   return <span aria-hidden="true" className="relative grid h-[26px] w-full grid-cols-[repeat(4,minmax(0,1fr))_minmax(0,1.35fr)] gap-[3px]">
@@ -35,12 +43,26 @@ export function KeyboardShortcutSettings({ state, store }: {
   store: ShortcutSettingsStore;
 }) {
   const { t } = useTranslation();
+  const [search, setSearch] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [issue, setIssue] = useState<LocalIssue | null>(null);
   const canEdit = canEditShortcuts(state);
   const canReset = canResetShortcuts(state);
   const revision = state.record?.revision;
   const commandName = (action: ShortcutAction) => t(`shortcuts.actions.${action}`);
+  const query = search.trim().toLocaleLowerCase();
+  const keyQuery = normalizeKeySearch(query);
+  const groups = SHORTCUT_GROUPS.map(group => {
+    const title = t(`shortcuts.groups.${group.id}`);
+    const actions = !query || title.toLocaleLowerCase().includes(query) ? group.actions : group.actions.filter(action => {
+      if (commandName(action).toLocaleLowerCase().includes(query)) return true;
+      const bindings = new Set([...shortcutBindings(state.overrides, action), ...DEFAULT_SHORTCUTS[action]]);
+      return [...bindings].some(binding => [true, false].some(mac =>
+        normalizeKeySearch(shortcutAliasesLabel(binding, mac)).includes(keyQuery)));
+    });
+    return { ...group, title, actions };
+  }).filter(group => group.actions.length > 0);
 
   useEffect(() => { void store.refresh(); }, [store]);
 
@@ -110,24 +132,43 @@ export function KeyboardShortcutSettings({ state, store }: {
   const rowIconClass = 'inline-flex h-[26px] w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-30';
   return (
     <div className="space-y-3" data-keyboard-shortcuts-settings>
+      <div className="sticky top-0 z-10 bg-background pb-1" role="search">
+        <div className="relative flex h-9 items-center rounded-md border border-border bg-card focus-within:border-primary focus-within:ring-1 focus-within:ring-primary">
+          <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-2.5 text-muted-foreground" />
+          <input ref={searchInput} type="text" data-shortcut-search value={search} aria-label={t('shortcuts.search')}
+            placeholder={t('shortcuts.search')} onFocus={() => setRecording(null)} onChange={event => setSearch(event.target.value)}
+            className="h-full min-w-0 flex-1 bg-transparent ps-8 pe-2 text-[13px] text-foreground outline-none placeholder:text-muted-foreground" />
+          {search && <button type="button" className={`${iconClass} me-0.5`} aria-label={t('shortcuts.clearSearch')} title={t('shortcuts.clearSearch')}
+            onClick={() => { setSearch(''); searchInput.current?.focus(); }}><X size={14} aria-hidden="true" /></button>}
+        </div>
+      </div>
       {error && <div className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-3 py-2.5 text-xs" role="alert" data-shortcut-error>
         <span className="min-w-0 flex-1 text-destructive">{error}</span>
         {state.readError && !isCorruption(state) && <button type="button" className={iconClass} disabled={state.loading || state.saving}
           data-shortcut-retry title={t('studio.retry')} aria-label={t('studio.retry')} onClick={() => { setIssue(null); void store.refresh(); }}><RefreshCw size={14} /></button>}
       </div>}
       <div>
-        {SHORTCUT_GROUPS.map(group => (
-          <section key={group.id} aria-label={t(`shortcuts.groups.${group.id}`)} className="mb-3 last:mb-0">
-            <h3 className="mb-1.5 text-xs font-semibold text-muted-foreground">{t(`shortcuts.groups.${group.id}`)}</h3>
+        {groups.length === 0 && <p className="rounded-md border border-border py-5 text-center text-sm text-muted-foreground" role="status">
+          {t('shortcuts.noMatches')}
+        </p>}
+        {groups.map(group => (
+          <section key={group.id} aria-label={group.title} className="mb-3 last:mb-0">
+            <h4 className="mb-1.5 text-xs font-semibold text-muted-foreground">{group.title}</h4>
             <div className="rounded-md border border-border">
               {group.actions.map(action => {
                 const bindings = shortcutBindings(state.overrides, action);
                 const name = commandName(action);
                 const adding = recording?.action === action && recording.index === bindings.length;
                 const custom = Object.prototype.hasOwnProperty.call(state.record?.overrides ?? {}, action);
+                const defaults = DEFAULT_SHORTCUTS[action];
                 return <div key={action} data-shortcut-command={action}
                   className="group grid min-h-[35px] grid-cols-[minmax(0,1fr)_minmax(0,208px)_24px_24px] items-start gap-x-1 gap-y-1 border-b border-border px-3 py-1 last:border-b-0 max-[640px]:grid-cols-[minmax(0,1fr)_24px_24px]">
-                  <span className="flex min-h-[26px] min-w-0 items-center break-words text-[13px] max-[640px]:col-span-3">{name}</span>
+                  <span className="grid min-h-[26px] min-w-0 content-center break-words text-[13px] max-[640px]:col-span-3">
+                    {name}
+                    {(custom || bindings.length !== defaults.length) && <span className="text-[11px] text-muted-foreground" data-shortcut-default>
+                      {t('shortcuts.defaultBinding', { binding: defaults.map(binding => shortcutLabel(binding)).join(' / ') })}
+                    </span>}
+                  </span>
                   <div className="grid min-w-0 gap-1">
                     {bindings.map((binding, index) => {
                       const active = recording?.action === action && recording.index === index;

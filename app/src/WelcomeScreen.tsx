@@ -153,7 +153,8 @@ export default function WelcomeScreen() {
                     <SquarePlus size={16} aria-hidden="true" />
                 </button>
                 <button type="button" data-app-settings-trigger aria-haspopup="dialog"
-                    title={t('appSettings.title')} aria-label={t('appSettings.title')} onClick={() => openSettings()}
+                    title={shortcutTitle(t('appSettings.title'), shortcuts, 'openSettings')} aria-label={t('appSettings.title')}
+                    aria-keyshortcuts={shortcutAria(shortcuts, 'openSettings')} onClick={() => openSettings()}
                     className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                     <Settings size={16} aria-hidden="true" />
                 </button>

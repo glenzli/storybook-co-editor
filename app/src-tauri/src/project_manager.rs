@@ -4,10 +4,11 @@ use crate::project_archive;
 use crate::project_model::{NewStorybookOptions, ProjectState};
 use crate::project_operations;
 use crate::project_storage;
+use crate::project_versions::{VersionHistory, VersionKind};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ pub struct ProjectManager {
     pub active_workspace: watch::Sender<Option<String>>,
     pub operation_lock: Mutex<()>,
     pub(crate) conversation_binding: Mutex<Option<ConversationBinding>>,
+    pub(crate) version_history: Mutex<Option<VersionHistory>>,
     project_file: Mutex<Option<ProjectFileLease>>,
 }
 
@@ -24,6 +26,7 @@ impl Default for ProjectManager {
             active_workspace: watch::channel(None).0,
             operation_lock: Mutex::new(()),
             conversation_binding: Mutex::new(None),
+            version_history: Mutex::new(None),
             project_file: Mutex::new(None),
         }
     }
@@ -73,6 +76,11 @@ pub fn create_project(
     std::fs::create_dir_all(workspace_dir.join("trash")).map_err(|error| error.to_string())?;
 
     project_storage::save_state(&workspace_dir, &state)?;
+    *manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")? =
+        Some(VersionHistory::open(&app, workspace_dir, None)?);
     conversation_store::activate_unsaved(&manager, &workspace_id);
     manager
         .active_workspace
@@ -120,6 +128,11 @@ pub async fn open_project(
 
     project_archive::extract(&canonical_path, &workspace_dir)?;
     let state = project_storage::load_state(&workspace_dir)?;
+    *manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")? =
+        Some(VersionHistory::open(&app, workspace_dir, Some(&canonical))?);
     conversation_store::activate_saved(&app, &manager, &workspace_id, &canonical_path);
     manager
         .active_workspace
@@ -186,6 +199,14 @@ pub async fn save_project(
             );
         },
     )?;
+    if let Some(history) = manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")?
+        .as_mut()
+    {
+        history.saved_at(&canonical);
+    }
     // Keep both file leases until the source conversation snapshot has been
     // forked or its deferred migration recorded. A failed archive write never
     // changes the existing binding or releases the current project's lease.
@@ -214,6 +235,10 @@ pub fn close_project(app: AppHandle, manager: State<ProjectManager>) -> Result<(
         .lock()
         .map_err(|_| "PROJECT_LOCK_POISONED")?;
     conversation_store::project_closed(&manager);
+    *manager
+        .version_history
+        .lock()
+        .map_err(|_| "PROJECT_LOCK_POISONED")? = None;
     manager.active_workspace.send_replace(None);
     *file = None;
     app_instance::publish_project(&app, None, None, None);
@@ -221,20 +246,26 @@ pub fn close_project(app: AppHandle, manager: State<ProjectManager>) -> Result<(
 }
 
 #[tauri::command]
-pub fn update_project_state(
+pub async fn update_project_state(
     app: AppHandle,
-    manager: State<ProjectManager>,
     state: ProjectState,
     workspace_id: Option<String>,
     expected_last_modified: Option<String>,
+    version_kind: Option<VersionKind>,
 ) -> Result<(), String> {
-    project_operations::save_frontend_state(
-        &app,
-        &manager,
-        workspace_id.as_deref(),
-        expected_last_modified.as_deref(),
-        state,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<ProjectManager>();
+        project_operations::save_frontend_state(
+            &app,
+            &manager,
+            workspace_id.as_deref(),
+            expected_last_modified.as_deref(),
+            state,
+            version_kind,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
