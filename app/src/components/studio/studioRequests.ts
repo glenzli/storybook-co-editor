@@ -134,6 +134,9 @@ function isScriptContentEdit(action: StudioAction) {
 }
 
 function pageActionWithinScope(action: StudioAction, target: StudioTarget) {
+  if (action.type === 'transferArtwork') return [action.from, action.to].some(location =>
+    target.kind === 'page' ? location.pageId === target.id
+      : target.kind === 'region' && location.pageId === target.pageId && location.regionId === target.id);
   if (!('pageId' in action)) return true;
   if (target.kind === 'script') return isScriptContentEdit(action);
   if (target.kind === 'page') return action.pageId === target.id;
@@ -251,7 +254,8 @@ export function readStudioChatResult(value: unknown, context: StudioContext, exp
     (action.type === 'style' && explicitTarget.kind !== 'style')
     || !pageActionWithinScope(action, explicitTarget)
     || ((action.type === 'paginate' || action.type === 'scriptStructure') && explicitTarget.kind !== 'script')
-    || (explicitTarget.kind === 'region' && action.type !== 'regions' && action.type !== 'illustrate' && action.type !== 'select')
+    || (explicitTarget.kind === 'region' && action.type !== 'regions' && action.type !== 'illustrate'
+      && action.type !== 'select' && action.type !== 'transferArtwork')
   ))) return null;
   const scriptEdit = actions.find(action => action.type === 'editScript');
   if (scriptEdit) {

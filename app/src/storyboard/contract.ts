@@ -1,4 +1,5 @@
 import type { WorkspaceAssets } from '../project/instance';
+import type { ArtworkTransfer } from '../project/artworkTransfer';
 import type { ScriptPageOperation } from '../editor/scriptStructure';
 import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
@@ -84,6 +85,7 @@ export type StudioAction =
   | { type: 'editCharacter'; characterId: string; description: string }
   | { type: 'layout'; pageId: string; preset: PageLayoutPreset; keepImageRegionId?: string }
   | { type: 'regions'; pageId: string; edits: PageRegionEdit[] }
+  | ({ type: 'transferArtwork' } & ArtworkTransfer)
   | { type: 'illustrate'; pageId: string; regionId?: string; scene?: string; instructions: string; review?: boolean;
     candidateId?: string; autoRefine?: IllustrationAutoRefine; restyle?: IllustrationRestyle }
   | { type: 'select'; pageId: string; regionId?: string }
@@ -250,6 +252,7 @@ export interface StudioDockProps {
   selectPage: (index: number) => void;
   onSelectRegion?: (pageId: string, regionId: string) => void;
   apply: (actions: StudioAction[], expectedLastModified: string) => void;
+  transferArtwork?: (transfer: ArtworkTransfer, expectedLastModified: string, signal?: AbortSignal) => Promise<ArtworkTransfer>;
   preview: (pageId?: string, signal?: AbortSignal) => Promise<string>;
   extractCharacterReferences: (pageId: string, boxes: (StudioCharacterBox | null)[], expectedLastModified: string,
     signal?: AbortSignal, cropSource?: StudioCharacterCropSource) => Promise<(string | undefined)[]>;
@@ -502,7 +505,13 @@ export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
     && (edit.style?.font_size === undefined || edit.role === 'author' || edit.action === 'update' || edit.style.font_size >= 12);
 }
 
+const isArtworkLocation = (value: unknown) => readFields(value, {
+  pageId: required(isStoryboardPageId), regionId: optional(isStudioRegionId),
+});
+
 const actionFields: Record<StudioActionType, Record<string, FieldRule>> = {
+  transferArtwork: { from: required(isArtworkLocation), to: required(isArtworkLocation),
+    mode: required(value => value === 'move' || value === 'swap') },
   paginate: {
     cover: required(pageText),
     author: required(pageText),
@@ -615,7 +624,7 @@ function parseActions(value: unknown, local: boolean): StudioAction[] {
   if (JSON.stringify(actions).length > MAX_STUDIO_BATCH_LENGTH) throw new Error('STUDIO_BATCH_TOO_LARGE');
   if (!validStudioAutoRefinePlan(actions) || !validStudioRestylePlan(actions)) throw new Error('STUDIO_INVALID_BATCH');
   if (actions.length !== 1 && actions.some(action => action.type === 'scriptStructure' || action.type === 'editScenes' || action.type === 'illustrationLocks'
-    || action.type === 'illustrationBaseline')) {
+    || action.type === 'illustrationBaseline' || action.type === 'transferArtwork')) {
     throw new Error('STUDIO_INVALID_BATCH');
   }
   const scriptEdits = actions.filter(action => action.type === 'editScript');

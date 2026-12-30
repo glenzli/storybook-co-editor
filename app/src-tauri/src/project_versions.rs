@@ -53,6 +53,31 @@ pub(crate) struct VersionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     page_ids: Vec<String>,
     pin: Option<PinnedVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artwork_transfer: Option<ArtworkTransfer>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ArtworkLocation {
+    page_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ArtworkTransferMode {
+    Move,
+    Swap,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArtworkTransfer {
+    mode: ArtworkTransferMode,
+    from: ArtworkLocation,
+    to: ArtworkLocation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -277,10 +302,21 @@ impl VersionHistory {
         before: &ProjectState,
         after: &ProjectState,
         kind: Option<VersionKind>,
+        artwork_transfer: Option<ArtworkTransfer>,
     ) -> Result<Option<Uuid>, String> {
         let Some((inferred, changes)) = snapshot::changes(before, after) else {
             return Ok(None);
         };
+        if let Some(transfer) = &artwork_transfer {
+            for endpoint in [&transfer.from, &transfer.to] {
+                if !changes
+                    .iter()
+                    .any(|page| page.page_id == endpoint.page_id && page.content_changed)
+                {
+                    return Err("ARTWORK_TRANSFER_TARGET".to_owned());
+                }
+            }
+        }
         let at = Utc::now().timestamp_millis();
         if self
             .last_pruned
@@ -296,6 +332,7 @@ impl VersionHistory {
             changes,
             page_ids: Vec::new(),
             pin: None,
+            artwork_transfer,
         };
         let snapshot = self.snapshot(before, None)?;
         write_entry(&self.local_dir().join("auto"), &summary, &snapshot)?;
@@ -450,6 +487,7 @@ impl VersionHistory {
                 changes: Vec::new(),
                 page_ids: Vec::new(),
                 pin: None,
+                artwork_transfer: None,
             };
             (summary, self.snapshot(&current, page_id.as_deref())?)
         };

@@ -1417,6 +1417,16 @@ fn font_catalog_valid(context: &Value) -> bool {
 
 fn action_target(action: &Value) -> Option<StoryboardChatTarget> {
     match action["type"].as_str()? {
+        "transferArtwork" => {
+            let page_id = action["to"]["pageId"].as_str()?.to_owned();
+            Some(match action["to"]["regionId"].as_str() {
+                Some(id) => StoryboardChatTarget::Region {
+                    page_id,
+                    id: id.to_owned(),
+                },
+                None => StoryboardChatTarget::Page { id: page_id },
+            })
+        }
         "style" => Some(StoryboardChatTarget::Style),
         "editScript" | "paginate" | "scriptStructure" => Some(StoryboardChatTarget::Script),
         "editScenes" => match action["edits"].as_array()?.as_slice() {
@@ -2124,6 +2134,18 @@ fn valid_scene_edits(action: &Value, context: &Value) -> bool {
 }
 
 fn supports_target(action: &Value, target: &StoryboardChatTarget, context: &Value) -> bool {
+    if action["type"] == "transferArtwork" {
+        return ["from", "to"].iter().any(|key| {
+            let endpoint = &action[*key];
+            match target {
+                StoryboardChatTarget::Page { id } => endpoint["pageId"] == id.as_str(),
+                StoryboardChatTarget::Region { page_id, id } => {
+                    endpoint["pageId"] == page_id.as_str() && endpoint["regionId"] == id.as_str()
+                }
+                _ => false,
+            }
+        });
+    }
     match target {
         StoryboardChatTarget::Page { id } if action["type"] == "editScript" => {
             editable_page(context, id).is_some_and(|page| page["role"] == "cover")
@@ -2757,6 +2779,62 @@ fn existing_artwork(source: &str) -> bool {
     !source.is_empty() && !source.starts_with("blank://")
 }
 
+fn validate_artwork_transfer(action: &Value, turn: &EditorTurnContext<'_>) -> Result<(), String> {
+    let state = turn
+        .project
+        .ok_or_else(|| invalid_operation("ARTWORK_TRANSFER_TARGET"))?;
+    let resolve = |endpoint: &Value| {
+        let page_id = endpoint["pageId"]
+            .as_str()
+            .ok_or("ARTWORK_TRANSFER_TARGET")?;
+        editable_page(turn.editor, page_id).ok_or("ARTWORK_TRANSFER_TARGET")?;
+        let composition = state
+            .page_composition(page_id, turn.editor["language"].as_str())
+            .ok_or("ARTWORK_TRANSFER_TARGET")?;
+        let frame = match endpoint.get("regionId") {
+            Some(region) => {
+                if !state.requires_page_composition(page_id) {
+                    return Err("ARTWORK_TRANSFER_TARGET");
+                }
+                Some(
+                    composition
+                        .image_regions
+                        .iter()
+                        .find(|frame| region == frame.id.as_str())
+                        .ok_or("ARTWORK_TRANSFER_TARGET")?,
+                )
+            }
+            None => match composition.image_regions.as_slice() {
+                [] => None,
+                [frame] => Some(frame),
+                _ => return Err("ARTWORK_TRANSFER_TARGET"),
+            },
+        };
+        Ok((
+            page_id.to_owned(),
+            frame.map(|frame| frame.id.clone()),
+            frame
+                .and_then(|frame| frame.source.as_deref())
+                .is_some_and(existing_artwork),
+        ))
+    };
+    let from = resolve(&action["from"]).map_err(invalid_operation)?;
+    let to = resolve(&action["to"]).map_err(invalid_operation)?;
+    if from.0 == to.0 && from.1 == to.1 {
+        return Err(invalid_operation("ARTWORK_TRANSFER_SAME_TARGET"));
+    }
+    if !from.2 {
+        return Err(invalid_operation("ARTWORK_TRANSFER_SOURCE_EMPTY"));
+    }
+    if !matches!(
+        (action["mode"].as_str(), to.2),
+        (Some("move"), false) | (Some("swap"), true)
+    ) {
+        return Err(invalid_operation("ARTWORK_TRANSFER_DESTINATION"));
+    }
+    Ok(())
+}
+
 fn validate_actions(
     actions: &mut Vec<Value>,
     turn: &EditorTurnContext<'_>,
@@ -2816,6 +2894,11 @@ fn validate_actions(
             Some("scriptStructure") => {
                 exclusive = true;
                 valid_script_structure(action, turn.editor)
+            }
+            Some("transferArtwork") => {
+                exclusive = true;
+                validate_artwork_transfer(action, turn)?;
+                true
             }
             Some("style") => {
                 let valid = !has_style
@@ -4044,6 +4127,9 @@ impl EditorToolTurn<'_> {
 
 fn require_page_chat_result(result: &ChatReply, page_id: &str) -> Result<(), String> {
     let actions_on_page = result.actions.iter().all(|action| {
+        if action["type"] == "transferArtwork" {
+            return ["from", "to"].iter().any(|key| action[*key]["pageId"] == page_id);
+        }
         if action["type"] == "editScenes" {
             return matches!(action_target(action), Some(StoryboardChatTarget::Page { id }) if id == page_id);
         }
@@ -4110,7 +4196,7 @@ async fn run_chat(
     );
     if let Some(page_id) = page_scope {
         data["pageConversation"] = json!({"pageId":page_id,
-            "instruction":"This independent conversation can edit only this page and its regions. You may read other pages for reference. Use the book conversation for project-wide changes, character cards, or editing other pages."});
+            "instruction":"This independent conversation edits this page and its regions. You may read other pages for reference. For a requested artwork move or swap, use transfer_artwork with this page as one endpoint. Use the book conversation for other edits outside this page."});
     }
     let mut input = vec![text_input(data.clone())?];
     input.extend(prepare_user_attachments(workspace, turn.attachments).await?);

@@ -337,6 +337,7 @@ fn spec(name: &str, description: &str, input_schema: Value) -> Value {
 }
 
 fn build_full_tool_specs() -> Vec<Value> {
+    let artwork_location = object(json!({"pageId":id(),"regionId":region_id()}), &["pageId"]);
     let page = object(
         json!({"text":text(8000,false),"scene":text(4000,true)}),
         &["text", "scene"],
@@ -354,6 +355,12 @@ fn build_full_tool_specs() -> Vec<Value> {
         object(json!({"kind":choice(&["target"]),"label":text(120,true),"answer":text(4000,true),"target":target_schema()}), &["kind","label","answer","target"])
     ]});
     vec![
+        spec("transfer_artwork", concat!(
+            "Move or swap existing illustrations inside this book, with their standalone scenes, image adjustments, pinned baselines and locked details. ",
+            "Copy stable page IDs and exact image region IDs from get_editor_context (parts layout and image). Supply regionId for every multi-image page; ask if the intended frame is unclear. ",
+            "mode=move requires a drawn source and an empty destination; it can fill an existing blank page. mode=swap requires two illustrated targets. ",
+            "The edit preserves all page IDs, reader text, frame positions and sizes. It is one undoable operation. Call it alone for a request to relocate existing artwork."
+        ), object(json!({"mode":choice(&["move","swap"]),"from":artwork_location.clone(),"to":artwork_location}), &["mode","from","to"])),
         spec("get_editor_context", concat!(
             "Read selected live editor facts by part. Without pageIds the default scope is selection; scope=book selects every actual page. Explicit pageIds override scope. Empty pageIds is equivalent to omitting them. ",
             "Default parts are text and scene, plus compact book page/character index (and candidate IDs) when no exact page IDs are supplied. Text and scene include the independent region IDs and applicable contents of composed pages. ",
@@ -467,6 +474,7 @@ fn concise_description(name: &str) -> &'static str {
         "describe_editor_tools" => "Read complete schemas and detailed rules for named tools.",
         "get_editor_history" => "Read retained dialogue by exact sequences or afterSequence cursor; default latest 10, limit 1–32; detail compact/full.",
         "edit_pages" => "Sparse edits to actual page IDs. hideText true/false hides/shows captions and byline in every edition, preserving content. clearContent alone: artwork preserves layout/text/scenes; all clears content/layout/background but keeps page ID. Text and scene independent; region edits for composed geometry.",
+        "transfer_artwork" => "Move existing art to an empty slot or swap two illustrated slots, with scene, baseline and locks. Use exact page and multi-image region IDs. Preserves captions and layout; call alone.",
         "edit_cover" => "Set cover title and/or author wording. Omit unchanged fields; empty text clears. Separate title page uses edit_pages.",
         "edit_script_structure" => "One batch of insert/move/delete body-page operations by stable ID, with before/after anchors. Insert without an anchor appends. Captions, artwork, layout and translations follow each page. Delete only on explicit request. Use this for edits to an existing script's page order.",
         "paginate" => "Draft ordered body pages for review with text and scene. title omitted preserves, null removes, string retains/creates. Editor assigns actual IDs.",
@@ -1084,6 +1092,9 @@ pub(crate) fn parse_tool_call(name: &str, args: &Value) -> Result<EditorToolCall
             }
             plan_actions(vec![action])
         }
+        "transfer_artwork" => plan_actions(vec![
+            json!({"type":"transferArtwork","mode":args["mode"],"from":args["from"],"to":args["to"]}),
+        ]),
         "edit_page_regions" => {
             let edits = args["edits"].as_array().ok_or(INVALID)?;
             for (index, edit) in edits.iter().enumerate() {
@@ -1223,6 +1234,7 @@ pub(crate) fn parse_legacy_batch(actions: &[Value]) -> Result<Value, String> {
             Some("style") => ("set_style", Value::Object(fields)),
             Some("layout") => ("set_page_layout", Value::Object(fields)),
             Some("regions") => ("edit_page_regions", Value::Object(fields)),
+            Some("transferArtwork") => ("transfer_artwork", Value::Object(fields)),
             Some("illustrate") if fields.contains_key("regionId") => {
                 ("generate_region", Value::Object(fields))
             }
@@ -1581,6 +1593,7 @@ mod tests {
                 "paginate",
                 "set_page_layout",
                 "edit_page_regions",
+                "transfer_artwork",
                 "generate_page",
                 "generate_region",
                 "restyle_illustration",

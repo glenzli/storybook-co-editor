@@ -2,7 +2,7 @@ use crate::local_image_import::PreparedImage;
 use crate::project_manager::ProjectManager;
 use crate::project_model::{PageTextOverride, ProjectState, Storyboard};
 use crate::project_storage;
-use crate::project_versions::{VersionHistory, VersionKind};
+use crate::project_versions::{ArtworkTransfer, VersionHistory, VersionKind};
 use crate::storyboard_assets;
 use crate::style_library::VerifiedPresetSample;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -75,6 +75,7 @@ pub fn save_frontend_state(
     expected_last_modified: Option<&str>,
     state: ProjectState,
     version_kind: Option<VersionKind>,
+    artwork_transfer: Option<ArtworkTransfer>,
 ) -> Result<(), String> {
     let _guard = manager
         .operation_lock
@@ -107,7 +108,7 @@ pub fn save_frontend_state(
         &state,
         history
             .as_mut()
-            .map(|history| (history, &current.state, version_kind)),
+            .map(|history| (history, &current.state, version_kind, artwork_transfer)),
     )
 }
 
@@ -184,7 +185,9 @@ where
     project_storage::save_revision(
         &workspace_dir,
         &snapshot.state,
-        history.as_mut().map(|history| (history, &before, None)),
+        history
+            .as_mut()
+            .map(|history| (history, &before, None, None)),
     )?;
     emit_external_project_update(app, &snapshot, expected_last_modified, source)?;
     Ok(snapshot)
@@ -251,7 +254,7 @@ fn persist_applied_style(
         &state,
         history
             .zip(before.as_ref())
-            .map(|(history, before)| (history, before, None)),
+            .map(|(history, before)| (history, before, None, None)),
     ) {
         if let Some((filename, true)) = stored {
             // Only discard the asset created by this failed transaction. A

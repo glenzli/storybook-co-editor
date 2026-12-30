@@ -134,17 +134,15 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 通过页面栏的时钟或缩略图的右键菜单查看版本历史。并排比较当前画面和历史版本，调序后仍能查到原页面的记录。
-- 单独恢复图框及对应分镜，或恢复整页、选位置插回已删除的页。恢复可以撤销，整本历史版本也可另存为绘本副本。
-- 自动历史在本机最多保留 30 天，空间上限可按绘本调整。固定的单页或全书版本随项目文件保存。
-- 在设置里按命令或按键搜索快捷键。新增内容编辑与印前切换、跳到首末页、缩放和适应窗口的快捷操作。
+- 在右键菜单或 AI 会话里，把插图移到空白页，或指定两个图框交换。配图方向、基准和锁定细节跟图走。配文和框位留在各自页面，两页都能查到历史，交换可一次撤销。
+- 旧配图任务能区分删页、图框移除和布局变更。页面还在时，可点「查看本页」重新选图框。移动或交换前提交的任务不会覆盖新位置上的插图。
+- 柔光晕和渐隐底色随文字框绘制，切换时保持字号、换行和位置。渐隐底色的范围更紧凑，贴近页边时按页面边缘裁切。
 
 ### What's New
 
-- Open version history from the clock in the page sidebar or a thumbnail’s context menu. Compare current and earlier versions side by side. A page keeps its history when it moves.
-- Restore a single image region with its illustration direction, recover a page, or choose where to reinsert a deleted page. Recovery is undoable, and earlier books can be saved as editable copies.
-- Automatic history stays on your Mac for up to 30 days with a configurable limit for each book. Pinned page and book versions are saved with the project file.
-- Find shortcuts in Settings by command or key. New bindings switch between the editor and prepress, jump to the first or last page, zoom, and fit the canvas to the window.
+- Move an illustration to a blank page or swap two image frames from the context menu or AI chat. Directions, pinned references, and locked details move with the artwork. Captions and frame positions stay with their pages. Review the operation in either page’s history or undo it in one step.
+- Older illustration tasks distinguish a deleted page, a removed frame, and a changed layout. Choose **View this page** to pick a new frame when the page is still available. A late result from before a move or swap cannot overwrite the artwork in its new position.
+- Keep captions close to the page edge. Switching a halo or soft wash preserves the text position, font size, and line breaks. The wash fades over a smaller area and stops at the page edge.
 
 ### 下载内容 / Downloads
 

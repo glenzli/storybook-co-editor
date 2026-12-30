@@ -10,7 +10,13 @@ Today's generative AI can already produce complete picture books for many straig
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.14.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.14.0) · [Run the development build](#local-development)
+[Download v1.15.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.15.0) · [Run the development build](#local-development)
+
+## Move and Swap Illustrations in 1.15.0
+
+- **Move an illustration to another page or swap two image frames.** Choose **Move or swap illustration** from the context menu, or specify the frames in chat. The direction, pinned reference, and locked details travel with the artwork. Captions and frame positions stay with their pages. Undo the whole operation in one step or review it in either page’s history.
+- **Return to a page after its layout changes.** Illustration tasks distinguish a deleted page, a removed frame, and a changed layout. When the page is still available, choose **View this page** to select a frame. Late results from before a move or swap cannot replace the artwork in its new position.
+- **Place captions close to the page edge.** A halo or soft wash follows the existing placement, line breaks, and font size. The wash fades over a smaller area, and the editor and publication use the same text coordinates.
 
 ## Version History and Keyboard Shortcuts in 1.14.0
 

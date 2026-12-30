@@ -89,7 +89,7 @@ describe('adaptive text effects', () => {
     expect(paint(55, { color: '#aabbcc' }).color).toBe('rgba(170,187,204,0.522)');
     expect(paint(55, { feather: 100 }).feather).toBeGreaterThan(paint(55, { feather: 0 }).feather);
   });
-  it('uses warm natural tints and broader feathering for a newly selected soft wash', () => {
+  it('keeps the soft wash close to the paragraph with a warm adjustable fade', () => {
     const effects = effectsFromMode('wash', 55);
     expect(effects).toMatchObject({ wash_style: 'soft', roughness: 0, feather: 80 });
     expect(normalizeEffects(effects)).toEqual(effects);
@@ -98,15 +98,15 @@ describe('adaptive text effects', () => {
     const paint = (textColor: string, extra: Partial<TextEffects> = {}) =>
       getStoryTextReadabilityPaint('wash', textColor, 40, 55, { ...effects, ...extra }).backdrop!;
     expect(paint('#000').color).toBe('rgba(249,243,233,0.550)');
-    expect(paint('#000').paddingX).toBeCloseTo(41.6);
-    expect(paint('#000').paddingY).toBeCloseTo(27.2);
-    expect(paint('#000').radius).toBeCloseTo(46);
-    expect(paint('#000').feather).toBeCloseTo(30.8);
+    expect(paint('#000').paddingX).toBeCloseTo(24.8);
+    expect(paint('#000').paddingY).toBeCloseTo(16);
+    expect(paint('#000').radius).toBeCloseTo(31.2);
+    expect(paint('#000').feather).toBeCloseTo(20);
     expect(paint('#fff').color).toBe('rgba(48,40,32,0.550)');
     expect(paint('#fff', { color: '#aabbcc', strength: 5 }).color).toBe('rgba(170,187,204,0.050)');
     expect(paint('#fff', { color: '#aabbcc', strength: 100 }).color).toBe('rgba(170,187,204,1.000)');
-    expect(paint('#fff', { feather: 0 }).feather).toBeCloseTo(14);
-    expect(paint('#fff', { feather: 100 }).feather).toBeCloseTo(35);
+    expect(paint('#fff', { feather: 0 }).feather).toBeCloseTo(8.8);
+    expect(paint('#fff', { feather: 100 }).feather).toBeCloseTo(22.8);
   });
   it('clamps the continuous soft contour to its shortest dimension', () => {
     expect(createSoftWashPath(10, 20, 40, 70, 90)).toBe(createSoftWashPath(10, 20, 40, 70, 20));

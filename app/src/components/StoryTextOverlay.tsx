@@ -33,7 +33,7 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1,
     style={{ position: 'absolute', left: x * scale, top: y * scale,
       width: width * scale, height: height * scale, pointerEvents: 'none' }}>
     <svg role="img" aria-label={layer.text} width="100%" height="100%" viewBox={`${x} ${y} ${width} ${height}`}
-      style={{ overflow: layout.region ? 'hidden' : 'visible', display: 'block' }}>
+      style={{ overflow: layout.clip ? 'hidden' : 'visible', display: 'block' }}>
       {layout.backdrop?.pigment && layout.backdrop.path ? <>
         <defs>
           <clipPath id={clipId}><path d={layout.backdrop.path} /></clipPath>

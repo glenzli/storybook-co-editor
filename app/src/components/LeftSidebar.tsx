@@ -24,6 +24,7 @@ interface LeftSidebarProps {
   onVersionHistory: (pageId?: string) => void;
   handleClearPageArtwork: (target: PageImageMenuTarget) => void;
   handleCopyArtwork: (target: ArtworkTarget) => void;
+  onTransferArtwork: (target: ArtworkTarget) => void;
   handlePasteArtwork: (target: ArtworkTarget) => void;
   handleImportArtwork: (target: ArtworkTarget) => void;
   getPageMenuInfo: (index: number) => PageImageMenuInfo;
@@ -39,7 +40,7 @@ interface LeftSidebarProps {
 export function LeftSidebar({
   active, isLeftOpen, setIsLeftOpen, workspaceId, pageIds, pageActivity, selectedIdx, selectPageId,
   handleExportImage, handleCopyToClipboard, onVersionHistory, handleClearPageArtwork,
-  handleCopyArtwork, handlePasteArtwork, handleImportArtwork, getPageMenuInfo,
+  handleCopyArtwork, onTransferArtwork, handlePasteArtwork, handleImportArtwork, getPageMenuInfo,
   isImporting, isCopying, pageSettings, hasTitle, backCoverIndex, storyPages, storyPlaceholders,
 }: LeftSidebarProps) {
   const { t } = useTranslation();
@@ -152,6 +153,7 @@ export function LeftSidebar({
     {menuTarget && menuInfo && <PageImageContextMenu target={menuTarget} origin="sidebar"
       composed={Boolean(storyPages[menuTarget.index]?.imageLayers)} hasArtwork={menuInfo.hasArtwork} canCopyPage={menuInfo.canCopyPage}
       onClearPageArtwork={handleClearPageArtwork} onCopyArtwork={handleCopyArtwork}
+      onTransferArtwork={onTransferArtwork}
       onPasteArtwork={handlePasteArtwork} onImportArtwork={handleImportArtwork} copyDisabled={isCopying}
       importDisabled={isImporting} onDismiss={() => setContextMenu(null)} onCopyPage={handleCopyToClipboard} onExportPage={handleExportImage}
       onVersionHistory={target => onVersionHistory(target.pageId)} />}

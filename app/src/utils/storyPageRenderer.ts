@@ -25,6 +25,7 @@ export const STORY_TEXT_MIN_WIDTH_PERCENT = 30;
 export const STORY_TEXT_MAX_WIDTH_PERCENT = 96;
 export const STORY_TEXT_DEFAULT_READABILITY_STRENGTH = 55;
 const MIN_AUTO_REGION_HEIGHT = 0.01;
+const TEXT_REGION_INSET_EM = 0.08;
 
 export interface StoryTextLayer {
   id: string;
@@ -106,6 +107,8 @@ export interface StoryTextLayout {
   lines: StoryTextLineLayout[];
   bounds: StoryPageViewport;
   region?: StoryPageViewport;
+  /** The text-box clip when required. The page clips outlying paint otherwise. */
+  clip?: StoryPageViewport;
   regionOverflow?: boolean;
   stroke: { color: string; width: number; lineJoin: 'round' } | null;
   shadow: { color: string; blur: number; spread: number } | null;
@@ -223,7 +226,9 @@ export function buildStoryPages(
   // An explicit empty author block hides the byline, including legacy fallback values.
   const author = parsed.author || (projectState.author_name && !getStoryTags(script)
     .some(tag => ['author', '作者'].includes(tag.key.toLowerCase())) ? projectState.author_name : '');
-  const sources = imageSources || projectState.visible_images;
+  const sources = imageSources ?? (resolveImageSource
+    ? projectState.visible_images.map(source => source.startsWith('blank://') ? source : resolveImageSource(source))
+    : projectState.visible_images);
   const width = projectState.canvas_width || 1024;
   const height = projectState.canvas_height || 1024;
   const pageIds = getStoryboard(projectState).page_ids;
@@ -407,19 +412,6 @@ export function storyRegionViewport(rect: RegionRect, viewport: StoryPageViewpor
   };
 }
 
-function textRegionInsets(layer: StoryTextLayer, fontSize: number, lineHeight: number) {
-  const paint = getStoryTextReadabilityPaint(layer.readabilityMode, layer.color, fontSize,
-    layer.readabilityStrength, layer.effects);
-  const edge = Math.max(fontSize * .08, (paint.stroke?.width || 0) / 2,
-    (paint.shadow?.spread || 0) + (paint.shadow?.blur || 0) * 2);
-  const feather = (paint.backdrop?.feather || 0) * 3;
-  return {
-    insetX: Math.max(edge, (paint.backdrop?.paddingX || 0) + feather),
-    // A wash extends below the baseline in the shared readability geometry.
-    insetY: Math.max(edge, paint.backdrop ? paint.backdrop.paddingY + feather + lineHeight / 4 : 0),
-  };
-}
-
 function measureLegacyText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
   fontFamilyStack: string, viewport: StoryPageViewport, scale: number) {
   const fontSize = layer.fontSize * scale;
@@ -454,8 +446,8 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
   const measure = (fontSize: number) => {
     ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
     const lineHeight = fontSize * lineHeightFactor;
-    const { insetX, insetY } = textRegionInsets(layer, fontSize, lineHeight);
-    const maxWidth = Math.max(1, Math.min(logicalWidth * layer.maxWidthPercent / 100, logicalWidth - insetX * 2));
+    const inset = fontSize * TEXT_REGION_INSET_EM;
+    const maxWidth = Math.max(1, Math.min(logicalWidth * layer.maxWidthPercent / 100, logicalWidth - inset * 2));
     const frozenLines = wrapText(ctx, layer.text, maxWidth, false);
     const metrics = frozenLines.map(line => ctx.measureText(line));
     const widths = metrics.map(metric => metric.width);
@@ -474,10 +466,10 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
         extraBottom = Math.max(extraBottom, descent - (metrics.length - index - 1) * lineHeight);
       });
     }
-    const requiredHeight = textHeight + extraTop + extraBottom + insetY * 2;
-    const fits = maxLineWidth <= maxWidth && maxLineWidth + insetX * 2 <= logicalWidth
+    const requiredHeight = textHeight + extraTop + extraBottom + inset * 2;
+    const fits = maxLineWidth <= maxWidth && maxLineWidth + inset * 2 <= logicalWidth
       && requiredHeight <= logicalHeight;
-    return { fontSize, lineHeight, maxWidth, frozenLines, widths, maxLineWidth, insetY, textHeight, extraTop, extraBottom, requiredHeight, fits };
+    return { fontSize, lineHeight, maxWidth, frozenLines, widths, maxLineWidth, inset, textHeight, extraTop, extraBottom, requiredHeight, fits };
   };
   let result = measure(Math.max(1, layer.fontSize));
   if (!result.fits) {
@@ -518,8 +510,8 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
     extraBottom: result.extraBottom * scale,
     // Automatic text stays attached to its top edge even on overflow, so the
     // editor can show the first lines without shifting them above their box.
-    bottomY: autoHeight ? region.y + (result.insetY + result.extraTop + result.textHeight) * scale
-      : region.y + region.height - result.insetY * scale,
+    bottomY: autoHeight ? region.y + (result.inset + result.extraTop + result.textHeight) * scale
+      : region.y + region.height - result.inset * scale,
   };
 }
 
@@ -529,12 +521,12 @@ function projectLegacyTextFrame(ctx: CanvasRenderingContext2D, layer: StoryTextL
   const legacy = measureLegacyText(ctx, layer, page, fontFamilyStack, viewport, 1);
   const lineWidth = legacy.widths.reduce((max, width) => Math.max(max, width), 0);
   const fittedWidth = (layer.text ? lineWidth : legacy.fontSize * 4) + .001;
-  const { insetX } = textRegionInsets(layer, legacy.fontSize, legacy.lineHeight);
+  const inset = legacy.fontSize * TEXT_REGION_INSET_EM;
   // Keep inherited width settings. The narrowest box containing the old
   // wrapped lines leaves room to move without reducing its current font size.
   const width = Math.min(1, Math.max(MIN_AUTO_REGION_HEIGHT,
     fittedWidth / Math.max(.01, layer.maxWidthPercent / 100) / page.width,
-    (fittedWidth + 2 * insetX) / page.width));
+    (fittedWidth + 2 * inset) / page.width));
   const frame = { x: 0, y: 0, width, height: 1 };
   const auto = measureRegionText(ctx, { ...layer, rect: frame, autoHeight: true }, page, fontFamilyStack, viewport, 1);
   const measured = layer.legacyFixedFrame ? measureRegionText(ctx,
@@ -638,6 +630,9 @@ export function layoutStoryPageText(
       }
       backdrop.pigment = createPigmentWash(backdrop, effects);
     }
+    // A fitted text box can paint a soft edge into the page around it. Keep the
+    // box clip for overflowing drafts so they can still be edited in place.
+    const clip = measuredRegion && (measuredRegion.overflow || (!backdrop && !readability.shadow)) ? measuredRegion.region : undefined;
     ctx.restore();
 
     return [{
@@ -655,6 +650,7 @@ export function layoutStoryPageText(
       lines,
       bounds,
       ...(measuredRegion ? { region: measuredRegion.region, ...(measuredRegion.overflow && { regionOverflow: true }) } : {}),
+      ...(clip && { clip }),
       stroke: readability.stroke,
       shadow: readability.shadow,
       backdrop,
@@ -673,8 +669,9 @@ export function drawStoryPageText(
   layouts.forEach(layout => {
     ctx.save();
     if (layout.region) {
+      const clip = layout.clip ?? viewport;
       ctx.beginPath();
-      ctx.rect(layout.region.x, layout.region.y, layout.region.width, layout.region.height);
+      ctx.rect(clip.x, clip.y, clip.width, clip.height);
       ctx.clip();
     }
     ctx.font = `${layout.fontWeight} ${layout.fontSize}px ${layout.fontFamilyStack}`;

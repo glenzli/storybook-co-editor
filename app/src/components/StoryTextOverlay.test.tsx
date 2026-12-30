@@ -53,3 +53,20 @@ it.each([['left', 'start', 220], ['center', 'middle', 270], ['right', 'end', 320
     expect(textTags).toHaveLength(4);
     expect(textTags.every(tag => tag.includes('dominant-baseline="text-after-edge"'))).toBe(true);
   });
+
+it('lets the wash feather outside a fitted text box without moving its text', () => {
+  const context = { save: vi.fn(), restore: vi.fn(), measureText: (text: string) => ({ width: text.length * 10 }) } as unknown as CanvasRenderingContext2D;
+  vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+  const layer: StoryTextLayer = { id: 'main', text: 'River\nbank', fontFamily: 'sans', fontWeight: 400, fontSize: 20,
+    alignment: 'left', color: '#000000', readabilityMode: 'none', readabilityStrength: 55,
+    maxWidthPercent: 96, offsetX: 0, offsetY: 0, autoHeight: true, rect: { x: 0, y: .1, width: .2, height: .2 } };
+  const render = (layer: StoryTextLayer) => renderToStaticMarkup(<StoryTextOverlay layer={layer} pageWidth={500} pageHeight={400} />);
+  const plain = render(layer);
+  const painted = render({ ...layer, effects: effectsFromMode('wash', 55) });
+  expect(plain).toContain('overflow:hidden');
+  expect(painted).toContain('overflow:visible');
+  expect(painted.match(/viewBox="[^"]+"/)?.[0]).toBe(plain.match(/viewBox="[^"]+"/)?.[0]);
+  expect(painted.match(/<text x="[^"]+" y="[^"]+"/g)).toEqual(plain.match(/<text x="[^"]+" y="[^"]+"/g));
+  expect(render({ ...layer, text: 'River\nbank\nagain\nnearby', effects: effectsFromMode('wash', 55), rect: { x: 0, y: .99, width: .2, height: .01 } }))
+    .toContain('overflow:hidden');
+});

@@ -107,10 +107,11 @@ export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages
 
   const layouts = layoutStoryPageText(measurementContext, page);
   if (layouts.some(layout => layout.regionOverflow)) throw new Error('PUBLICATION_TEXT_REGION_TOO_SMALL');
+  const pageClip = { x: 0, y: 0, width: page.width, height: page.height };
   return layouts.map(layout => ({
     id: layout.id,
     text: layout.sourceText,
-    ...(layout.region ? { clip: layout.region } : {}),
+    ...(layout.region ? { clip: layout.clip ?? pageClip } : {}),
     // Encode the frozen physical line positions using the existing reader's center anchor.
     lines: layout.lines.map(line => ({
       text: line.text,

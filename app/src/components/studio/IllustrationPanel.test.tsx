@@ -4,7 +4,7 @@ import { enUS } from '../../i18n/locales/en-US';
 import { zhCN } from '../../i18n/locales/zh-CN';
 import { createWorkspaceAssets } from '../../project/instance';
 import type { StudioContext, StudioImageRegionContext, StudioPageContext } from '../../storyboard/contract';
-import { ArtworkPreview, ArtworkPreviewDialog, AutoRefinementControl, AutoRefinementFeedback, IllustrationProcessDialog, PageIllustrations } from './IllustrationPanel';
+import { ArtworkPreview, ArtworkPreviewDialog, AutoRefinementControl, AutoRefinementFeedback, IllustrationProcessDialog, PageIllustrations, UnavailableIllustrations } from './IllustrationPanel';
 import { ILLUSTRATION_BASELINE_ASPECTS, type IllustrationAttempt, type IllustrationCheck } from './illustrationRefinement';
 import { DirectionField, StudioStoryboardPanel } from './StudioPanels';
 import type { IllustrationJob, useIllustrationQueue } from './useIllustrationQueue';
@@ -65,6 +65,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, opts
   if (key === 'studio.candidateUnavailable') return studio.candidateUnavailable;
   if (key === 'studio.reloadCandidatePreview') return studio.reloadCandidatePreview;
   if (key === 'studio.redrawCandidate') return studio.redrawCandidate;
+  if (key === 'studio.viewThisPage') return studio.viewThisPage;
   return labels[key.replace('studio.autoRefine.', '') as keyof typeof labels] ?? key;
 } }) }));
 
@@ -156,6 +157,21 @@ describe('working illustration order', () => {
     number: 1, hasImage: true, isBackCover: false, printOnly: false, editable: true, imageAdjustments: {} as StudioPageContext['imageAdjustments'] };
   const assets = createWorkspaceAssets('http://127.0.0.1:18642', workspaceId);
   const draft = { base: page.scene, text: 'A long unsaved illustration direction' };
+
+  it.each(['en-US', 'zh-CN'] as const)('adds a page link only when the unavailable task still has a page in %s', lang => {
+    language.selected = lang;
+    const labels = (lang === 'en-US' ? enUS : zhCN).studio;
+    const job: IllustrationJob = { id: 'old-layout', page, workspaceId, language: lang, status: 'failed', instructions: '', variant: 1 };
+    const removedJob = { ...job, id: 'deleted', page: { ...page, id: 'deleted-page' } };
+    const markup = renderToStaticMarkup(<UnavailableIllustrations dismiss={vi.fn()} openPage={vi.fn()} jobs={[
+      { job, page: { ...page, composed: true }, message: labels.illustrationLayoutChanged },
+      { job: removedJob, page: undefined, message: labels.illustrationPageMissing },
+    ]} />);
+    expect(markup).toContain(labels.illustrationLayoutChanged);
+    expect(markup).toContain(labels.illustrationPageMissing);
+    expect(markup).toContain(labels.viewThisPage);
+    expect(markup.match(/data-studio-open-job-page="[^"]+"/g)).toEqual(['data-studio-open-job-page="page-1"']);
+  });
 
   it('places the illustrated page workflow before its fields while preserving the same controlled scene draft', () => {
     const context: StudioContext = { workspaceId, lastModified: 'revision', language: 'en-US', selectedPageId: page.id,

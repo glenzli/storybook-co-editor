@@ -1,4 +1,4 @@
-import { Check, ClipboardPaste, Copy, Download, Eraser, History, ImagePlus, Printer, Sparkles } from 'lucide-react';
+import { ArrowRightLeft, Check, ClipboardPaste, Copy, Download, Eraser, History, ImagePlus, Printer, Sparkles } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
@@ -32,6 +32,7 @@ interface PageImageContextMenuProps {
   printOnly?: boolean;
   onClearPageArtwork?: (target: PageImageMenuTarget) => void;
   onCopyArtwork?: (target: ArtworkTarget) => void;
+  onTransferArtwork?: (target: ArtworkTarget) => void;
   onClearArtwork?: (target: ArtworkTarget) => void;
   onPasteArtwork?: (target: ArtworkTarget) => void;
   onImportArtwork?: (target: ArtworkTarget) => void;
@@ -56,6 +57,7 @@ export function PageImageContextMenu({
   printOnly = false,
   onClearPageArtwork,
   onCopyArtwork,
+  onTransferArtwork,
   onClearArtwork,
   onPasteArtwork,
   onImportArtwork,
@@ -72,7 +74,8 @@ export function PageImageContextMenu({
   const { t } = useTranslation();
   const artwork = target.artwork;
   const pageMenu = origin === 'sidebar';
-  const showArtworkGroup = Boolean(artwork && (onCopyArtwork || onClearArtwork || onPasteArtwork || onImportArtwork || onRedrawArtwork || onExportArtwork));
+  const showArtworkGroup = Boolean(artwork && (onCopyArtwork || onTransferArtwork || onClearArtwork
+    || onPasteArtwork || onImportArtwork || onRedrawArtwork || onExportArtwork));
   const showArtworkHint = !showArtworkGroup && (!pageMenu || composed);
   const menuRef = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -131,6 +134,11 @@ export function PageImageContextMenu({
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
             onClick={() => run(() => onCopyArtwork(artwork))}>
             <Copy size={14} aria-hidden="true" />{t('sidebar.copyImage')}
+          </button>}
+          {onTransferArtwork && artwork.source && <button type="button" role="menuitem" data-artwork-transfer
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
+            onClick={() => run(() => onTransferArtwork(artwork))}>
+            <ArrowRightLeft size={14} aria-hidden="true" />{t('artworkTransfer.open')}
           </button>}
           {onPasteArtwork && <button type="button" role="menuitem" data-artwork-paste disabled={importDisabled}
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"

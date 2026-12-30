@@ -1,5 +1,5 @@
 use crate::project_model::ProjectState;
-use crate::project_versions::{VersionHistory, VersionKind};
+use crate::project_versions::{ArtworkTransfer, VersionHistory, VersionKind};
 use crate::storyboard_assets;
 use crate::{project_manager::ProjectManager, project_operations};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,12 @@ pub fn save_state(workspace_dir: &Path, state: &ProjectState) -> Result<(), Stri
 pub(crate) fn save_revision(
     workspace_dir: &Path,
     state: &ProjectState,
-    version: Option<(&mut VersionHistory, &ProjectState, Option<VersionKind>)>,
+    version: Option<(
+        &mut VersionHistory,
+        &ProjectState,
+        Option<VersionKind>,
+        Option<ArtworkTransfer>,
+    )>,
 ) -> Result<(), String> {
     if let Some(storyboard) = &state.storyboard {
         storyboard_assets::validate_characters(&storyboard.characters)?;
@@ -45,8 +50,8 @@ pub(crate) fn save_revision(
     let state_file = workspace_dir.join(PROJECT_STATE_FILENAME);
     let content = serde_json::to_string_pretty(&projected).map_err(|error| error.to_string())?;
     let pending = match version {
-        Some((history, before, kind)) => history
-            .record(before, &projected, kind)?
+        Some((history, before, kind, artwork_transfer)) => history
+            .record(before, &projected, kind, artwork_transfer)?
             .map(|id| (history, id)),
         None => None,
     };

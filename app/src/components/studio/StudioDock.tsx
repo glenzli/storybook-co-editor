@@ -193,10 +193,6 @@ function StudioSession(props: StudioSessionProps) {
   const attachmentsFull = materials.attachments.length >= MAX_STUDIO_ATTACHMENTS;
   const canAttachPageArt = Boolean(currentPage?.role === 'body' && currentPage.hasImage && !currentPage.composed);
   const pageJobs = queue.jobs.filter(job => job.page.id === currentPage?.id && job.language === context.language);
-  const unavailableJobs = queue.jobs.filter(job => job.status !== 'applied' && job.status !== 'kept'
-    && (job.language !== context.language || !context.pages.some(item => item.id === job.page.id)
-      || job.region && !getStudioImageRegion(context, job.page.id, job.region.id)
-      || !job.region && Boolean(context.pages.find(item => item.id === job.page.id)?.composed)));
   const regionBusy = (regionId?: string) => pageJobs.some(job => job.region?.id === regionId
     && (job.status === 'queued' || job.status === 'drawing' || job.status === 'applying'));
   const page = currentPage;
@@ -1172,7 +1168,7 @@ function StudioSession(props: StudioSessionProps) {
               sceneDraftRef={sceneDraft} getSceneDraft={getSceneDraft}
               saveScene={(pageId, scene, base) => getProps().context().pages.find(page => page.id === pageId)?.scene === base
                 && applyLocal({ type: 'edit', pageId, scene })}>
-              {page && (page.composed || pageJobs.some(job => job.region) ? imageRegions?.map(region =>
+              {page && (page.composed || imageRegions?.some(region => pageJobs.some(job => job.region?.id === region.id)) ? imageRegions?.map(region =>
                 <PageIllustrations key={`${page.id}/${region.id}`} assets={assets} page={page} region={region} artwork={region.source}
                   {...manualArtworkActions(page.id, page.composed ? region.id : undefined)}
                   jobs={pageJobs.filter(job => job.region?.id === region.id)}
@@ -1184,7 +1180,7 @@ function StudioSession(props: StudioSessionProps) {
                   draw={(base, draft, autoRefine) => drawPage(base, region.id, draft, autoRefine)}
                   saveScene={(value, base) => saveRegionScene(page.id, region.id, value, base)}
                   selectRegion={() => props.onSelectRegion?.(page.id, region.id)} />)
-              : <PageIllustrations key={page.id} assets={assets} page={page} artwork={artwork} jobs={pageJobs}
+              : <PageIllustrations key={page.id} assets={assets} page={page} artwork={artwork} jobs={pageJobs.filter(job => !job.region)}
                 {...manualArtworkActions(page.id)}
                 queue={queue} ready={drawingReady} busy={regionBusy()} selectedBaseId={baseJob?.id}
                 sceneDraftControl={getSceneDraft(page.id)}
@@ -1192,7 +1188,8 @@ function StudioSession(props: StudioSessionProps) {
                 onFinishNotificationPreview={finishNotificationPreview}
                 focusFeedback={base => choosePageBasis(page, base)} draw={(base, draft, autoRefine) => drawPage(base, undefined, draft, autoRefine)} />)}
             </StudioStoryboardPanel>
-            <UnavailableIllustrations jobs={unavailableJobs} queue={queue} language={context.language} />
+            <UnavailableIllustrations jobs={queue.unavailableJobs} dismiss={queue.dismiss}
+              openPage={pageId => revealTarget({ kind: 'page', id: pageId }, context.language)} />
           </div>
           {activeDrawer === 'history' && !loadingPageChat && <StudioHistory assets={assets} turns={chat.turns} phase={chat.phase} canRespond={props.enabled && chat.conversationReady && !chat.phase && !materials.loading}
             retry={retryTurn} retryLabel={retryLabel} action={resultAction} targetLabel={targetLabel}

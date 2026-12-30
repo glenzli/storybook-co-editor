@@ -469,6 +469,7 @@ fn shared_mcp_tool(specification: Value) -> Tool {
             | "generate_page"
             | "set_page_layout"
             | "edit_page_regions"
+            | "transfer_artwork"
             | "generate_region"
             | "edit_character"
             | "extract_characters"

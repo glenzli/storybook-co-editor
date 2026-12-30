@@ -148,12 +148,14 @@ describe('web publication export', () => {
     ]);
   });
 
-  it('preserves the clip and every language-specific text layer while sharing the composed raster', async () => {
+  it.each([false, true])('keeps the region publication format with edge paint enabled: %s', async edgePaint => {
     const composedPage = { ...storyPage(0), imageLayers: [storyPage(0).image, { ...storyPage(0).image, source: 'second.png' }] };
+    const region = { x: 10, y: 20, width: 60, height: 70 };
+    const secondLayer = { ...washTextLayout(), id: 'text-2', region, ...(!edgePaint && { backdrop: null, clip: region }) };
     mocks.buildStoryPages.mockReturnValue([composedPage, storyPage(1), storyPage(2)]);
     // Publish from the layout measurement rather than the page image projection.
     mocks.layoutStoryPageText.mockImplementation((_context, page: StoryPage) => page.index === 0
-      ? [washTextLayout(), { ...washTextLayout(), id: 'text-2', region: { x: 10, y: 20, width: 60, height: 70 } }]
+      ? [washTextLayout(), secondLayer]
       : []);
     const resolver = (source: string) => `asset:${source}`;
     await exportWebPublication({ projectState, imageSources: projectState.visible_images, resolveImageSource: resolver, targetPath: '/tmp/book.scpub' });
@@ -163,7 +165,7 @@ describe('web publication export', () => {
     expect(manifest.formatVersion).toBe('20261222.01');
     for (const language of manifest.languages) {
       expect(language.pages[0].textLayers.map((layer: { id: string }) => layer.id)).toEqual(['main', 'text-2']);
-      expect(language.pages[0].textLayers[1].clip).toEqual({ x: 10, y: 20, width: 60, height: 70 });
+      expect(language.pages[0].textLayers[1].clip).toEqual(edgePaint ? { x: 0, y: 0, width: 100, height: 100 } : region);
     }
     mocks.layoutStoryPageText.mockReturnValue([{ ...washTextLayout(), regionOverflow: true }]);
     expect(() => buildPublishedTextLayers(composedPage)).toThrow('PUBLICATION_TEXT_REGION_TOO_SMALL');

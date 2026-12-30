@@ -3,6 +3,7 @@ import { effectiveRegionRect, regionGeometryEdit, storyPageWithTextRect } from '
 import { applyPageRegionEdits, adoptPageRegionArtwork, getPageComposition, setPageLayout } from '../project/pageComposition';
 import { resolveProjectLanguageState } from '../project/languages';
 import type { ProjectState } from '../project/model';
+import { effectsFromMode } from '../text-design/effects';
 import { buildStoryPages, drawStoryPageText, getStoryImageDrawRect, getStoryTextRegionRects, layoutStoryPageText, renderStoryPageArtworkToCanvas } from './storyPageRenderer';
 
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));
@@ -55,6 +56,15 @@ function measuringContext() {
 }
 
 describe('shared region rendering', () => {
+  it('resolves legacy artwork in previews without trying to load blank placeholders', () => {
+    const blank = 'blank://empty-body';
+    const state = resolveProjectLanguageState({ ...base, visible_images: ['cover.png', 'reassigned.png', blank] }, 'en-US');
+    expect(buildStoryPages(state, undefined, url).map(page => page.image.source))
+      .toEqual([url('cover.png'), url('reassigned.png'), blank]);
+    expect(buildStoryPages(state, ['resolved-cover', 'resolved-art', blank], url)[1].image.source)
+      .toBe('resolved-art');
+  });
+
   it.each(['left', 'right'] as const)('projects a legacy %s-aligned box and preserves unedited anchors through promotion', alignment => {
     const state: ProjectState = { ...base, default_language: 'en-US', languages: {
       'en-US': { ...base.languages!['en-US'], script: '[Cover]\nCover\n[Author]\nAuthor\n[1]\nSmall birds sing\nA lantern is lit',
@@ -283,7 +293,7 @@ describe('shared region rendering', () => {
     expect(layer.rect).toEqual(original);
   });
 
-  it('remeasures auto height for width and readability, including a visible editing extent for empty boxes', () => {
+  it('remeasures auto height for width and gives empty boxes a visible editing extent', () => {
     const { en, secondText } = makeComposition(true);
     const page = en[1];
     const layer = page.textLayers[1];
@@ -301,16 +311,43 @@ describe('shared region rendering', () => {
     expect(narrow.lines.length).toBeGreaterThan(wide.lines.length);
     expect(narrow.region!.height).toBeGreaterThan(wide.region!.height);
     expect(narrow.lines.map(line => line.text).join(' ')).toBe(layer.text);
-    layer.readabilityMode = 'panel';
-    const withPanel = layoutStoryPageText(context, page)[1];
-    expect(withPanel.region!.height).toBeGreaterThan(narrow.region!.height);
-    expect(withPanel.backdrop!.y).toBeGreaterThanOrEqual(withPanel.region!.y);
-    expect(withPanel.backdrop!.y + withPanel.backdrop!.height).toBeLessThanOrEqual(withPanel.region!.y + withPanel.region!.height + .000001);
     layer.text = '';
     const empty = getStoryTextRegionRects(context, page)[secondText];
     expect(empty.height).toBeGreaterThanOrEqual(.01);
     expect(empty.height).toBeLessThan(.5);
     expect(layoutStoryPageText(context, page).some(item => item.id === secondText)).toBe(false);
+  });
+
+  it.each([
+    { autoHeight: true, alignment: 'left', x: 0, y: 0 },
+    { autoHeight: false, alignment: 'right', x: .78, y: .83 },
+  ] as const)('keeps type and box geometry at the $alignment page edge when readability effects change', ({ autoHeight, alignment, x, y }) => {
+    const { en } = makeComposition();
+    const page = en[1];
+    const layer = page.textLayers[1];
+    Object.assign(layer, { autoHeight, alignment, rect: { x, y, width: .22, height: .17 }, fontSize: 42, lineHeightFactor: 1.25,
+      text: 'Moonlight\nRiverbank', maxWidthPercent: 96, readabilityMode: 'none', effects: undefined });
+    const { context } = measuringContext();
+    const plain = layoutStoryPageText(context, page)[1];
+    const editingRect = getStoryTextRegionRects(context, page)[layer.id];
+    expect(plain.fontSize).toBe(42);
+    expect(plain.lines[0].x).toBeCloseTo(alignment === 'left' ? 4.4 : page.width - 4.4);
+    expect(plain.lines.map(line => line.text)).toEqual(['Moonlight', 'Riverbank']);
+    expect(plain.regionOverflow).toBeUndefined();
+    for (const mode of ['outline', 'halo', 'wash', 'panel'] as const) {
+      layer.effects = { ...effectsFromMode(mode, 90), feather: 100 };
+      const enhanced = layoutStoryPageText(context, page)[1];
+      expect(enhanced).toMatchObject({ fontSize: plain.fontSize, maxWidth: plain.maxWidth, lines: plain.lines,
+        bounds: plain.bounds, region: plain.region });
+      expect(enhanced.regionOverflow).toBeUndefined();
+      expect(getStoryTextRegionRects(context, page)[layer.id]).toEqual(editingRect);
+      if (mode !== 'outline') expect(enhanced.clip).toBeUndefined();
+      if (mode === 'wash') {
+        const wash = enhanced.backdrop!;
+        if (alignment === 'left') expect(wash.x).toBeLessThan(0);
+        else expect(wash.x + wash.width).toBeGreaterThan(page.width);
+      }
+    }
   });
 
   it('reserves real bottom-baseline font extents at tight line spacing without changing fixed regions', () => {

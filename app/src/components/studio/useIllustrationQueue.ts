@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
+import { subscribeExternalProjectUpdates } from '../../project/externalUpdates';
 import { sameProjectValue } from '../../project/history';
 import { resolveProjectLanguageState } from '../../project/languages';
 import type { IllustrationBaseline, ProjectState, RegionRect } from '../../project/model';
@@ -49,6 +50,7 @@ export interface IllustrationJob extends IllustrationUserInput {
   original?: string;
   baseline?: IllustrationBaseline;
   baselineInvalidated?: boolean;
+  transferInvalidated?: boolean;
   instructions: string;
   review?: boolean;
   originRequestId?: string;
@@ -187,13 +189,31 @@ function readStudioContext(props: Pick<StudioDockProps, 'context'>) {
   }
 }
 
+type IllustrationTargetResolution = { page: StudioPageContext; region?: StudioImageRegionContext; error?: never }
+  | { page?: StudioPageContext; error: 'studio.illustrationPageMissing' | 'studio.illustrationRegionMissing' | 'studio.illustrationLayoutChanged'
+    | 'studio.targetUnavailable' | 'studio.illustrationRetryLanguage' };
+
+function resolveIllustrationTarget(context: StudioContext, pageId: string, regionId?: string): IllustrationTargetResolution {
+  const page = context.pages.find(candidate => candidate.id === pageId);
+  if (!page) return { error: 'studio.illustrationPageMissing' };
+  const region = getStudioImageRegion(context, pageId, regionId);
+  if (regionId !== undefined && !region) return { page, error: 'studio.illustrationRegionMissing' };
+  if (regionId === undefined && page.composed) return { page, error: 'studio.illustrationLayoutChanged' };
+  return { page, region };
+}
+
+function resolveJobIllustrationTarget(job: Pick<IllustrationJob, 'workspaceId' | 'language' | 'page' | 'region'>, context: StudioContext): IllustrationTargetResolution {
+  if (job.workspaceId !== context.workspaceId) return { error: 'studio.targetUnavailable' };
+  if (job.language !== context.language) return { error: 'studio.illustrationRetryLanguage' };
+  return resolveIllustrationTarget(context, job.page.id, job.region?.id);
+}
+
 function captureJob(
   project: ProjectState, context: StudioContext, request: IllustrationRequest, selection: CodexStudioSelection, protectUnchangedAreas = false,
 ): Omit<IllustrationJob, 'variant'> | null {
-  const page = context.pages.find(candidate => candidate.id === request.pageId);
-  if (!page || (request.attachments !== undefined && !isStudioAttachments(request.attachments))) return null;
-  const region = getStudioImageRegion(context, page.id, request.regionId);
-  if (request.regionId !== undefined ? !region : page.composed) return null;
+  const target = resolveIllustrationTarget(context, request.pageId, request.regionId);
+  if (target.error || (request.attachments !== undefined && !isStudioAttachments(request.attachments))) return null;
+  const { page, region } = target;
   const original = region ? region.source : page.hasImage ? project.visible_images[page.index] : undefined;
   if (original !== undefined && !isStudioImageFilename(original)) return null;
   const baseline = getIllustrationBaseline(getStoryboard(project), page.id, region?.id);
@@ -294,25 +314,24 @@ function illustrationTextLayout(page: StudioPageContext) {
 }
 
 function illustrationTargetMatches(job: Pick<IllustrationJob, 'workspaceId' | 'language' | 'page' | 'region' | 'original' | 'pageSource' | 'appearance'
-  | 'attachments' | 'autoRefine' | 'restyle' | 'continuity' | 'baseline' | 'baselineInvalidated'>,
+  | 'attachments' | 'autoRefine' | 'restyle' | 'continuity' | 'baseline' | 'baselineInvalidated' | 'transferInvalidated'>,
   snapshot: IllustrationSnapshot) {
   const { context, project } = snapshot;
-  const page = context.pages.find(candidate => candidate.id === job.page.id);
-  if (context.workspaceId !== job.workspaceId || context.language !== job.language || !page) {
-    return false;
-  }
-  if (job.baselineInvalidated || baselineBasis(job.baseline) !== baselineBasis(getIllustrationBaseline(getStoryboard(project), page.id, job.region?.id))) return false;
+  const target = resolveJobIllustrationTarget(job, context);
+  if (target.error) return false;
+  const { page, region } = target;
+  if (job.transferInvalidated || job.baselineInvalidated
+    || baselineBasis(job.baseline) !== baselineBasis(getIllustrationBaseline(getStoryboard(project), page.id, job.region?.id))) return false;
   const reviewed = job.autoRefine || job.restyle || job.continuity;
   if (reviewed && !sameProjectValue(illustrationTextLayout(job.page), illustrationTextLayout(page))) return false;
   if (job.region) {
-    const region = getStudioImageRegion(context, page.id, job.region.id);
+    if (!region) return false;
     const originalRegion = job.region;
-    return Boolean(region && sameRegionBasis(job.region, region)
+    return sameRegionBasis(originalRegion, region)
       && (!(job.restyle || job.continuity) || (['x', 'y', 'width', 'height'] as const).every(field => region.rect[field] === originalRegion.rect[field]))
-      && (!reviewed || illustrationCaption(job.page, job.region) === illustrationCaption(page, region))
-      && (!job.appearance || job.appearance === illustrationAppearance(job, snapshot, page.index)));
+      && (!reviewed || illustrationCaption(job.page, originalRegion) === illustrationCaption(page, region))
+      && (!job.appearance || job.appearance === illustrationAppearance(job, snapshot, page.index));
   }
-  if (page.composed) return false;
   const image = page.hasImage ? project.visible_images[page.index] : undefined;
   return image === job.original && page.role === job.page.role && page.isBackCover === job.page.isBackCover
     && (job.pageSource === undefined || project.visible_images[page.index] === job.pageSource)
@@ -336,7 +355,7 @@ function findCapturedReviewCandidate(jobs: IllustrationJob[], base: Illustration
   const source = jobs.find(item => item.id === base.id && item.status === 'review' && item.page.id === base.page.id
     && item.region?.id === base.region?.id
     && item.workspaceId === base.workspaceId && item.language === base.language && item.variant === base.variant);
-  return source?.candidate && source.candidate === base.candidate && source.proposedScene === base.proposedScene
+  return source?.candidate && !source.transferInvalidated && source.candidate === base.candidate && source.proposedScene === base.proposedScene
     && !previewBlocksCandidate(source, source.candidate)
     ? source : undefined;
 }
@@ -357,6 +376,7 @@ function refinementSourceAvailable(job: Omit<IllustrationJob, 'variant'>, jobs: 
   const { candidateId, candidateImage } = job.refinement ?? {};
   if (!candidateImage) return true;
   return jobs.some(source => source.id === candidateId && source.status === 'review'
+    && !source.transferInvalidated
     && source.workspaceId === job.workspaceId && source.language === job.language
     && sameTarget(source, job.page.id, job.region?.id) && source.candidate === candidateImage
     && !previewBlocksCandidate(source, candidateImage));
@@ -595,10 +615,9 @@ export function useIllustrationQueue(
       liveProtectedTargets.current.has(illustrationMutationKey(context.workspaceId, request.pageId, request.regionId))), []);
 
   const targetError = useCallback((job: IllustrationJob, context: StudioContext) => {
-    if (job.workspaceId !== context.workspaceId) return t('studio.targetUnavailable');
-    if (job.language !== context.language) return t('studio.illustrationRetryLanguage', { language: job.language });
-    if (!context.pages.some(page => page.id === job.page.id)) return t('studio.illustrationPageMissing');
-    if (job.region && !getStudioImageRegion(context, job.page.id, job.region.id)) return t('studio.illustrationRegionMissing');
+    const target = resolveJobIllustrationTarget(job, context);
+    if (target.error) return t(target.error, { language: job.language });
+    if (job.transferInvalidated) return t('studio.illustrationArtworkTransferred');
     if (job.baselineInvalidated) return t('studio.illustrationBaseline.changed');
     return t('studio.staleImage');
   }, [t]);
@@ -655,7 +674,10 @@ export function useIllustrationQueue(
     const current = readIllustrationSnapshot(live);
     const additions = current ? actions.map(action => captureForTarget(current.project, current.context, action, selection)).filter(job => job !== null) : [];
     if (!current || additions.length === 0) {
-      if (actions.length > 0) setNotice({ text: t('studio.discardedImage') });
+      if (actions.length === 1 && current) {
+        const [action] = actions;
+        setNotice({ text: t(resolveIllustrationTarget(current.context, action.pageId, action.regionId).error ?? 'studio.noJobsAdded') });
+      } else if (actions.length > 0) setNotice({ text: t('studio.noJobsAdded') });
       return 0;
     }
     const outstanding = liveJobs.current.filter(job => !isCompletedJob(job));
@@ -711,7 +733,8 @@ export function useIllustrationQueue(
       candidateId: base?.id, originRequestId: options?.originRequestId, autoRefine: options?.autoRefine,
       proposedScene: preparedScene, preparedSceneIsDraft: options?.preparedSceneIsDraft }, chosen);
     if (!job || !context || !project || context.lastModified !== project.state.last_modified) {
-      setNotice({ text: t('studio.discardedImage') });
+      const target = context && resolveIllustrationTarget(context, pageId, regionId);
+      setNotice({ text: t(target?.error ?? 'studio.noJobsAdded') });
       return false;
     }
     if (preparedScene !== undefined && (!isStudioSceneText(preparedScene) || !preparedScene.trim())) {
@@ -879,13 +902,25 @@ export function useIllustrationQueue(
     if (!connected) cancelDrawing('disconnected');
   }, [connected, cancelDrawing]);
 
+  useEffect(() => subscribeExternalProjectUpdates(({ workspace_id, artworkTransfer }) => {
+    if (!artworkTransfer) return;
+    const affected = liveJobs.current.filter(job => job.workspaceId === workspace_id && !job.transferInvalidated
+      && job.status !== 'applied' && job.status !== 'kept'
+      && [artworkTransfer.from, artworkTransfer.to].some(location => location.pageId === job.page.id
+        && (!location.regionId || !job.region || location.regionId === job.region.id)));
+    if (!affected.length) return;
+    const affectedIds = new Set(affected.map(job => job.id));
+    replaceJobs(liveJobs.current.map(job => affectedIds.has(job.id) ? { ...job, transferInvalidated: true } : job));
+  }), [replaceJobs]);
+
   const promote = useCallback(async (job: IllustrationJob, candidate: IllustrationAdoption, automatic = false, isCurrent?: () => boolean) => {
     const key = illustrationMutationKey(job.workspaceId, job.page.id, job.region?.id);
     if (promoting.current.has(key)) throw new Error(t('studio.alreadyQueued'));
     promoting.current.add(key);
     try {
       await promoteStudioIllustration(job, candidate, getProps,
-        live => mounted.current && (!automatic || live.enabled) && (!isCurrent || isCurrent()), t('studio.staleImage'));
+        live => mounted.current && (!automatic || live.enabled) && (!isCurrent || isCurrent())
+          && !liveJobs.current.find(item => item.id === job.id)?.transferInvalidated, t('studio.staleImage'));
     } finally {
       promoting.current.delete(key);
     }
@@ -924,12 +959,12 @@ export function useIllustrationQueue(
     const job = liveJobs.current.find(item => item.id === id && item.status === status);
     if (!job || !isStudioGeneratedImageFilename(job.candidate) || job.autoProgress?.reason === 'stopped') return;
     const current = readIllustrationSnapshot(getProps());
-    if (!current || current.context.workspaceId !== job.workspaceId || current.context.language !== job.language) return;
-    const page = current.context.pages.find(item => item.id === job.page.id);
-    if (!page) return;
-    const region = job.region ? getStudioImageRegion(current.context, page.id, job.region.id) : undefined;
+    if (!current) return;
+    const target = resolveJobIllustrationTarget(job, current.context);
+    if (target.error) return;
+    const { page, region } = target;
     const available = status === 'review' ? illustrationTargetMatches(job, current)
-      : job.region ? region?.source === job.candidate : !page.composed && current.project.visible_images[page.index] === job.candidate;
+      : region ? region.source === job.candidate : current.project.visible_images[page.index] === job.candidate;
     if (!available) return;
     notificationResults.current.set(id, { workspaceId: job.workspaceId, jobId: id, pageId: job.page.id, regionId: job.region?.id,
       language: job.language, image: job.candidate, applied: status === 'applied' });
@@ -943,10 +978,9 @@ export function useIllustrationQueue(
         || stored.regionId !== target.regionId || stored.language !== target.language) return;
     const current = readIllustrationSnapshot(getProps());
     if (!current || current.context.workspaceId !== target.workspaceId || current.context.language !== target.language) return;
-    const page = current.context.pages.find(item => item.id === target.pageId);
-    if (!page) return;
-    const region = target.regionId ? getStudioImageRegion(current.context, page.id, target.regionId) : undefined;
-    if (target.regionId ? !region : page.composed) return;
+    const resolved = resolveIllustrationTarget(current.context, target.pageId, target.regionId);
+    if (resolved.error) return;
+    const { page, region } = resolved;
     if (stored.applied) {
       const image = region ? region.source : current.project.visible_images[page.index];
       if (image === stored.image) return { kind: 'artwork', image };
@@ -1000,6 +1034,9 @@ export function useIllustrationQueue(
       const assertActive = (live: StudioDockProps) => {
         if (current.cancelled || !mounted.current) throw new Error('STUDIO_ILLUSTRATION_CHECK_STOPPED');
         if (!live.enabled || !live.models.canUse(chosen)) throw new Error('CODEX_MODEL_INVALID');
+        if (liveJobs.current.find(item => item.id === job.id)?.transferInvalidated) {
+          throw new Error(t('studio.illustrationArtworkTransferred'));
+        }
         const snapshot = readIllustrationSnapshot(live);
         if (!snapshot || !drawingTargetMatches(job, snapshot, liveJobs.current)) throw new Error(t('studio.staleImage'));
         return snapshot;
@@ -1123,6 +1160,9 @@ export function useIllustrationQueue(
           return drawStudioIllustration(job, fresh, index, requestId, t('studio.invalidReply'));
         }, true);
         if (current.cancelled || !mounted.current) return;
+        if (liveJobs.current.find(item => item.id === job.id)?.transferInvalidated) {
+          throw new Error(t('studio.illustrationArtworkTransferred'));
+        }
         if (requiresStudioIllustrationReview(job)) {
           updates = { status: 'review', ...stagedIllustration(job, candidate) };
         } else {
@@ -1194,10 +1234,13 @@ export function useIllustrationQueue(
       setNotice({ text: t(live.enabled && live.models.codexAvailable ? 'studio.illustrationModelUnavailable' : 'studio.unavailableQueue', { model: chosen.model }) });
       return;
     }
-    if (!current || current.context.workspaceId !== job.workspaceId || current.context.language !== job.language
-        || !current.context.pages.some(page => page.id === job.page.id)
-        || (job.region && !getStudioImageRegion(current.context, job.page.id, job.region.id))) {
-      updateJob(job.id, { error: current ? targetError(job, current.context) : t('studio.staleImage') });
+    if (!current) {
+      updateJob(job.id, { error: t('studio.staleImage') });
+      return;
+    }
+    const target = resolveJobIllustrationTarget(job, current.context);
+    if (target.error) {
+      updateJob(job.id, { error: t(target.error, { language: job.language }) });
       return;
     }
     const retained = liveJobs.current;
@@ -1221,11 +1264,10 @@ export function useIllustrationQueue(
       return;
     }
     const rebased = (job.status === 'review' && previous.stale) || !drawingTargetMatches(job, current, retained);
-    const latestPage = current.context.pages.find(item => item.id === job.page.id)!;
+    const { page: latestPage, region: latestRegion } = target;
     const latestSource = current.project.visible_images[latestPage.index];
-    const latestRegion = getStudioImageRegion(current.context, job.page.id, job.region?.id);
-    const directionUnchanged = job.region ? latestRegion?.scene === job.region.scene : latestPage.scene === job.page.scene
-      && !(latestSource.startsWith('blank://empty-') && latestSource !== job.pageSource);
+    const directionUnchanged = !job.transferInvalidated && (job.region ? latestRegion?.scene === job.region.scene : latestPage.scene === job.page.scene
+      && !(latestSource.startsWith('blank://empty-') && latestSource !== job.pageSource));
     const retainedDraft = !redraw && job.continuity && illustrationTargetMatches(job, current) && refinementSourceAvailable(job, retained)
       ? job.refinement : undefined;
     const sceneDraft = directionUnchanged ? job.restyleDraft ?? job.continuity?.draft : undefined;
@@ -1241,7 +1283,9 @@ export function useIllustrationQueue(
       ...(job.continuity ? { autoRefine: { maxAttempts: job.continuity.maxAttempts } } : job.autoRefine && { autoRefine: job.autoRefine }),
     }, chosen, continuity?.protectUnchangedAreas);
     if (!next || (!redraw && job.continuity && !next.continuity && !job.baseline)) {
-      updateJob(job.id, { error: t('studio.discardedImage') });
+      const hasCurrentArtwork = latestRegion ? latestRegion.hasImage : latestPage.hasImage;
+      const originalMissing = !hasCurrentArtwork && (job.continuity || job.restyle);
+      updateJob(job.id, { error: t(originalMissing ? 'studio.illustrationOriginalMissing' : 'studio.noJobsAdded') });
       return;
     }
     if (job.refinement) {
@@ -1263,7 +1307,7 @@ export function useIllustrationQueue(
     } else {
       updateJob(job.id, { ...next, id: job.id, appearance: next.appearance, refinement: next.refinement,
         restyleDraft: next.restyleDraft, candidate: undefined, proposedScene: undefined, continuity: next.continuity, stale: undefined, stopState: undefined, error: undefined,
-        baseline: next.baseline, baselineInvalidated: undefined, autoRefine: next.autoRefine, autoProgress: undefined });
+        baseline: next.baseline, baselineInvalidated: undefined, transferInvalidated: undefined, autoRefine: next.autoRefine, autoProgress: undefined });
     }
     setNotice({ text: rebased ? t('studio.retryUsingLatestPage') : '', success: rebased });
     if (job.stopState !== 'stopped') {
@@ -1398,7 +1442,8 @@ export function useIllustrationQueue(
             && item.language === displayed.language && sameTarget(item, pageId, regionId));
           const available = attempt === undefined ? job?.candidate === filename
             : job?.autoProgress?.attempts?.some(item => item.attempt === attempt && item.candidate === filename);
-          if (!job || !available || !isStudioGeneratedImageFilename(filename) || previewBlocksCandidate(job, filename)) throw new Error(changed);
+          if (!job || job.transferInvalidated || !available || !isStudioGeneratedImageFilename(filename)
+            || previewBlocksCandidate(job, filename)) throw new Error(changed);
           generated = job.status !== 'applied' || job.candidate !== filename;
         } else {
           const artwork = region ? region.source : page.hasImage ? current.project.visible_images[page.index] : undefined;
@@ -1440,7 +1485,13 @@ export function useIllustrationQueue(
   };
 
   const board = getStoryboard(snapshot.project);
+  const unavailableJobs = jobs.flatMap(job => {
+    if (isCompletedJob(job)) return [];
+    const target = resolveJobIllustrationTarget(job, snapshot.context);
+    return target.error ? [{ job, page: target.page, message: t(target.error, { language: job.language }) }] : [];
+  });
   return {
+    unavailableJobs,
     jobs: jobs.map(job => {
       const hasAttempts = job.autoProgress?.phase === 'finished' && renderedIllustrationAttemptCount(job) > 0;
       if (job.status !== 'review' && !hasAttempts) return job;

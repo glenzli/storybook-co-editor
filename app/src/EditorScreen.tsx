@@ -31,6 +31,7 @@ import { EditorHeader } from './components/EditorHeader';
 import { EditorStatusBar } from './components/EditorStatusBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { VersionHistoryDialog } from './components/version-history/VersionHistoryDialog';
+import { ArtworkTransferDialog } from './components/ArtworkTransferDialog';
 import { RightSidebar } from './components/RightSidebar';
 import { CanvasTools, type CanvasTool } from './components/CanvasTools';
 import { CompositionCanvas } from './components/CompositionCanvas';
@@ -127,7 +128,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const isAiAvailable = studioEnabled && models.catalog.length > 0;
   const isCodexAvailable = models.codexAvailable;
   const {
-    activeWorkspaceId, projectState, getProjectSnapshot, updateProjectState,
+    activeWorkspaceId, projectState, getProjectSnapshot, updateProjectState, transferArtwork,
     prepareGeneration, registerConversationFlush,
     saveProject, saveProjectAs, closeProject, openProject, openNewWindow, currentProjectPath, isDirty,
     undo, redo, canUndo, canRedo, isSaving, saveProgress,
@@ -206,6 +207,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [getProjectSnapshot, getSelectedPageId, selectPageId]);
 
   const [versionHistory, setVersionHistory] = useState<{ workspaceId: string; pageId?: string }>();
+  const [artworkTransferSource, setArtworkTransferSource] = useState<ArtworkTarget>();
+  const openArtworkTransfer = (target: ArtworkTarget) => {
+    if (target.source && resolveArtworkTarget(getProjectSnapshot(), target)) setArtworkTransferSource(target);
+  };
   const showVersionHistory = versionHistory?.workspaceId === activeWorkspaceId;
   const openVersionHistory = (pageId?: string) => {
     if (activeWorkspaceId) setVersionHistory({ workspaceId: activeWorkspaceId, pageId });
@@ -1224,6 +1229,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             handleCopyToClipboard={handleCopyToClipboard}
             getPageMenuInfo={getPageMenuInfo}
             handleCopyArtwork={target => { void handleCopyArtwork(target); }}
+            onTransferArtwork={openArtworkTransfer}
             handlePasteArtwork={handlePasteArtwork}
             handleImportArtwork={handleImportArtwork}
             handleClearPageArtwork={handleClearPageArtwork}
@@ -1347,6 +1353,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               printOnly={Boolean(projectState && isPagePrintOnly(projectState, canvasMenuTarget.index))}
               onTogglePrintOnly={togglePagePrintOnly}
               onCopyArtwork={target => { void handleCopyArtwork(target); }}
+              onTransferArtwork={openArtworkTransfer}
               onPasteArtwork={handlePasteArtwork}
               onImportArtwork={handleImportArtwork}
               importDisabled={localImport.busy || isSaving}
@@ -1452,6 +1459,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 canUndo={canUndo}
                 getProjectSnapshot={getProjectSnapshot}
                 prepareGeneration={prepareGeneration}
+                transferArtwork={(operation, expectedLastModified, signal) => transferArtwork(operation, {
+                  workspaceId: activeWorkspaceId, expectedLastModified, signal,
+                })}
                 {...studio}
               />
             )}
@@ -1519,6 +1529,18 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       <EditorStatusBar image={imgMeta}
         edition={isLoaded ? { languages: contentLanguages, language: resolvedContentLanguage, onChange: setActiveContentLanguage } : undefined}
         zoom={activeTab === 'edit' ? { ...MANUAL_ZOOM_RANGE, scale: canvasScale, onChange: setCanvasScale, onFit: fitCanvas } : undefined} />
+
+      {projectState && activeWorkspaceId && artworkTransferSource?.workspaceId === activeWorkspaceId && <ArtworkTransferDialog
+        key={activeWorkspaceId} source={artworkTransferSource} state={projectState} language={resolvedContentLanguage}
+        pages={storyPages} pageIds={pageIds} imageUrl={workspaceImageUrl}
+        onClose={() => setArtworkTransferSource(undefined)}
+        onTransfer={async (operation, expectedLastModified) => {
+          const completed = await transferArtwork(operation, { workspaceId: activeWorkspaceId, expectedLastModified });
+          setArtworkTransferSource(undefined);
+          selectPageId(completed.to.pageId);
+          if (completed.to.regionId) selectRegionId(completed.to.pageId, completed.to.regionId);
+        }}
+      />}
 
       {showVersionHistory && activeWorkspaceId && <VersionHistoryDialog
         key={activeWorkspaceId} workspaceId={activeWorkspaceId} currentPageId={selectedPageId}

@@ -301,12 +301,13 @@ export function VersionHistoryDialog({
             const page = row.changes.find(change => change.page_id === focusPageId);
             const deleted = row.changes.filter(change => change.before !== null && change.after === null).length;
             return <button key={row.id} type="button" data-version-id={row.id} data-version-kind={row.kind}
+              data-version-artwork-transfer={row.artworkTransfer?.mode}
               aria-current={entry?.id === row.id ? 'true' : undefined}
               className="block w-full rounded-md px-2.5 py-2 text-left hover:bg-muted/70 aria-current:bg-muted"
               onClick={() => { setSelection({ id: row.id }); setError(''); setPinForm(undefined); }}>
               <span className="flex items-start gap-1.5 break-words text-xs font-medium">
                 {row.pin && <Pin size={13} className="mt-px shrink-0" aria-hidden="true" />}
-                {row.pin?.label ?? t('versions.kind.' + row.kind)}
+                {row.pin?.label ?? t(row.artworkTransfer ? 'artworkTransfer.' + row.artworkTransfer.mode : 'versions.kind.' + row.kind)}
               </span>
               <span className="mt-1 block text-[11px] tabular-nums text-muted-foreground">{dateFormat.format(row.at)}</span>
               {!!deleted && <span className="mt-0.5 block text-[11px] text-muted-foreground">{t('versions.deletedCount', { count: deleted })}</span>}
@@ -334,6 +335,27 @@ export function VersionHistoryDialog({
                   className={action + ' ml-auto'}><Pin size={14} aria-hidden="true" />{t('versions.pinSelected')}</button>}
             </div>
             {!preview ? <p className="text-xs text-muted-foreground">{t('versions.loadingPreview')}</p> : <>
+              {entry.artworkTransfer && !entry.pin?.pageId && <div className="mb-3 flex flex-wrap items-center gap-2" data-version-transfer-endpoints>
+                {[entry.artworkTransfer.from, entry.artworkTransfer.to].map((location, index) => {
+                  const historicalIndex = oldInfo?.ids.indexOf(location.pageId) ?? -1;
+                  const title = pageLabel(preview.state, historicalIndex, oldInfo?.title);
+                  const oldFrame = location.regionId && getPageComposition(preview.state, location.pageId)
+                    ?.image_regions.find(item => item.id === location.regionId);
+                  return <span key={index} className="inline-flex items-center gap-2">
+                    {index === 1 && <span className="text-xs text-muted-foreground" aria-hidden="true">{entry.artworkTransfer?.mode === 'swap' ? '↔' : '→'}</span>}
+                    <button type="button" className={action + ' aria-pressed:bg-muted'}
+                      data-version-transfer-page={location.pageId} data-version-transfer-region={location.regionId}
+                      aria-pressed={comparedId === location.pageId && (!oldFrame || frame?.id === oldFrame.id)}
+                      disabled={busy || historicalIndex < 0}
+                      onClick={() => {
+                        setSelection({ id: entry.id, pageId: location.pageId });
+                        setFrameChoice(oldFrame ? { key: entry.id + '/' + location.pageId, id: oldFrame.id } : undefined);
+                      }}>
+                      {oldFrame ? title + ' · ' + oldFrame.name : title}
+                    </button>
+                  </span>;
+                })}
+              </div>}
               {preview.missingAssets.length > 0 && <p role="status" className="mb-2 text-xs text-destructive">
                 {t('versions.missingAssets', { count: preview.missingAssets.length })}
               </p>}

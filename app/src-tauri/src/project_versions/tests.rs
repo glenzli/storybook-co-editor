@@ -31,6 +31,47 @@ fn assets(workspace: &Path) {
 }
 
 #[test]
+fn artwork_swap_is_one_history_record_for_both_page_ids_after_reopen() {
+    let root = TaskDirectory::create().unwrap();
+    let workspace = root.path().join("workspace");
+    let local = root.path().join("local");
+    let archive = root.path().join("book.scproj");
+    fs::create_dir_all(&workspace).unwrap();
+    assets(&workspace);
+    let before = simple_book("before");
+    let mut after = before.clone();
+    after.last_modified = "after".into();
+    after.visible_images.swap(1, 2);
+    let transfer = serde_json::from_value(serde_json::json!({
+        "mode":"swap", "from":{"pageId":"one"}, "to":{"pageId":"two"}
+    }))
+    .unwrap();
+    let mut history =
+        VersionHistory::open_with_root(local.clone(), workspace.clone(), Some(&archive)).unwrap();
+    let id = history
+        .record(&before, &after, None, Some(transfer))
+        .unwrap()
+        .unwrap();
+    drop(history);
+    let mut reopened = VersionHistory::open_with_root(local, workspace, Some(&archive)).unwrap();
+    let entries = reopened.list().unwrap();
+    assert_eq!(entries.len(), 1);
+    for page_id in ["one", "two"] {
+        assert!(entries[0]
+            .changes
+            .iter()
+            .any(|change| change.page_id == page_id && change.content_changed));
+        let version = reopened.preview(id, Some(page_id), None, true).unwrap();
+        assert!(version.missing_assets.is_empty());
+        assert!(version.state.languages["en"].script.contains("Earlier one"));
+    }
+    assert_eq!(
+        serde_json::to_value(&entries[0]).unwrap()["artworkTransfer"]["mode"],
+        "swap"
+    );
+}
+
+#[test]
 fn structure_keeps_the_before_page_ids_and_index_metadata() {
     let mut before = simple_book("before");
     let mut after = simple_book("after");
@@ -85,7 +126,7 @@ fn same_path_reopens_local_history_and_portable_page_pins_travel_without_other_p
     project_storage::save_revision(
         &first,
         &after,
-        Some((&mut history, &before, Some(VersionKind::Raw))),
+        Some((&mut history, &before, Some(VersionKind::Raw), None)),
     )
     .unwrap();
     let revisions = history.list().unwrap();
@@ -178,7 +219,7 @@ fn expiry_and_budget_keep_pins_and_shared_assets_intact() {
     for revision in 2..=3 {
         let before = state.clone();
         state.last_modified = revision.to_string();
-        store.record(&before, &state, None).unwrap();
+        store.record(&before, &state, None, None).unwrap();
     }
     let objects = store.local_dir().join("objects");
     assert_eq!(fs::read_dir(&objects).unwrap().count(), 3);
@@ -208,7 +249,10 @@ fn history_capture_preserves_previous_bytes_and_drops_failed_writes() {
         VersionHistory::open_with_root(root.path().join("local"), workspace.clone(), None).unwrap();
     let before = simple_book("1");
     let after = simple_book("2");
-    let id = history.record(&before, &after, None).unwrap().unwrap();
+    let id = history
+        .record(&before, &after, None, None)
+        .unwrap()
+        .unwrap();
     fs::write(workspace.join("one.png"), b"overwritten old filename").unwrap();
     let recovered = history.preview(id, Some("one"), None, true).unwrap();
     assert_ne!(recovered.state.visible_images[1], "one.png");
@@ -221,7 +265,7 @@ fn history_capture_preserves_previous_bytes_and_drops_failed_writes() {
     assert!(project_storage::save_revision(
         &workspace,
         &after,
-        Some((&mut history, &before, None))
+        Some((&mut history, &before, None, None))
     )
     .is_err());
     assert_eq!(history.list().unwrap().len(), 1);

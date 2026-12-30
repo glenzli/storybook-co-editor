@@ -1,7 +1,9 @@
 import { createWorkspaceAssets } from '../../project/instance';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearPageArtwork, deletePage, insertBlankPage, insertStoryPage, movePage, setStoryPageBlank } from '../../editor/pageCollection';
 import { createProjectLanguage } from '../../project/languages';
+import { applyArtworkTransfer } from '../../project/artworkTransfer';
+import { dispatchExternalProjectUpdate } from '../../project/externalUpdates';
 import { migrateProjectState } from '../../project/migrate';
 import type { ProjectState } from '../../project/model';
 import { applyPageRegionEdits, getPageComposition } from '../../project/pageComposition';
@@ -188,10 +190,67 @@ it('runs candidate jobs on nine pages together and stops only the selected job',
   expect(apply).not.toHaveBeenCalled();
 });
 
+beforeEach(() => { vi.stubGlobal('window', new EventTarget()); });
+
 afterEach(() => {
   hooks.reset();
+  vi.unstubAllGlobals();
   transport.invoke.mockReset();
   notifications.notifyIllustrationReady.mockReset();
+});
+
+it.each([false, true])('rejects a delayed result for moved artwork and allows its sibling to finish (undo: %s)', async undo => {
+  const { render, pageId, otherPageId, getProject, update, apply, context } = setup(false);
+  apply([{ type: 'layout', pageId, preset: 'columns' },
+    { type: 'artwork', pageId: otherPageId, filename: 'incoming.png' }], context().lastModified);
+  const prior = getProject();
+  const pending = new Map<string, (value: { filename: string }) => void>();
+  transport.invoke.mockImplementation((command: string, args) => {
+    expect(command).toBe('storyboard_illustrate');
+    return new Promise(resolve => pending.set(args.regionTarget.regionId, resolve));
+  });
+  for (const regionId of ['image-1', 'image-2']) {
+    expect(render().enqueue([{ type: 'illustrate', pageId, regionId, instructions: 'Draw the scene.', review: regionId === 'image-2' }], selection)).toBe(1);
+  }
+  await waitForJob(render, () => pending.size === 2);
+  const result = applyArtworkTransfer(prior, { mode: 'move', from: { pageId: otherPageId }, to: { pageId, regionId: 'image-1' } });
+  update(result.state);
+  dispatchExternalProjectUpdate({ workspace_id: workspaceId, state: getProject(), source: 'artwork-transfer', artworkTransfer: result.transfer });
+  if (undo) update(prior);
+  pending.get('image-1')!({ filename: candidateA });
+  pending.get('image-2')!({ filename: candidateB });
+  const completed = await waitForJob(render, queue => queue.jobs.every(job => job.status !== 'drawing'));
+  const old = completed.jobs.find(job => job.region?.id === 'image-1')!;
+  expect(old).toMatchObject({ transferInvalidated: true, stale: true, error: 'studio.illustrationArtworkTransferred' });
+  expect(completed.unavailableJobs).toEqual([]);
+  expect(await completed.accept(old)).toBe(false);
+  expect(completed.getPendingJobs().map(job => job.candidate)).toEqual([candidateB]);
+  expect(getPageComposition(getProject(), pageId)?.image_regions[0].source).toBe(undo ? undefined : 'incoming.png');
+  expect(transport.invoke.mock.calls.map(([command]) => command)).toEqual(['storyboard_illustrate', 'storyboard_illustrate']);
+});
+
+it('keeps the page link when its layout changes while a whole-page illustration is drawing', async () => {
+  const { render, pageId, context, apply, getProject } = setup(false);
+  let finishDrawing!: (result: { filename: string }) => void;
+  transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishDrawing = resolve; }));
+  expect(render().enqueue([{ type: 'illustrate', pageId, instructions: 'Draw the scene.', review: false }], selection)).toBe(1);
+  await waitForJob(render, queue => queue.jobs[0]?.status === 'drawing' && Boolean(finishDrawing));
+
+  apply([{ type: 'layout', pageId, preset: 'columns' },
+    { type: 'regionArtwork', pageId, regionId: 'image-1', filename: 'already-selected.png' }], context().lastModified);
+  expect(render().unavailableJobs).toMatchObject([{ page: { id: pageId }, message: 'studio.illustrationLayoutChanged' }]);
+  apply.mockClear();
+  finishDrawing({ filename: candidateA });
+
+  const settled = await waitForJob(render, queue => !['drawing', 'applying'].includes(queue.jobs[0].status));
+  expect(settled.getPendingJobs()).toEqual([]);
+  expect(settled.jobs[0].error).toBe('studio.illustrationLayoutChanged');
+  expect(await settled.accept(settled.jobs[0])).toBe(false);
+  settled.retry(settled.jobs[0]);
+  expect(apply).not.toHaveBeenCalled();
+  expect(transport.invoke).toHaveBeenCalledTimes(1);
+  expect(notifications.notifyIllustrationReady).not.toHaveBeenCalled();
+  expect(getPageComposition(getProject(), pageId)?.image_regions[0].source).toBe('already-selected.png');
 });
 
 describe('project-scoped illustration baselines', () => {
@@ -572,7 +631,7 @@ describe('illustration queue recovery from a changed current page', () => {
   });
 
   it('retains a candidate after region movement or other text edits, then rebases after a changed aspect and refuses a removed region', async () => {
-    const { render, pageId, context, getProject, apply } = setup(false);
+    const { render, pageId, context, getProject, apply, update } = setup(false);
     apply([{ type: 'layout', pageId, preset: 'columns' }], context().lastModified);
     const regionId = 'image-1';
     transport.invoke.mockResolvedValueOnce({ filename: candidateA, scene: originalScene });
@@ -599,10 +658,13 @@ describe('illustration queue recovery from a changed current page', () => {
     const removed = render();
     const obsolete = removed.jobs.find(job => job.candidate === candidateB)!;
     expect(obsolete.stale).toBe(true);
+    expect(removed.unavailableJobs).toMatchObject([{ page: { id: pageId }, message: 'studio.illustrationRegionMissing' }]);
     await removed.accept(obsolete);
     removed.retry(obsolete);
     expect(transport.invoke).toHaveBeenCalledTimes(2);
     expect(getPageComposition(getProject(), pageId)?.image_regions.map(region => region.id)).toEqual(['image-2']);
+    update(deletePage(getProject(), context().pages.find(page => page.id === pageId)!.index));
+    expect(render().unavailableJobs).toMatchObject([{ page: undefined, message: 'studio.illustrationPageMissing' }]);
   });
   it('fails an invalid queued target individually, completes the next page, and retries the original ID using its moved page context', async () => {
     const { render, pageId, otherPageId, getProject, context, update, apply } = setup();
@@ -725,6 +787,8 @@ describe('illustration queue recovery from a changed current page', () => {
     expect(stale.getReviewCandidate(pageId, old.id, regionId)).toBeUndefined();
     expect(stale.getPendingJobs()).toEqual([]);
     await stale.accept(old);
+    stale.retry(old);
+    expect(render().jobs.find(job => job.id === old.id)?.error).toBe('studio.illustrationOriginalMissing');
     expect(transport.invoke).toHaveBeenCalledTimes(2);
     expect(getProject().visible_images[index]).toMatch(/^blank:\/\/story-/);
     if (regionId) expect(getPageComposition(getProject(), pageId)?.image_regions[0].source).toBeUndefined();
@@ -752,6 +816,7 @@ describe('illustration queue recovery from a changed current page', () => {
     const failed = await waitForJob(render, live => live.jobs.some(job => job.status === 'failed'));
     const job = failed.jobs[0];
     expect(job.error).toBe('studio.illustrationRetryLanguage');
+    expect(failed.unavailableJobs).toMatchObject([{ page: undefined, message: 'studio.illustrationRetryLanguage' }]);
     failed.retry(job);
     expect(render().jobs[0].status).toBe('failed');
     expect(transport.invoke).not.toHaveBeenCalled();

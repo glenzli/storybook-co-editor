@@ -267,6 +267,7 @@ export function applyStudioBatch(
   const clearedPages = new Set<string>();
   const clearedRegions = new Set<string>();
   for (const action of actions) {
+    if (action.type === 'transferArtwork') throw new Error('STUDIO_ARTWORK_TRANSFER_REQUIRES_COMMIT');
     const board = getStoryboard(state);
     if (action.type === 'style') {
       state = { ...state, storyboard: { ...board, style: action.style } };

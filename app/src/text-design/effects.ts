@@ -164,10 +164,10 @@ function compositePaint(raw: TextEffects, color: string, fontSize: number): Stor
   if (effects.halo > 0) paint.shadow = getStoryTextReadabilityPaint('halo', color, fontSize, effects.halo).shadow;
   if (paint.backdrop?.kind === 'wash' && effects.wash_style === 'soft') {
     paint.backdrop.color = tintedRgba(effects.color ?? getDefaultNaturalBackdropTint(color), effects.strength / 100);
-    paint.backdrop.paddingX = fontSize * 1.04;
-    paint.backdrop.paddingY = fontSize * 0.68;
-    paint.backdrop.radius = fontSize * 1.15;
-    paint.backdrop.feather = fontSize * (0.35 + effects.feather * 0.00525);
+    paint.backdrop.paddingX = fontSize * 0.62;
+    paint.backdrop.paddingY = fontSize * 0.40;
+    paint.backdrop.radius = fontSize * 0.78;
+    paint.backdrop.feather = fontSize * (0.22 + effects.feather * 0.0035);
   } else if (paint.backdrop) {
     if (effects.backdrop === 'wash') paint.backdrop.feather = washFeather(fontSize, effects.feather);
     if (effects.color) {

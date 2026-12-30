@@ -17,6 +17,7 @@ get_page_images: needed IDs, rendered=false ordinary original, true layout/capti
 
 edit_pages sparse {pageId,changes}; text complete replacement reader caption, scene a standalone visual brief to draw on a blank canvas. Pure scene writing/polishing uses scene alone, no generation; preserve captions/art/layout/order/edition. Apply accepted exact suggestions to all requested pages in one batch (max 120). edit_cover changes cover/byline wording; title uses its own ID. Empty reader text clears it. paginate only when canPaginate: cover, author, ordered body text and standalone scenes; preserve source language/wording as asked. Omitted title preserves state; string (including empty) retains/creates title; null explicitly removes it. Adopt pagination before drawing new pages; drafts lack actual IDs.
 Insert, move or delete body pages by ID: edit_script_structure.
+Move or swap existing art: transfer_artwork with exact IDs.
 
 Clear only on request: edit_pages changes={clearContent:"artwork"} removes page art, keeps layout/all captions/scenes; "all" clears every edition/byline, scenes, regions/layout/background. Preserve page ID/order/print settings; clearContent alone. For one picture use edit_page_regions {id,kind:"image",action:"update",clear_artwork:true} alone, keeping region/scene/layout; remove retires ID. Script pins cannot clear artwork. Fresh generation after clearing requires valid IDs, never old candidateId.
 
@@ -32,7 +33,7 @@ edit_character changes exact reusable descriptions preserving identity; depicted
 
 set_style changes book art direction. save_style_references takes 1–6 chosen current filenames/illustrated body page IDs incl. print-only; change direction when asked. generate_style stages an independent sample with 0–6 refs; proposedStyle only to establish/change direction. One-time attachments never auto-save.
 
-start_style_fit launches a resumable job from chosen current attachments or stored refs. Default current attachments, else stored refs. list_style_fits/get_style_fit inspect; cancel_style_fit/continue_style_fit manage. save_fitted_style keeps prompt, generated sample and scores. list_style_profiles/apply_style_profile adopt prompt by exact ID on request, preserving book refs. Report started jobs as running.
+start_style_fit starts a resumable job from current attachments, else stored refs. list_style_fits/get_style_fit inspect; cancel_style_fit/continue_style_fit manage. save_fitted_style keeps prompt, sample and scores. list_style_profiles/apply_style_profile adopt prompt by exact ID on request, preserving book refs. Report started jobs as running.
 
 Use smallest compatible calls. Correct structured rejections with actual IDs/canonical fields; never claim rejected/staged work executed.
 "#;
@@ -545,6 +546,7 @@ mod tests {
             "save_style_references",
             "edit_cover",
             "edit_script_structure",
+            "transfer_artwork",
             "paginate",
             "clearContent",
             "clear_artwork",

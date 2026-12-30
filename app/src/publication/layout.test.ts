@@ -165,13 +165,13 @@ describe('publication text layout', () => {
     expect(right.backdrop?.path).toBe(backdrop.path);
   });
 
-  it('keeps a wide continuous soft wash around the measured paragraph for every alignment', () => {
+  it('keeps a compact continuous soft wash around the measured paragraph for every alignment', () => {
     const { page, context } = layoutCaption('abcdefghij\nk', 200, 90);
     page.textLayers[0].effects = effectsFromMode('wash', 55);
     const [center] = layoutStoryPageText(context, page);
     const backdrop = center.backdrop!;
-    expect(backdrop.paddingX).toBeCloseTo(20.8);
-    expect(backdrop.paddingY).toBeCloseTo(13.6);
+    expect(backdrop.paddingX).toBeCloseTo(12.4);
+    expect(backdrop.paddingY).toBeCloseTo(8);
     expect(backdrop.width).toBeCloseTo(center.bounds.width + backdrop.paddingX * 2);
     expect(backdrop.height).toBeCloseTo(center.bounds.height + backdrop.paddingY * 2);
     expect(backdrop.path).toBe(createSoftWashPath(backdrop.x, backdrop.y, backdrop.width, backdrop.height, backdrop.radius));
@@ -185,13 +185,15 @@ describe('publication text layout', () => {
   it('draws both soft paint passes with scaled coordinates, color, opacity and blur in the PDF Canvas path', () => {
     const { page } = layoutCaption('abcdef\nab', 200, 90, 'right');
     page.textLayers[0].effects = { ...effectsFromMode('wash', 55), color: '#aabbcc' };
+    page.textLayers[0].rect = { x: .55, y: .1, width: .45, height: .9 };
     const viewport = { x: 10, y: 20, width: 100, height: 50 };
     const fills: { path: string; filter: string; color: string; opacity: number }[] = [];
     vi.stubGlobal('Path2D', class { constructor(public path: string) {} });
     try {
       const context = {
         font: '', textAlign: '', textBaseline: '', fillStyle: '', filter: '', globalAlpha: 1,
-        save: vi.fn(), restore() { this.globalAlpha = 1; }, fillText: vi.fn(), stroke: vi.fn(), clip: vi.fn(),
+        save: vi.fn(), restore() { this.globalAlpha = 1; }, fillText: vi.fn(), stroke: vi.fn(),
+        beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(),
         measureText(text: string) { return { width: text.length * Number(this.font.match(/([0-9.]+)px/)?.[1]) / 2 }; },
         fill(path: { path: string }) {
           fills.push({ path: path.path, filter: this.filter, color: this.fillStyle, opacity: this.globalAlpha });
@@ -199,14 +201,15 @@ describe('publication text layout', () => {
       };
       const ctx = context as unknown as CanvasRenderingContext2D;
       const backdrop = layoutStoryPageText(ctx, page, viewport)[0].backdrop!;
-      expect(backdrop.paddingX).toBeCloseTo(10.4);
-      expect(backdrop.feather).toBeCloseTo(7.7);
+      expect(backdrop.paddingX).toBeCloseTo(6.2);
+      expect(backdrop.feather).toBeCloseTo(5);
       drawStoryPageText(ctx, page, viewport);
       expect(fills).toEqual(backdrop.pigment!.map(pass => ({
         path: pass.path, filter: `blur(${pass.blur}px)`, color: 'rgba(170,187,204,0.550)', opacity: pass.opacity,
       })));
       expect(context.stroke).not.toHaveBeenCalled();
-      expect(context.clip).not.toHaveBeenCalled();
+      expect(context.rect).toHaveBeenCalledExactlyOnceWith(viewport.x, viewport.y, viewport.width, viewport.height);
+      expect(context.clip).toHaveBeenCalledTimes(1);
       expect(context.fillText).toHaveBeenCalledTimes(2);
     } finally {
       vi.unstubAllGlobals();
@@ -343,6 +346,12 @@ describe('publication text layout', () => {
       expect(published.lines).toEqual(editor.lines.map(({ text, x, y }) => ({ text, x, y })));
       expect(published.style.fontSize).toBe(editor.fontSize);
       expect(published.text).toBe(layer.text);
+      layer.effects = effectsFromMode('wash', 65);
+      const [painted] = buildPublishedTextLayers(page);
+      expect(painted.clip).toEqual({ x: 0, y: 0, width: page.width, height: page.height });
+      expect(painted.lines).toEqual(published.lines);
+      expect(painted.style.fontSize).toBe(published.style.fontSize);
+      expect(painted.style.backdropKind).toBe('wash');
       const hidden = { ...page, textLayers: [], hiddenTextLayers: page.textLayers };
       expect(buildPublishedTextLayers(hidden)).toEqual([]);
       layer.rect = { ...layer.rect, y: .99, height: .01 };

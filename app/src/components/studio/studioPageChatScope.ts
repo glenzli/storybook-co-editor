@@ -13,6 +13,7 @@ function pageChatActionPageId(action: StudioAction): string | undefined {
 }
 
 export function pageChatCanApply(action: StudioAction, pageId: string) {
+  if (action.type === 'transferArtwork') return action.from.pageId === pageId || action.to.pageId === pageId;
   return pageChatActionPageId(action) === pageId;
 }
 

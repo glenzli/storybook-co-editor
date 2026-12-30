@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { ArtworkTransfer } from './artworkTransfer';
 import { applyScriptStructure, retainScriptBodySlots } from '../editor/scriptStructure';
 import { planScriptPages } from '../editor/scriptPages';
 import { getPageInsertionRange } from '../editor/pageCollection';
@@ -29,6 +30,7 @@ export interface ProjectVersionSummary {
   changes: ProjectVersionPageChange[];
   pageIds?: string[];
   pin: { label: string; pageId: string | null } | null;
+  artworkTransfer?: ArtworkTransfer;
 }
 
 export interface ProjectVersionPreview {

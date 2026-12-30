@@ -1,4 +1,5 @@
 import type { ProjectState } from './model';
+import type { ArtworkTransfer } from './artworkTransfer';
 
 const BROWSER_EVENT = 'storybook-external-project-update';
 
@@ -7,6 +8,7 @@ export interface ExternalProjectUpdate {
   state: ProjectState;
   base_last_modified?: string;
   source: 'mcp' | string;
+  artworkTransfer?: ArtworkTransfer;
 }
 
 export function dispatchExternalProjectUpdate(update: ExternalProjectUpdate): void {

@@ -4,7 +4,7 @@ use crate::project_archive;
 use crate::project_model::{NewStorybookOptions, ProjectState};
 use crate::project_operations;
 use crate::project_storage;
-use crate::project_versions::{VersionHistory, VersionKind};
+use crate::project_versions::{ArtworkTransfer, VersionHistory, VersionKind};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -252,6 +252,7 @@ pub async fn update_project_state(
     workspace_id: Option<String>,
     expected_last_modified: Option<String>,
     version_kind: Option<VersionKind>,
+    artwork_transfer: Option<ArtworkTransfer>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let manager = app.state::<ProjectManager>();
@@ -262,6 +263,7 @@ pub async fn update_project_state(
             expected_last_modified.as_deref(),
             state,
             version_kind,
+            artwork_transfer,
         )
     })
     .await

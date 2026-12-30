@@ -98,7 +98,7 @@ function allScripts(state: ProjectState): string[] {
   ])];
 }
 
-function isArtworkSource(source?: string): source is string {
+export function isArtworkSource(source?: string): source is string {
   return typeof source === 'string' && Boolean(source) && !source.startsWith('blank://');
 }
 

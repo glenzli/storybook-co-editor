@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Eraser, ImagePlus, Images, Maximize2, Minimize2, Pin, PinOff, RefreshCw, Square, Workflow, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, ChevronRight, Copy, Eraser, ImagePlus, Images, Maximize2, Minimize2, Pin, PinOff, RefreshCw, Square, Workflow, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { MAX_ILLUSTRATION_ATTEMPTS, type IllustrationAutoRefine, type StudioImageRegionContext, type StudioPageContext } from '../../storyboard/contract';
@@ -939,27 +939,26 @@ export function PageIllustrations({ assets, page, region, artwork, jobs, queue, 
   );
 }
 
-/** Deleted pages and jobs from the previous content language remain dismissible. */
-export function UnavailableIllustrations({ jobs, queue, language }: {
-  jobs: IllustrationJob[];
-  queue: ReturnType<typeof useIllustrationQueue>;
-  language: string;
+export function UnavailableIllustrations({ jobs, dismiss, openPage }: {
+  jobs: ReturnType<typeof useIllustrationQueue>['unavailableJobs'];
+  dismiss: (job: IllustrationJob) => void;
+  openPage: (pageId: string) => void;
 }) {
   const { t } = useTranslation();
   if (!jobs.length) return null;
   return <section className="studio-page-art" aria-label={t('studio.unavailableIllustrations')}>
     <strong>{t('studio.unavailableIllustrations')}</strong>
     <ol className="studio-queue-list">
-      {jobs.map(job => <li key={job.id} className="studio-queue-row" data-studio-unavailable-job={job.id}>
+      {jobs.map(({ job, page, message }) => <li key={job.id} className="studio-queue-row" data-studio-unavailable-job={job.id}>
         <div className="studio-queue-job">
-          <strong>{describeStudioPage(t, job.page)}{job.region && ` · ${regionLabel(job.region, t)}`} · {t('studio.candidateVersion', { number: job.variant })}</strong>
+          <strong>{describeStudioPage(t, page ?? job.page)}{job.region && ` · ${regionLabel(job.region, t)}`} · {t('studio.candidateVersion', { number: job.variant })}</strong>
           <button type="button" className="studio-icon-button" disabled={job.status === 'drawing' || job.status === 'applying'}
             aria-label={t('studio.dismissVersion', { version: t('studio.candidateVersion', { number: job.variant }) })}
-            onClick={() => queue.dismiss(job)}><X size={14} /></button>
+            onClick={() => dismiss(job)}><X size={14} /></button>
         </div>
-        <p className="studio-error-text">{job.language !== language
-          ? t('studio.illustrationRetryLanguage', { language: job.language })
-          : t(job.region ? 'studio.illustrationRegionMissing' : 'studio.illustrationPageMissing')}</p>
+        <p className="studio-error-text">{message}</p>
+        {page && <button type="button" className="studio-turn-action" data-studio-open-job-page={page.id}
+          onClick={() => openPage(page.id)}>{t('studio.viewThisPage')}<ChevronRight size={13} aria-hidden="true" /></button>}
       </li>)}
     </ol>
   </section>;

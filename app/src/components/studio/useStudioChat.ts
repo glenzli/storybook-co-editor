@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from '../../i18n';
+import { artworkTransferBasis, type ArtworkTransfer } from '../../project/artworkTransfer';
 import { isProjectRecord, sameProjectContent, sameProjectValue } from '../../project/history';
 import type { ProjectInfo } from '../../project/model';
 import { getStoryboard } from '../../project/storyboard';
@@ -162,6 +163,7 @@ interface ActiveStudioRequest {
   expiresAt?: number;
   extraction?: AbortController;
   formatting?: AbortController;
+  artworkTransfer?: AbortController;
   pageBasis?: { pageId: string; project: ProjectInfo; regionIds?: string[] };
 }
 
@@ -176,13 +178,14 @@ const noArchive = () => null;
 const noArchiveSubscription = () => () => {};
 
 function requireCurrentChatContext(live: StudioDockProps, context: StudioContext, stale: string, requireConnection = true,
-  pageBasis?: ActiveStudioRequest['pageBasis']) {
+  pageBasis?: ActiveStudioRequest['pageBasis'], transfer?: { operation: ArtworkTransfer; project: ProjectInfo }) {
   const project = live.getProjectSnapshot();
   if (project?.workspace_id !== context.workspaceId || live.assets.workspaceId !== context.workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
   const current = live.context();
   const sameRevision = sameStudioRevision(context, current) && context.lastModified === project.state.last_modified;
-  const canRebase = !sameRevision && pageBasis && current.lastModified === project.state.last_modified
-    && samePageChatBasis(pageBasis.project.state, context, project.state, current, pageBasis.pageId, pageBasis.regionIds);
+  const canRebase = !sameRevision && current.language === context.language && current.lastModified === project.state.last_modified
+    && (transfer ? sameProjectValue(artworkTransferBasis(transfer.project.state, transfer.operation), artworkTransferBasis(project.state, transfer.operation))
+      : pageBasis && samePageChatBasis(pageBasis.project.state, context, project.state, current, pageBasis.pageId, pageBasis.regionIds));
   if ((requireConnection && !live.enabled) || (!sameRevision && !canRebase)) throw new Error(stale);
   return { current, project };
 }
@@ -271,6 +274,7 @@ export function useStudioChat(
     active.current = null;
     request?.extraction?.abort();
     request?.formatting?.abort();
+    request?.artworkTransfer?.abort();
     if (request?.sent) void invoke('storyboard_cancel', { requestId: request.id }).catch(() => {});
     return request;
   }, []);
@@ -550,7 +554,9 @@ export function useStudioChat(
     const bookPage = !scope && !request.external ? pageLocalResultTarget(result, intent.target) : undefined;
     const resultPage = scope ?? bookPage;
     if (resultPage) request.pageBasis = { pageId: resultPage, project, regionIds: plannedImageRegions(result) };
-    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external, request.pageBasis);
+    const transfer = result.actions.find(action => action.type === 'transferArtwork');
+    const latest = requireCurrentChatContext(live, context, t('studio.staleChat'), !request.external, request.pageBasis,
+      transfer && { operation: transfer, project });
     // A background page edit must not move the canvas away from the page being edited now.
     const preserveSelection = scope || (bookPage && latest.current.selectedPageId !== context.selectedPageId);
     const actions = preserveSelection ? result.actions.filter(action => action.type !== 'select') : result.actions;
@@ -560,7 +566,7 @@ export function useStudioChat(
     const styleProfileTarget = result.styleProfileApply ? { kind: 'style' as const } : undefined;
     const revealTarget = restyleTarget ?? result.revealTarget ?? styleProfileTarget;
     const extraction = parseStudioCharacterExtraction(result.characterExtraction, context);
-    const plannedPageId = result.pageFeedback?.pageId ?? extraction?.pageId ?? illustration?.pageId;
+    const plannedPageId = result.pageFeedback?.pageId ?? extraction?.pageId ?? illustration?.pageId ?? transfer?.to.pageId;
     const target = restyleTarget ?? result.target ?? styleProfileTarget ?? intent.target ?? (plannedPageId ? { kind: 'page' as const, id: plannedPageId } : undefined);
     const targetPage = context.pages.find(item => item.id === studioTargetPageId(target));
     const finish = (updates: Partial<StudioTurn>, destination?: StudioSendOutcome['destination']): StudioResultExecution => {
@@ -580,6 +586,20 @@ export function useStudioChat(
     if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
     if (result.clarification || targetChoices?.length) {
       return finish({ status: 'clarify', reply: result.clarification?.question ?? result.pageFeedback?.plan.reply ?? result.reply });
+    }
+
+    if (transfer) {
+      if (!live.transferArtwork) throw new Error('STUDIO_TOOL_UNAVAILABLE');
+      const controller = new AbortController();
+      request.artworkTransfer = controller;
+      try {
+        const { mode, from, to } = transfer;
+        await live.transferArtwork({ mode, from, to }, latest.current.lastModified, request.signal ?? controller.signal);
+      } finally {
+        request.artworkTransfer = undefined;
+      }
+      if (stillActive()) return finish({ status: 'applied' });
+      return;
     }
 
     if (result.styleProfileApply) {

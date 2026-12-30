@@ -8,6 +8,7 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { localizeAppError } from './i18n';
 import type { ProjectInfo, ProjectState } from './project/model';
+import { applyArtworkTransfer, artworkTransferBasis, type ArtworkTransfer } from './project/artworkTransfer';
 import type { NewStorybookOptions } from './project/newStorybook';
 import { migrateProjectState } from './project/migrate';
 import { getArtworkTrashAfterChange, normalizeArtworkTrash } from './project/pageComposition';
@@ -29,6 +30,12 @@ interface ProjectGuard {
     workspaceId?: string;
     expectedLastModified?: string;
     versionKind?: ActiveProject['versionKind'];
+}
+
+interface ArtworkTransferGuard {
+    workspaceId: string;
+    expectedLastModified: string;
+    signal?: AbortSignal;
 }
 
 type ProjectUpdate = Partial<ProjectState> | ((state: ProjectState) => Partial<ProjectState>);
@@ -53,6 +60,7 @@ interface ProjectContextType {
     saveProject: (path?: string) => Promise<void>;
     closeProject: () => Promise<void>;
     updateProjectState: (update: ProjectUpdate, guard?: ProjectGuard) => ProjectState | null;
+    transferArtwork: (transfer: ArtworkTransfer, guard: ArtworkTransferGuard) => Promise<ArtworkTransfer>;
     markVersionMetadataDirty: (workspaceId: string) => void;
     currentProjectPath: string | null;
     isDirty: boolean;
@@ -86,6 +94,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const active = useRef<ActiveProject | null>(null);
     const history = useRef(new ProjectHistory<ProjectState>(value => structuredClone(value), 50, sameProjectContent));
     const syncTail = useRef<Promise<unknown>>(Promise.resolve());
+    const transferringArtwork = useRef<{ project: ActiveProject; transfer: ArtworkTransfer } | null>(null);
     const saving = useRef(false);
     const changingWorkspace = useRef(false);
     const conversationFlush = useRef<{ workspaceId: string; flush: ConversationFlush } | null>(null);
@@ -141,6 +150,10 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
         const current = project.state;
         const patch = typeof update === 'function' ? update(current) : update;
         const state = { ...current, ...patch };
+        const pending = transferringArtwork.current;
+        if (pending?.project === project && !sameProjectValue(
+            artworkTransferBasis(current, pending.transfer), artworkTransferBasis(state, pending.transfer),
+        )) throw new Error('ARTWORK_TRANSFER_BUSY');
         state.trashed_images = patch.trashed_images === undefined
             ? getArtworkTrashAfterChange(current, state) : normalizeArtworkTrash(state);
         if (sameProjectValue(current, state)) return current;
@@ -182,6 +195,48 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             if (project?.workspaceId !== workspaceId) throw new Error('PROJECT_WORKSPACE_CHANGED');
             return synchronizeProject(project, () => active.current === project,
                 update => acceptNativeUpdate(project, update));
+        });
+        syncTail.current = task.catch(() => undefined);
+        return task;
+    }, [acceptNativeUpdate]);
+
+    const transferArtwork = useCallback(async (transfer: ArtworkTransfer, guard: ArtworkTransferGuard) => {
+        const project = active.current;
+        const isCurrent = () => active.current === project && !changingWorkspace.current;
+        if (project?.workspaceId !== guard.workspaceId || !isCurrent()) throw new Error('PROJECT_WORKSPACE_CHANGED');
+        if (project.state.last_modified !== guard.expectedLastModified) throw new Error('STALE_PROJECT_STATE');
+        const basis = artworkTransferBasis(project.state, transfer);
+        const accept = (update: ExternalProjectUpdate) => acceptNativeUpdate(project, update);
+        const task = syncTail.current.then(async () => {
+            guard.signal?.throwIfAborted();
+            await synchronizeProject(project, isCurrent, accept);
+            guard.signal?.throwIfAborted();
+            if (!isCurrent()) throw new Error('PROJECT_WORKSPACE_CHANGED');
+            const before = project.state;
+            if (!sameProjectValue(before, project.nativeState)
+                || !sameProjectValue(basis, artworkTransferBasis(before, transfer))) throw new Error('STALE_PROJECT_STATE');
+            const result = applyArtworkTransfer(before, transfer);
+            const state = { ...result.state, last_modified: nextProjectRevision(before.last_modified) };
+
+            // Publish one exact revision before exposing the transfer to Undo. The native save
+            // records both endpoints against the same before state and rolls back a failed write.
+            transferringArtwork.current = { project, transfer };
+            project.publishing = state;
+            try {
+                await invoke('update_project_state', {
+                    state, workspaceId: project.workspaceId, expectedLastModified: before.last_modified,
+                    artworkTransfer: result.transfer,
+                });
+                project.publishing = undefined;
+                accept({ workspace_id: project.workspaceId, state, source: 'artwork-transfer', artworkTransfer: result.transfer });
+                return result.transfer;
+            } finally {
+                transferringArtwork.current = null;
+                project.publishing = undefined;
+                const deferred = project.deferredNativeUpdate;
+                project.deferredNativeUpdate = undefined;
+                if (deferred) accept(deferred);
+            }
         });
         syncTail.current = task.catch(() => undefined);
         return task;
@@ -250,7 +305,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     };
 
     const transitionWorkspace = useCallback(async (action: () => Promise<void>) => {
-        if (changingWorkspace.current || saving.current) return;
+        if (changingWorkspace.current || saving.current || transferringArtwork.current) return;
         changingWorkspace.current = true;
         let release: (() => void) | undefined;
         try {
@@ -417,19 +472,24 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
     const stepHistory = useCallback((direction: 'undo' | 'redo') => {
         const project = active.current;
         if (!project) return;
-        const snapshot = history.current[direction]();
-        if (!snapshot) return;
-        const state = {
-            ...snapshot,
-            project_name: project.state.project_name,
-            last_modified: nextProjectRevision(project.state.last_modified),
+        const step = () => {
+            if (active.current !== project) return;
+            const snapshot = history.current[direction]();
+            if (!snapshot) return;
+            const state = {
+                ...snapshot,
+                project_name: project.state.project_name,
+                last_modified: nextProjectRevision(project.state.last_modified),
+            };
+            state.trashed_images = normalizeArtworkTrash(state);
+            project.state = state;
+            setProjectState(state);
+            setIsDirty(true);
+            refreshHistoryAvailability();
+            dispatchExternalProjectUpdate({ workspace_id: project.workspaceId, state, source: 'history' });
         };
-        state.trashed_images = normalizeArtworkTrash(state);
-        project.state = state;
-        setProjectState(state);
-        setIsDirty(true);
-        refreshHistoryAvailability();
-        dispatchExternalProjectUpdate({ workspace_id: project.workspaceId, state, source: 'history' });
+        if (transferringArtwork.current?.project === project) void syncTail.current.then(step);
+        else step();
     }, [refreshHistoryAvailability]);
 
     const undo = useCallback(() => stepHistory('undo'), [stepHistory]);
@@ -462,6 +522,7 @@ export const ProjectProvider = ({ children }: { children: ReactNode }) => {
             saveProject,
             closeProject,
             updateProjectState,
+            transferArtwork,
             markVersionMetadataDirty,
             currentProjectPath,
             isDirty,
