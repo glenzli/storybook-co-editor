@@ -1269,6 +1269,13 @@ export function useStudioChat(
     retryOf?.status === 'clarify' || retryOf?.external ? Promise.resolve(undefined) : send(intent, retryOf, onStarted)
   ), [send]);
 
+  const stopClarification = useCallback((id: string) => {
+    if (active.current || pendingClarification.current?.turn.id !== id) return;
+    pendingClarification.current = null;
+    if (previousExecution.current?.requestId === id) previousExecution.current = { ...previousExecution.current, status: 'stopped' };
+    updateTurn(id, { status: 'stopped' });
+  }, [updateTurn]);
+
   const dismissProposal = () => {
     if (proposal?.turnId) {
       recordDecision(proposal.turnId, 'discarded');
@@ -1304,7 +1311,7 @@ export function useStudioChat(
     latestClarificationId: turns[turns.length - 1]?.status === 'clarify' && !turns[turns.length - 1].external
       && !turns[turns.length - 1].clarificationAnswered && !turns[turns.length - 1].archiveInterrupted
       ? turns[turns.length - 1].id : null,
-    answerClarification,
+    answerClarification, stopClarification,
     changeProposal: (action: Pagination) => {
       if (liveProposal.current) assignProposal({ ...liveProposal.current, action });
     },

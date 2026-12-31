@@ -353,8 +353,12 @@ export function clearPageArtwork(state: ProjectState, index: number): Partial<Pr
 }
 
 function blankPageScript(script: string, index: number): string {
-  let cleared = script;
-  for (const slot of parseStoryScript(script).pageRegions.get(index)?.keys() || []) {
+  const parsed = parseStoryScript(script);
+  const slots = parsed.pageRegions.get(index);
+  // A numbered page can be declared entirely by secondary captions.
+  let cleared = slots && !slots.has(1) && getStoryPageRole(index, parsed.hasTitle) === 'body'
+    ? replaceStoryPageText(script, index, '', true) : script;
+  for (const slot of slots?.keys() || []) {
     if (slot > 1) cleared = clearStoryRegionText(cleared, index, slot);
   }
   cleared = clearStoryPageText(cleared, index);

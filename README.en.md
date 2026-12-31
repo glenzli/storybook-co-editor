@@ -4,13 +4,21 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides a shared AI conversation through local Codex and optional Antigravity (AGY/Gemini) for pagination, text polishing, layout, storyboards, character design, and art direction. Codex generates the artwork.
+Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides book-wide and per-page conversations through local Codex and optional Antigravity (AGY/Gemini) for pagination, text polishing, layout, storyboards, character design, and art direction. Codex generates the artwork.
 
 Today's generative AI can already produce complete picture books for many straightforward projects. Storybook Co-Editor is designed for books that need repeated refinement. Starting with a manuscript or an existing illustrated draft, creators can work with AI in the same editable project, refining storyboards, captions, illustrations, and layouts page by page while maintaining consistent characters and visual style across successive revisions until the work is ready for publication.
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.15.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.15.0) · [Run the development build](#local-development)
+[Download v1.16.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.16.0) · [Run the development build](#local-development)
+
+## Per-Page Conversations, Follow-up Instructions, and Dictation in 1.16.0
+
+- **Switch between Book and By page.** Choose a mode next to the conversation heading. By page opens the corresponding conversation as you turn pages and supports work on several pages at once. The sidebar lists queued or running tasks and questions awaiting an answer. Once those tasks finish, you can return to Book with your history, drafts, and illustration candidates intact.
+- **Set an existing page as blank.** Right-click the page thumbnail and choose **Set as blank page**. You can clear a draft or an illustrated page, keep its page number, and undo the change.
+- **Add instructions while the AI is working.** While Codex or Agy is editing, add a correction or extra detail in the same composer and choose **Add instructions**. Codex accepts follow-ups during the active turn. Agy handles queued follow-ups before saving its edits.
+- **Dictate a conversation draft.** On macOS, click the microphone next to the composer, then choose **Finish dictation**. The transcript appears in the composer, where you can edit it before sending it as a new message or a follow-up. Allow microphone access when prompted.
+- **Transcribe with the active provider.** Codex uses your existing sign-in for transcription, and Agy sends the recording to the selected model. If Agy transcription is unavailable, a local infer-runtime instance configured and authorized for offline transcription can take over.
 
 ## Move and Swap Illustrations in 1.15.0
 
@@ -26,7 +34,7 @@ Projects use the `.scproj` format, and the interface is available in English and
 
 ## Parallel Page and Image-Region Editing in 1.13.0
 
-- **Refine several pages in the same book.** Select a page and switch to **Page chat** in the composer. It can run alongside the book conversation and other independent page conversations. Multiple image regions on one page can also generate artwork concurrently.
+- **Refine several pages in the same book.** Independent page conversations can run at the same time. Multiple image regions on one page can also generate artwork concurrently.
 - **Follow thumbnail progress and adopt each candidate separately.** Page thumbnails show activity while the AI works, draws, and reviews, and flag results ready to inspect. Adopt candidates from different pages or image regions independently. Work can resume automatically after another page saves when the original target is still current.
 
 ## Full-Image Redraw and Local Protection in 1.12.1

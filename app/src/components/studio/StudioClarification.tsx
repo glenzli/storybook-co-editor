@@ -16,7 +16,8 @@ interface ClarificationOption {
   disabled?: boolean;
 }
 
-export function StudioClarification({ id, turn, targetLabel, visible, focusRequest, canRespond, recovering, choose, dismiss }: {
+export function StudioClarification({ id, turn, targetLabel, visible, focusRequest, canRespond, recovering,
+  answer = '', onAnswerChange, onStop, choose, dismiss }: {
   id: string;
   turn: StudioTurn;
   targetLabel: (target: StudioTarget) => string | undefined;
@@ -24,6 +25,9 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
   focusRequest: number;
   canRespond: boolean;
   recovering?: boolean;
+  answer?: string;
+  onAnswerChange?: (answer: string) => void;
+  onStop?: () => void;
   choose: (choice: StudioClarificationChoice) => void;
   dismiss: () => void;
 }) {
@@ -42,8 +46,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
       if (!name) return [];
       return [{ key: studioTargetKey(target), label: name, choice: { kind: 'target', target, label: name } }];
     });
-  const [customOpen, setCustomOpen] = useState(!options.length);
-  const [answer, setAnswer] = useState('');
+  const [customOpen, setCustomOpen] = useState(!options.length || Boolean(answer));
   const question = turn.clarification?.question ?? turn.reply;
 
   useLayoutEffect(() => {
@@ -155,7 +158,7 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
       {customOpen && <form className="studio-clarification-answer" id={`${id}-custom`} onSubmit={event => { event.preventDefault(); submitAnswer(); }}>
         <textarea ref={answerField} rows={2} value={answer} maxLength={MAX_CLARIFICATION_ANSWER_LENGTH}
           aria-label={t('studio.clarificationAnswerLabel')} placeholder={t('studio.clarificationAnswerPrompt')}
-          onChange={event => setAnswer(event.target.value)} onCompositionStart={() => { composing.current = true; }}
+          onChange={event => onAnswerChange?.(event.target.value)} onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => {
             if (!composing.current && !isCompositionShortcutEvent(event.nativeEvent)
               && matchesShortcut(shortcuts, 'sendMessage', event.nativeEvent)) {
@@ -167,6 +170,9 @@ export function StudioClarification({ id, turn, targetLabel, visible, focusReque
           aria-label={t('studio.clarificationSendAnswer')} aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')}
           title={shortcutTitle(t('studio.clarificationSendAnswer'), shortcuts, 'sendMessage')}><ArrowUp size={17} aria-hidden="true" /></button>
       </form>}
+      {onStop && <button type="button" className="studio-turn-action" data-studio-clarification-stop onClick={onStop}>
+        {t('studio.conversationMode.stopClarification')}
+      </button>}
     </div>
   </div>;
 }

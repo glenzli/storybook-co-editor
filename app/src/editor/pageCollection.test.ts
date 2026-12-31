@@ -6,6 +6,7 @@ import { isStoryDraftPlaceholder, isPagePrintOnly, isPageTextHidden } from '../p
 import { getStoryboard, storyPlaceholder } from '../project/storyboard';
 import { parseStoryScript } from '../story/script';
 import { applyPageRegionEdits, setPageLayout } from '../project/pageComposition';
+import { planScriptPages } from './scriptPages';
 import {
   canDeletePage,
   canMovePage,
@@ -428,6 +429,21 @@ describe('setting a draft page blank', () => {
     expect(setStoryPageBlank(converted, 3)).toEqual({});
     expect(history.undo()).toEqual(original);
     expect(history.redo()).toEqual(converted);
+  });
+
+  it('keeps the number of a page declared only by secondary captions when applying its cleared script', () => {
+    const base = plannedBook();
+    const original: ProjectState = { ...base, languages: {
+      'zh-CN': { script: base.languages!['zh-CN'].script.replace('[2]', '[2.2]') },
+      'en-US': { script: base.languages!['en-US'].script.replace('[2]', '[2.3]') },
+    } };
+    const blank = { ...original, ...setStoryPageBlank(original, 3) };
+    for (const { script } of Object.values(blank.languages!)) {
+      expect(parseStoryScript(script).pageRegions.get(3)).toEqual(new Map([[1, '']]));
+    }
+    const plan = planScriptPages(blank, 'zh-CN', blank.languages!['zh-CN'].script);
+    expect(plan).toMatchObject({ ok: true, added: 0, removed: 0, structureChanged: false });
+    expect(blank.visible_images[3]).toBe('blank://empty-draft-second');
   });
 
   it('makes a legacy title an ordinary electronic blank while keeping each title tag and the existing cover', () => {

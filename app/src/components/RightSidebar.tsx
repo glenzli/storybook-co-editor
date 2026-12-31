@@ -9,7 +9,7 @@ import type { CanvasTool } from './CanvasTools';
 interface RightSidebarProps {
   isRightOpen: boolean;
   setIsRightOpen: (open: boolean) => void;
-  conversation: ReactNode;
+  conversation: (modeControlHost: HTMLDivElement | null) => ReactNode;
   studioActivity: StudioActivity;
   tool: CanvasTool | null;
   toolActive: boolean;
@@ -38,6 +38,7 @@ export function RightSidebar({
   const activityId = useId();
   const conversationTab = useRef<HTMLButtonElement>(null);
   const toolTab = useRef<HTMLButtonElement>(null);
+  const [modeControlHost, setModeControlHost] = useState<HTMLDivElement | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = Number.parseInt(localStorage.getItem('rightSidebarWidth') ?? '380', 10);
     return Number.isFinite(saved) ? Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, saved)) : 380;
@@ -174,7 +175,7 @@ export function RightSidebar({
           }}
         />
         <header className="flex h-11 shrink-0 items-center gap-2 px-2">
-          <div role="tablist" aria-label={t('rightSidebar.tabs')} className="flex min-w-0 flex-1 items-center gap-1">
+          <div role="tablist" aria-label={t('rightSidebar.tabs')} className="flex min-w-0 items-center gap-1">
             <button ref={conversationTab} id={conversationTabId} type="button" role="tab"
               data-right-sidebar-tab="conversation" aria-selected={!toolActive} aria-controls={conversationPanelId}
               aria-label={conversationLabel} title={shortcutTitle(conversationLabel, shortcuts, 'focusConversation')}
@@ -193,7 +194,7 @@ export function RightSidebar({
                 tabIndex={toolActive ? 0 : -1} onClick={() => selectTab('tool')} onKeyDown={event => handleTabKey(event, 'tool')}
                 className={`flex min-w-0 items-center rounded-l-md py-1.5 pr-1 text-sm font-medium hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${compactTabs ? 'shrink-0 gap-1 pl-1.5' : 'gap-1.5 pl-2'}`}>
                 <ToolIcon size={15} className="shrink-0" aria-hidden="true" />
-                <span className="whitespace-nowrap">{toolLabel}</span>
+                  <span className={compactTabs && !toolActive ? 'sr-only' : 'truncate'}>{toolLabel}</span>
               </button>
               <button type="button" data-right-sidebar-tool-close onClick={closeTool}
                 aria-label={`${t('common.close')} ${toolLabel}`} title={`${t('common.close')} ${toolLabel}`}
@@ -202,17 +203,18 @@ export function RightSidebar({
               </button>
             </div>}
           </div>
+          <div ref={setModeControlHost} hidden={toolActive} className="shrink-0 empty:hidden" />
           {activityLabel && !tool && (
-            <span aria-hidden="true" className={`flex min-w-0 items-center gap-1.5 truncate rounded-full px-2 py-1 text-[11px] ${studioActivity === 'review' ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300' : 'bg-muted text-muted-foreground'}`}>
+            <span aria-hidden="true" title={activityLabel} className={`ml-auto flex min-w-0 items-center gap-1.5 rounded-full px-2 py-1 text-[11px] ${studioActivity === 'review' ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300' : 'bg-muted text-muted-foreground'}`}>
               <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
-              {activityLabel}
+              <span className={compactTabs ? 'sr-only' : 'truncate'}>{activityLabel}</span>
             </span>
           )}
         </header>
         <div id={conversationPanelId} role="tabpanel" aria-labelledby={conversationTabId}
           data-right-sidebar-panel="conversation" hidden={toolActive} inert={toolActive}
           className={toolActive ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border/60'}>
-          {conversation}
+          {conversation(modeControlHost)}
         </div>
         <div id="canvas-tool-panel" role="tabpanel" aria-labelledby={tool ? toolTabId : undefined}
           data-right-sidebar-panel={tool ?? undefined} data-canvas-tool-panel={tool ?? undefined}

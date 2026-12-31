@@ -1,4 +1,4 @@
-import { ArrowRightLeft, Check, ClipboardPaste, Copy, Download, Eraser, History, ImagePlus, Printer, Sparkles } from 'lucide-react';
+import { ArrowRightLeft, Check, ClipboardPaste, Copy, Download, Eraser, File, History, ImagePlus, Printer, Sparkles } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ArtworkTarget } from '../editor/artworkTargets';
@@ -19,6 +19,7 @@ export interface PageImageMenuTarget {
 export interface PageImageMenuInfo {
   hasArtwork: boolean;
   canCopyPage: boolean;
+  canSetBlank: boolean;
   artwork?: ArtworkTarget;
 }
 
@@ -31,6 +32,7 @@ interface PageImageContextMenuProps {
   canCopyPage?: boolean;
   printOnly?: boolean;
   onClearPageArtwork?: (target: PageImageMenuTarget) => void;
+  onSetBlank?: (target: PageImageMenuTarget) => void;
   onCopyArtwork?: (target: ArtworkTarget) => void;
   onTransferArtwork?: (target: ArtworkTarget) => void;
   onClearArtwork?: (target: ArtworkTarget) => void;
@@ -56,6 +58,7 @@ export function PageImageContextMenu({
   canCopyPage = false,
   printOnly = false,
   onClearPageArtwork,
+  onSetBlank,
   onCopyArtwork,
   onTransferArtwork,
   onClearArtwork,
@@ -80,14 +83,14 @@ export function PageImageContextMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
-  const showPageImages = pageMenu && Boolean(onCopyPage || onExportPage || (onClearPageArtwork && hasArtwork));
+  const showPageActions = pageMenu && Boolean(onCopyPage || onExportPage || onSetBlank || (onClearPageArtwork && hasArtwork));
 
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu) return;
     const bounds = menu.getBoundingClientRect();
     setPosition({ left: Math.max(8, Math.min(target.x, window.innerWidth - bounds.width - 8)), top: Math.max(8, Math.min(target.y, window.innerHeight - bounds.height - 8)) });
-  }, [target.x, target.y, showPageImages, showArtworkGroup, showArtworkHint, hasArtwork, onTogglePrintOnly]);
+  }, [target.x, target.y, showPageActions, showArtworkGroup, showArtworkHint, hasArtwork, onSetBlank, onTogglePrintOnly]);
   useLayoutEffect(() => {
     const focused = document.activeElement;
     previousFocus.current = target.focusReturn ?? (focused instanceof HTMLElement && !focused.closest('[data-page-options-menu]') ? focused : null);
@@ -169,7 +172,7 @@ export function PageImageContextMenu({
         </div>
       </>}
       {showArtworkHint && <p data-artwork-target-hint className="max-w-60 px-3 py-1.5 text-xs leading-4 text-muted-foreground">{t('sidebar.selectArtworkHint')}</p>}
-      {showPageImages && <>
+      {showPageActions && <>
         {(showArtworkGroup || showArtworkHint) && <div className="my-1 h-px bg-border" />}
         {onCopyPage && <button type="button" role="menuitem" data-page-copy disabled={!canCopyPage || copyDisabled}
           className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
@@ -180,6 +183,11 @@ export function PageImageContextMenu({
           className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
           onClick={() => run(() => onClearPageArtwork(target))}>
           <Eraser size={14} aria-hidden="true" />{t('sidebar.clearPageArtwork')}
+        </button>}
+        {onSetBlank && <button type="button" role="menuitem" data-page-set-blank
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
+          onClick={() => run(() => onSetBlank(target))}>
+          <File size={14} aria-hidden="true" />{t('sidebar.setBlank')}
         </button>}
         {onExportPage && <button type="button" role="menuitem" data-page-export disabled={!canCopyPage}
           className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"

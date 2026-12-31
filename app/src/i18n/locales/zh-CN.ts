@@ -389,11 +389,11 @@ export const zhCN = {
     chooseConversation: '选择会话',
     switchConversationDraftConfirm: '切换会话并放弃尚未发送的草稿？',
     loadingConversation: '正在加载会话…',
-    bookConversation: '全书会话',
-    pageConversation: '本页会话',
-    independentPageConversation: '本页独立会话',
-    switchToBookConversation: '切换到全书会话',
-    switchToPageConversation: '打开本页的独立会话',
+    conversationMode: {
+      label: '会话模式', book: '全书', page: '按页', locked: '请先处理下列页面的任务。',
+      busyPages: '有任务的页面', queued: '排队中', working: '处理中', clarification: '待确认',
+      pageStatus: '{{page}} · {{status}}', selectPage: '选择一页以打开它的独立会话。', stopClarification: '结束此任务',
+    },
     backgroundConversations: '另有 {{count}} 个会话在处理',
     pageActivity: {
       responding: 'AI 正在处理本页', queued: '本页配图排队中', planning: '正在准备本页配图',

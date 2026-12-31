@@ -396,11 +396,11 @@ export const enUS = {
     chooseConversation: 'Choose a conversation',
     switchConversationDraftConfirm: 'Switch conversations and discard the unsent draft?',
     loadingConversation: 'Loading conversation…',
-    bookConversation: 'Book chat',
-    pageConversation: 'Page chat',
-    independentPageConversation: 'Independent page conversation',
-    switchToBookConversation: 'Switch to the book conversation',
-    switchToPageConversation: 'Open this page’s independent conversation',
+    conversationMode: {
+      label: 'Conversation mode', book: 'Book', page: 'By page', locked: 'Finish the tasks on the listed pages first.',
+      busyPages: 'Pages with active tasks', queued: 'Queued', working: 'Working', clarification: 'Waiting for an answer',
+      pageStatus: '{{page}} · {{status}}', selectPage: 'Select a page to open its conversation.', stopClarification: 'End this task',
+    },
     backgroundConversations_one: '{{count}} other conversation running',
     backgroundConversations_other: '{{count}} other conversations running',
     pageActivity: {

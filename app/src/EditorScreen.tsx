@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useState, useMemo, useRef, useCallback, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { save } from '@tauri-apps/plugin-dialog';
+import { confirm as confirmDialog, save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { Image as ImageIcon, BookOpen, LayoutTemplate, Type } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
@@ -66,7 +66,7 @@ import { ElectronicPdfExportDialog } from './components/ElectronicPdfExportDialo
 import type { ElectronicPdfExportSecrets } from './utils/electronicPdfSettings';
 import { writeElectronicPdf } from './utils/pdfExportFinalizer';
 import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n';
-import { clearPageArtwork, pageHasArtwork, getFrontMatterPageCount, hasPlannedPages } from './editor/pageCollection';
+import { canSetStoryPageBlank, clearPageArtwork, pageHasArtwork, getFrontMatterPageCount, hasPlannedPages, setStoryPageBlank } from './editor/pageCollection';
 import { planScriptPages } from './editor/scriptPages';
 import { applyScriptStructure, type ScriptPageOperation, type ScriptPageRemoval } from './editor/scriptStructure';
 import { captureUnambiguousArtworkTarget, resolveArtworkTarget, type ArtworkTarget } from './editor/artworkTargets';
@@ -550,13 +550,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     return buildStoryPages(activeProjectState, images, workspaceImageUrl);
   }, [activeProjectState, images, workspaceImageUrl]);
   const getPageMenuInfo = useCallback((index: number): PageImageMenuInfo => {
-    if (!projectState || !activeWorkspaceId || !pageIds[index]) return { hasArtwork: false, canCopyPage: false };
+    if (!projectState || !activeWorkspaceId || !pageIds[index]) return { hasArtwork: false, canCopyPage: false, canSetBlank: false };
     const hasArtwork = pageHasArtwork(projectState, index);
     const artwork = captureUnambiguousArtworkTarget({ workspace_id: activeWorkspaceId, state: projectState },
       pageIds[index], index === selectedIdx ? selectedRegionId ?? undefined : undefined);
     return {
       hasArtwork,
       canCopyPage: hasArtwork || Boolean(storyPages[index]?.textLayers.some(layer => layer.text.trim())),
+      canSetBlank: canSetStoryPageBlank(projectState, index),
       artwork,
     };
   }, [activeWorkspaceId, pageIds, projectState, selectedIdx, selectedRegionId, storyPages]);
@@ -1138,6 +1139,23 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     }
   };
 
+  const handleSetPageBlank = async (target: PageImageMenuTarget) => {
+    const current = getMenuPageTarget(target);
+    if (!current || !canSetStoryPageBlank(current.snapshot.state, current.index)) return;
+    const { snapshot, index, pageId } = current;
+    try {
+      const confirmed = await confirmDialog(t(index === 0 ? 'sidebar.setCoverBlankConfirm' : 'sidebar.setBlankConfirm'), {
+        title: t('sidebar.setBlank'), kind: 'warning', okLabel: t('sidebar.setBlank'), cancelLabel: t('common.cancel'),
+      });
+      if (!confirmed) return;
+      const updated = updateProjectState(setStoryPageBlank(snapshot.state, index),
+        { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
+      if (updated && getSelectedPageId(updated) === pageId) clearCanvasSelection();
+    } catch (error) {
+      alert(localizeAppError(error));
+    }
+  };
+
   const openCanvasArtworkMenu = (event: ReactMouseEvent, region?: CompositionRegion) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1233,6 +1251,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             handlePasteArtwork={handlePasteArtwork}
             handleImportArtwork={handleImportArtwork}
             handleClearPageArtwork={handleClearPageArtwork}
+            handleSetPageBlank={target => { void handleSetPageBlank(target); }}
             onVersionHistory={openVersionHistory}
             isImporting={localImport.busy || isSaving || !isLoaded}
             isCopying={isCopyingArtwork}
@@ -1418,9 +1437,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               isImporting={localImport.busy || isSaving}
               isCopying={isCopyingArtwork}
             />}
-            conversation={projectState && activeWorkspaceId && (
+            conversation={modeControlHost => projectState && activeWorkspaceId && (
               <StudioDock
                 workspaceId={activeWorkspaceId}
+                modeControlHost={modeControlHost}
                 assets={assets}
                 registerConversationFlush={registerConversationFlush}
                 project={projectState}
@@ -1453,6 +1473,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 onClearArtwork={handleClearArtwork}
                 selectPage={setSelectedIdx}
                 selectPageId={selectPageId}
+                onSwitchContentLanguage={setActiveContentLanguage}
                 showPageSelector={!isLeftOpen}
                 onEditCaption={openCaptionEditor}
                 undo={undo}

@@ -635,10 +635,20 @@ fn clear_region_text(script: &str, index: usize, slot: u64) -> String {
 fn blank_page_script(script: &str, index: usize) -> String {
     let tags = story_tags(script);
     let has_title = tags.iter().any(|tag| tag.is_title());
+    let page_tags = tags
+        .iter()
+        .filter(|tag| tag.page_index(has_title) == Some(index));
     let mut cleared = script.to_owned();
+    // A numbered page can be declared entirely by secondary captions.
+    if index > usize::from(has_title) && !page_tags.clone().any(|tag| tag.slot == 1) {
+        if let Some(first) = page_tags.clone().next() {
+            let label = (index - usize::from(has_title)).to_string();
+            cleared = insert_story_block(script, first.start, &label, "");
+        }
+    }
     let mut seen = HashSet::new();
-    for tag in tags {
-        if tag.slot > 1 && tag.page_index(has_title) == Some(index) && seen.insert(tag.slot) {
+    for tag in page_tags {
+        if tag.slot > 1 && seen.insert(tag.slot) {
             cleared = clear_region_text(&cleared, index, tag.slot);
         }
     }
@@ -2721,6 +2731,21 @@ mod tests {
             .iter()
             .all(|region| !original_region_ids.contains(&region.id)));
         assert!(state.validate_page_compositions().is_ok());
+    }
+
+    #[test]
+    fn clearing_secondary_only_captions_keeps_the_numbered_page_tag() {
+        let mut state = book();
+        state.language_mut(None).unwrap().script =
+            "[Cover]\nCover\n[Title]\nTitle\n[1.2]\nAside\n[2]\nNext".into();
+        state
+            .clear_page_content("body", PageClearContent::All)
+            .unwrap();
+        let script = &state.language_mut(None).unwrap().script;
+        assert_eq!(story_region_text(script, 2, 1), Some(""));
+        assert_eq!(story_region_text(script, 2, 2), None);
+        assert_eq!(story_region_text(script, 3, 1), Some("Next"));
+        assert_eq!(state.visible_images[2], "blank://empty-body");
     }
 
     #[test]

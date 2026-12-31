@@ -134,15 +134,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 在右键菜单或 AI 会话里，把插图移到空白页，或指定两个图框交换。配图方向、基准和锁定细节跟图走。配文和框位留在各自页面，两页都能查到历史，交换可一次撤销。
-- 旧配图任务能区分删页、图框移除和布局变更。页面还在时，可点「查看本页」重新选图框。移动或交换前提交的任务不会覆盖新位置上的插图。
-- 柔光晕和渐隐底色随文字框绘制，切换时保持字号、换行和位置。渐隐底色的范围更紧凑，贴近页边时按页面边缘裁切。
+- 从「会话」标题旁切换全书或按页模式。按页时翻页自动打开对应会话，多页可以并行处理。排队、处理或待确认的页码直接显示在侧栏，任务结束即可切回全书。切换保留历史、草稿和候选图。
+- 右键缩略图可将待配图页或已有插图的页面设为空白页。清空内容后保留页码，操作可撤销。
+- Codex 或 Agy 正在处理时，可在输入框选择「追加要求」，让当前请求纳入补充或更正。
+- macOS 支持将语音转为可编辑的会话草稿。Agy 转写不可用时，可由已配置并授权的本机 infer-runtime 接手。
 
 ### What's New
 
-- Move an illustration to a blank page or swap two image frames from the context menu or AI chat. Directions, pinned references, and locked details move with the artwork. Captions and frame positions stay with their pages. Review the operation in either page’s history or undo it in one step.
-- Older illustration tasks distinguish a deleted page, a removed frame, and a changed layout. Choose **View this page** to pick a new frame when the page is still available. A late result from before a move or swap cannot overwrite the artwork in its new position.
-- Keep captions close to the page edge. Switching a halo or soft wash preserves the text position, font size, and line breaks. The wash fades over a smaller area and stops at the page edge.
+- Switch between Book and By page next to the conversation heading. By page follows the selected page and supports several pages at once. The sidebar shows queued or running tasks and pages waiting for an answer. Return to Book once the tasks finish, with history, drafts, and candidates intact.
+- Right-click a thumbnail and choose **Set as blank page** to clear a draft or illustrated page. Its page number stays in place, and you can undo the change.
+- Choose **Add instructions** in the composer to send follow-up details or corrections while Codex or Agy is working.
+- Dictate an editable conversation draft on macOS. If Agy transcription is unavailable, a configured and authorized local infer-runtime can take over.
 
 ### 下载内容 / Downloads
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessagesSquare, MessageSquare, Mic, Palette, Plus, Settings, Sparkles, Square, UsersRound, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, LockKeyhole, MessageSquare, Mic, Palette, Plus, Settings, Sparkles, Square, UsersRound, X } from 'lucide-react';
 import { isTauri } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
@@ -19,6 +20,7 @@ import type { IllustrationNotificationOpen, IllustrationNotificationPreview } fr
 import { StudioCharactersPanel } from './StudioCharactersPanel';
 import { StudioClarification } from './StudioClarification';
 import { StudioComposerMaterials } from './StudioComposerMaterials';
+import { busyStudioPages, type BusyStudioPage, type StudioConversationMode } from './studioConversationMode';
 import { StudioConversationHistory } from './StudioConversationHistory';
 import { StudioElapsedTime } from './StudioElapsedTime';
 import { StudioModelPicker } from './StudioModelPicker';
@@ -51,6 +53,7 @@ type Picker = { mention: StudioTargetMention | null; highlighted: number };
 type PendingReveal = { kind: 'page'; pageId: string; language: string; regionId?: string; jobId?: string; focus?: boolean } | { kind: 'character'; id?: string; candidateId?: string }
   | { kind: 'style'; candidateId: string };
 type StudioSessionProps = StudioDockProps & {
+  modeControlHost?: HTMLElement | null;
   scriptPanel: ReactNode;
   openScriptRequest: number;
   onStageScriptDraft: (script: string) => void;
@@ -62,6 +65,7 @@ type StudioSessionProps = StudioDockProps & {
   onClearArtwork: (target: ArtworkTarget) => void;
   showPageSelector: boolean;
   selectPageId: (pageId: string) => void;
+  onSwitchContentLanguage: (language: string) => void;
   onPageActivityChange: (activity: ReadonlyMap<string, StudioPageActivity>) => void;
   onEditCaption: (pageId: string, regionId: string) => void;
   registerConversationFlush: (workspaceId: string, flush: (mode: 'switch' | 'save-as') => Promise<() => void>) => () => void;
@@ -132,13 +136,16 @@ function StudioSession(props: StudioSessionProps) {
   const [drawer, setDrawer] = useState<Drawer>('history');
   const [manuscriptFocus, setManuscriptFocus] = useState<ManuscriptFocus | null>(null);
   const [attachmentMenu, setAttachmentMenu] = useEditorMenuFlag('studio');
-  const [pageConversations, setPageConversations] = useState(new Map<string, boolean>());
+  const [conversationMode, setConversationMode] = useState<StudioConversationMode>('book');
+  const [visitedPages, setVisitedPages] = useState<ReadonlySet<string>>(() => new Set());
   const [pageChats, setPageChats] = useState(new Map<string, StudioChatSession>());
   const setPageChat = useCallback((pageId: string, session: StudioChatSession) => {
     setPageChats(current => new Map(current).set(pageId, session));
   }, []);
-  const currentEditablePageId = currentPage?.editable ? currentPage.id : undefined;
-  const pageScope = currentEditablePageId && pageConversations.get(currentEditablePageId) ? currentEditablePageId : undefined;
+  const pageMode = conversationMode === 'page';
+  const pageScope = pageMode && currentPage?.editable ? currentPage.id : undefined;
+  if (pageScope && !visitedPages.has(pageScope)) setVisitedPages(new Set(visitedPages).add(pageScope));
+  const noPageChat = pageMode && !pageScope;
   const scopeKey = pageScope ?? '';
   const activeScope = useRef(scopeKey);
   const [conversationDrafts, setConversationDrafts] = useState(new Map<string, ConversationDraft>());
@@ -162,6 +169,13 @@ function StudioSession(props: StudioSessionProps) {
   const closeStudioMenus = useCloseMenuArea('studio');
   const [dismissedClarification, setDismissedClarification] = useState<string | null>(null);
   const [clarificationFocus, setClarificationFocus] = useState<{ id: string; request: number } | null>(null);
+  const [clarificationDrafts, setClarificationDrafts] = useState(new Map<string, string>());
+  const setClarificationAnswer = (id: string, answer: string) => setClarificationDrafts(current => {
+    const next = new Map(current);
+    if (answer) next.set(id, answer);
+    else next.delete(id);
+    return next;
+  });
   const [revealRequest, setRevealRequest] = useState(0);
   const [notificationPreview, setNotificationPreview] = useState<IllustrationNotificationPreview | null>(null);
   const [notificationUnavailable, setNotificationUnavailable] = useState(false);
@@ -181,14 +195,14 @@ function StudioSession(props: StudioSessionProps) {
   const bookSelection = models.agyEnabled && bookDraft?.polishOverride ? bookDraft.polishOverride : models.selection;
   const bookChat = useStudioChat(getProps, bookSelection, props.enabled, queue.enqueue, queueTools, { workspaceId, illustrationRevision });
   const pageChat = pageScope ? pageChats.get(pageScope) : undefined;
-  const loadingPageChat = Boolean(pageScope && !pageChat);
+  const loadingPageChat = pageMode && !pageChat;
   const chat = pageChat ?? bookChat;
   const materials = useStudioMaterials(getProps, scopeKey);
   const source = materials.draft?.text ?? board.source;
   const attachedSource = materials.draft?.attached && source.trim() ? source : undefined;
   const { references, characters } = board;
   const styleTools = useStudioStyleTools(getProps, workspaceId, context.style, panelActive && drawer === 'style');
-  const canPaginate = !pageScope && canPaginateStudio(props.project, context);
+  const canPaginate = !pageMode && canPaginateStudio(props.project, context);
   const { registerStudioTools } = props;
   const { importPaths, importFiles } = materials;
   const modelReady = connected && models.canUse(selection);
@@ -290,11 +304,12 @@ function StudioSession(props: StudioSessionProps) {
   const completedQuotaTurn = lastTurn?.selection && !lastTurn.external && !lastTurn.restored && !chat.phase && lastTurn.status !== 'pending'
       && (lastTurn.selection.provider !== 'agy' || models.agyEnabled)
     ? { id: lastTurn.id, provider: lastTurn.selection.provider ?? 'codex' as const } : undefined;
-  const latestClarification = lastTurn?.status === 'clarify' && !lastTurn.clarificationAnswered
+  const latestClarification = !loadingPageChat && lastTurn?.status === 'clarify' && !lastTurn.clarificationAnswered
     && lastTurn.id === chat.latestClarificationId ? lastTurn : undefined;
   const canAnswerClarification = Boolean(latestClarification && panelActive && props.enabled && chat.conversationReady && !chat.phase && !materials.loading
     && latestClarification.language === context.language);
-  const clarificationVisible = Boolean(canAnswerClarification && latestClarification?.id !== dismissedClarification && !picker && !attachmentMenu);
+  const canShowClarification = canAnswerClarification || (pageMode && panelActive && !chat.phase && Boolean(latestClarification));
+  const clarificationVisible = Boolean(canShowClarification && latestClarification?.id !== dismissedClarification && !picker && !attachmentMenu);
   const clarificationId = `${studioId}-clarification`;
   const currentTurn = chat.phase ? lastTurn : undefined;
   const characterReview = chat.characterDesign.candidates.some(candidate => !candidate.adopting);
@@ -302,6 +317,9 @@ function StudioSession(props: StudioSessionProps) {
   const styleReview = chat.styleDesign.candidates.some(candidate => !candidate.adopting);
   const styleAdopting = chat.styleDesign.candidates.some(candidate => candidate.adopting);
   const backgroundChats = [bookChat, ...pageChats.values()].filter(session => session !== chat && session.phase).length;
+  const busyPages = pageMode ? busyStudioPages(context.pages, pageChats, queue.jobs) : [];
+  const bookModeLocked = busyPages.length > 0;
+  const busyPagesId = `${studioId}-busy-pages`;
   const activity = queueNeedsReview || chat.proposal || characterReview || styleReview || latestClarification ? 'review'
     : queueActive || chat.phase || backgroundChats || characterAdopting || styleAdopting || styleTools.active ? 'working' : 'idle';
   const pageActivity = useMemo(() => {
@@ -523,7 +541,7 @@ function StudioSession(props: StudioSessionProps) {
     };
   }, [picker, panelActive, setPicker]);
 
-  const activeDrawer = drawer;
+  const activeDrawer = pageMode && drawer === 'proposal' ? 'history' : drawer;
   useLayoutEffect(() => {
     const history = historyScroll.current;
     const scroller = drawerBody.current;
@@ -770,6 +788,10 @@ function StudioSession(props: StudioSessionProps) {
       }
       return;
     }
+    if (pageMode && context.selectedPageId !== item.id) {
+      selectPage(item.index);
+      return;
+    }
     handledRedraw.current = openRedrawRequest.id;
     setPolishOverride(null);
     openDrawer('story');
@@ -788,9 +810,13 @@ function StudioSession(props: StudioSessionProps) {
       setTarget({ target: { kind: 'page', id: item.id }, label: describeStudioPage(t, item) });
       textarea.current?.focus({ preventScroll: true });
     } else choosePageBasis(item, pinnedPageId === item.id && pinnedRegionId === region?.id ? baseJob : undefined, region);
-  }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, panelActive, pinnedPageId, pinnedRegionId, selectPage, setPolishOverride, setTarget, t]);
+  }, [baseJob, choosePageBasis, context, getProps, openDrawer, openRedrawRequest, pageMode, panelActive, pinnedPageId, pinnedRegionId, selectPage, setPolishOverride, setTarget, t]);
 
   const focusPrompt = (value: StudioTarget | null, prompt: string, pagination?: SelectedTarget['pagination'], polish = false) => {
+    if (pageMode && (!pageScope || studioTargetPageId(value ?? undefined) !== pageScope)) {
+      setError(t('studio.pageConversationOnly'));
+      return;
+    }
     setPolishOverride(polishDraftSelection(props.polishModel, polish));
     const label = value && targetLabel(value);
     setTarget(value && label ? { target: value, label, pagination } : null);
@@ -1022,6 +1048,7 @@ function StudioSession(props: StudioSessionProps) {
     if (!canAnswerClarification || turn.id !== latestClarification?.id) return;
     void performChat(() => chat.answerClarification(turn, choice,
       (instruction, attachments) => pageFeedbackHint(instruction, undefined, undefined, attachments), () => {
+        setClarificationAnswer(turn.id, '');
         setDismissedClarification(turn.id);
         setClarificationFocus(null);
         if (document.activeElement?.closest('[data-studio-clarification-dialog]')) textarea.current?.focus({ preventScroll: true });
@@ -1045,6 +1072,18 @@ function StudioSession(props: StudioSessionProps) {
     setAttachmentMenu(false);
     setDismissedClarification(null);
     setClarificationFocus(current => ({ id: turn.id, request: (current?.request ?? 0) + 1 }));
+  };
+
+  const openBusyPage = ({ page: item, drawer: section, language: taskLanguage, clarificationId: questionId }: BusyStudioPage) => {
+    props.selectPageId(item.id);
+    if (taskLanguage && taskLanguage !== language && getProjectLanguageTags(project).includes(taskLanguage)) {
+      props.onSwitchContentLanguage(taskLanguage);
+    }
+    openDrawer(section);
+    if (questionId) {
+      setDismissedClarification(null);
+      setClarificationFocus(current => ({ id: questionId, request: (current?.request ?? 0) + 1 }));
+    }
   };
 
   const confirmDraftChange = () => !(message.trim() || target || attachedSource || materials.attachments.length)
@@ -1101,6 +1140,7 @@ function StudioSession(props: StudioSessionProps) {
 
   return (
     <section ref={root} aria-label={t('studio.name')} data-storybook-studio className="studio-dock"
+      data-studio-conversation-mode={conversationMode}
       onPasteCapture={handlePaste}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
       onDrop={event => {
@@ -1112,7 +1152,18 @@ function StudioSession(props: StudioSessionProps) {
         if (files.some(file => /\.(txt|md|docx)$/i.test(file.name))) openDrawer('source');
         void importFiles(files);
       }}>
-      {[...pageConversations.keys()].map(pageId => {
+      {props.modeControlHost && createPortal(
+        <div className="studio-conversation-mode" role="group" aria-label={t('studio.conversationMode.label')}>
+          <button type="button" aria-pressed={!pageMode} aria-disabled={bookModeLocked || undefined}
+            aria-describedby={bookModeLocked ? busyPagesId : undefined}
+            title={bookModeLocked ? t('studio.conversationMode.locked') : undefined}
+            data-studio-mode="book" onClick={() => { if (!bookModeLocked) setConversationMode('book'); }}>
+            {bookModeLocked && <LockKeyhole size={12} aria-hidden="true" />}{t('studio.conversationMode.book')}
+          </button>
+          <button type="button" aria-pressed={pageMode} disabled={!context.pages.some(item => item.editable)}
+            data-studio-mode="page" onClick={() => setConversationMode('page')}>{t('studio.conversationMode.page')}</button>
+        </div>, props.modeControlHost)}
+      {[...visitedPages].map(pageId => {
         const override = conversationDrafts.get(pageId)?.polishOverride;
         const pageSelection = models.agyEnabled && override ? override : models.selection;
         return <StudioPageChat key={pageId} pageId={pageId} workspaceId={workspaceId} illustrationRevision={illustrationRevision}
@@ -1143,6 +1194,14 @@ function StudioSession(props: StudioSessionProps) {
           <MessageSquare size={14} aria-hidden="true" /><span>{t('studio.history')}</span>
         </button>
       </nav>
+
+      {bookModeLocked && <div id={busyPagesId} className="studio-busy-pages" data-studio-busy-pages>
+        <span role="status" className="sr-only">{t('studio.conversationMode.locked')}</span>
+        {busyPages.map(task => <button key={task.page.id} type="button" className="studio-busy-page"
+          data-studio-busy-page={task.page.id} data-status={task.status} onClick={() => openBusyPage(task)}>
+          {t('studio.conversationMode.pageStatus', { page: describeStudioPage(t, task.page), status: t(`studio.conversationMode.${task.status}`) })}
+        </button>)}
+      </div>}
 
       <div className="studio-pane" id={`${studioId}-pane`}>
         {paneHeading && <header className="studio-pane-heading">
@@ -1233,7 +1292,7 @@ function StudioSession(props: StudioSessionProps) {
             open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
             clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
             language={context.language} />}
-          {activeDrawer === 'proposal' && chat.proposal && <StudioPaginationPanel proposal={chat.proposal} stale={proposalStale}
+          {activeDrawer === 'proposal' && !loadingPageChat && chat.proposal && <StudioPaginationPanel proposal={chat.proposal} stale={proposalStale}
             error={chat.proposalError} change={chat.changeProposal}
             confirm={() => { void chat.confirmProposal().then(applied => {
               if (applied) {
@@ -1271,11 +1330,13 @@ function StudioSession(props: StudioSessionProps) {
           }}><X size={14} /></button>
         </div>}
         {materials.loading && <p className="studio-live-status" role="status">{t('studio.importing')}</p>}
-        {backgroundChats > 0 && <p className="studio-background-chats studio-help" role="status">
+        {backgroundChats > 0 && !bookModeLocked && <p className="studio-background-chats studio-help" role="status">
           {t('studio.backgroundConversations', { count: backgroundChats })}
         </p>}
-        {loadingPageChat && <p className="studio-background-chats studio-help" role="status">{t('studio.loadingConversation')}</p>}
-        {props.enabled ? (
+        {loadingPageChat && <p className="studio-background-chats studio-help" role="status">
+          {t(noPageChat ? 'studio.conversationMode.selectPage' : 'studio.loadingConversation')}
+        </p>}
+        {props.enabled && !noPageChat ? (
           <>
             {!modelReady && !providerCatalog.loading && <div className="studio-notice" role="status"><span>{providerCatalog.error
               ? t('studio.modelFailed', { provider: t(`ai.runtimeNames.${provider}`), error: localizeAppError(providerCatalog.error) })
@@ -1324,12 +1385,6 @@ function StudioSession(props: StudioSessionProps) {
                 </span>}
                 {feedback?.maxAttempts !== undefined && <AutoRefinementControl mode="reviewed" limit={feedback.maxAttempts}
                   onLimitChange={maxAttempts => setTarget(current => current?.feedback ? { ...current, feedback: { ...current.feedback, maxAttempts } } : current)} />}
-                {currentEditablePageId && <button type="button" className="studio-scope-switch" role="switch"
-                  data-studio-page-conversation aria-checked={Boolean(pageScope)} aria-label={t('studio.independentPageConversation')}
-                  title={t(pageScope ? 'studio.switchToBookConversation' : 'studio.switchToPageConversation')}
-                  onClick={() => setPageConversations(current => new Map(current).set(currentEditablePageId, !current.get(currentEditablePageId)))}>
-                  <MessagesSquare size={13} aria-hidden="true" />{t(pageScope ? 'studio.pageConversation' : 'studio.bookConversation')}
-                </button>}
               </div>
               {targetWarning && <div className="studio-target-warning" id={`${studioId}-target-warning`} role="status">
                 <p className="studio-error-text">{targetWarning}</p>
@@ -1365,7 +1420,7 @@ function StudioSession(props: StudioSessionProps) {
               </div>}
               {picker && <StudioTargetPicker id={`${studioId}-targets`} options={matches} highlighted={highlighted} select={pickTarget}
                 highlight={index => setPicker(current => current && current.highlighted !== index ? { ...current, highlighted: index } : current)} />}
-              {chat.phase && <div className="studio-composer-status"
+              {!loadingPageChat && chat.phase && <div className="studio-composer-status"
                 data-studio-page-feedback-status={currentTurn?.intent.target?.kind === 'page' ? 'pending' : undefined}
                 data-studio-character-design-phase={chat.phase === 'drawing-character' ? 'drawing' : undefined}
                 data-studio-style-design-phase={chat.phase === 'drawing-style' ? 'drawing' : undefined}>
@@ -1419,7 +1474,7 @@ function StudioSession(props: StudioSessionProps) {
                   </button>}
                   {!loadingPageChat && chat.phase && <button type="button" className={addingInstructions ? 'studio-icon-button' : 'studio-send'}
                     onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>}
-                  {(!chat.phase || addingInstructions) && <button ref={sendButton} type="submit" className="studio-send"
+                  {(!chat.phase || loadingPageChat || addingInstructions) && <button ref={sendButton} type="submit" className="studio-send"
                     data-studio-refinement-submit={!addingInstructions && feedback ? '' : undefined}
                     disabled={addingInstructions ? !canAppend : !canSend} aria-label={sendLabel}
                     aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')} title={shortcutTitle(sendLabel, shortcuts, 'sendMessage')}>
@@ -1429,7 +1484,7 @@ function StudioSession(props: StudioSessionProps) {
               </div>
             </form>
           </>
-        ) : (
+        ) : !props.enabled ? (
           <>
             <StudioComposerMaterials assets={assets} source={sourceChip} attachments={materials.attachments} materials={materials}
               viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
@@ -1437,10 +1492,18 @@ function StudioSession(props: StudioSessionProps) {
               <button type="button" className="studio-button" onClick={() => openDrawer('source', 'manuscript')}><Clipboard size={15} />{t('studio.pasteManuscript')}</button>
             </div>
           </>
-        )}
+        ) : null}
       </div>
       {latestClarification && <StudioClarification key={latestClarification.id} id={clarificationId}
-        turn={latestClarification} targetLabel={targetLabel} visible={clarificationVisible} canRespond={canAnswerClarification}
+        turn={latestClarification} targetLabel={value => !pageScope || studioTargetPageId(value) === pageScope ? targetLabel(value) : undefined}
+        visible={clarificationVisible} canRespond={canAnswerClarification}
+        answer={clarificationDrafts.get(latestClarification.id) ?? ''}
+        onAnswerChange={answer => setClarificationAnswer(latestClarification.id, answer)}
+        onStop={pageScope ? () => {
+          chat.stopClarification(latestClarification.id);
+          setClarificationAnswer(latestClarification.id, '');
+          textarea.current?.focus({ preventScroll: true });
+        } : undefined}
         recovering={needsLatestFeedback(latestClarification)}
         focusRequest={clarificationFocus?.id === latestClarification.id ? clarificationFocus.request : 0}
         choose={choice => chooseClarification(latestClarification, choice)} dismiss={() => {
