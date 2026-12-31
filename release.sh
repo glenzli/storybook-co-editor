@@ -138,6 +138,7 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 - 右键缩略图可将待配图页或已有插图的页面设为空白页。清空内容后保留页码，操作可撤销。
 - Codex 或 Agy 正在处理时，可在输入框选择「追加要求」，让当前请求纳入补充或更正。
 - macOS 支持将语音转为可编辑的会话草稿。Agy 转写不可用时，可由已配置并授权的本机 infer-runtime 接手。
+- 修复最近项目里的旧路径可能阻塞当前绘本保存的问题。
 
 ### What's New
 
@@ -145,6 +146,7 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 - Right-click a thumbnail and choose **Set as blank page** to clear a draft or illustrated page. Its page number stays in place, and you can undo the change.
 - Choose **Add instructions** in the composer to send follow-up details or corrections while Codex or Agy is working.
 - Dictate an editable conversation draft on macOS. If Agy transcription is unavailable, a configured and authorized local infer-runtime can take over.
+- Fixed a save stall caused by checking old paths in the recent projects list.
 
 ### 下载内容 / Downloads
 

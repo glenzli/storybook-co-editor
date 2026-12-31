@@ -79,8 +79,27 @@ fn canonical_recent_path(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn same_project_path(left: &str, right: &str) -> bool {
-    left == right || canonical_recent_path(left) == canonical_recent_path(right)
+fn remember_project(
+    settings_path: &Path,
+    opened_path: &str,
+    name: String,
+    last_opened: i64,
+) -> Result<Vec<RecentProject>, String> {
+    // Only resolve the opened path, before taking the settings lock. Old entries
+    // can point to offline volumes or prompt for macOS file access.
+    let canonical_path = canonical_recent_path(opened_path);
+    update_recent(settings_path, move |projects| {
+        projects.retain(|project| project.path != opened_path && project.path != canonical_path);
+        projects.insert(
+            0,
+            RecentProject {
+                path: canonical_path,
+                name,
+                last_opened,
+            },
+        );
+        projects.truncate(MAX_RECENT_PROJECTS);
+    })
 }
 
 #[tauri::command]
@@ -100,20 +119,13 @@ pub async fn remember_recent_storybook_project(
     if path.trim().is_empty() || path.contains('\0') || name.contains('\0') {
         return Err(WRITE_FAILED.into());
     }
-    let path = canonical_recent_path(&path);
     tokio::task::spawn_blocking(move || {
-        update_recent(&settings_path(&app)?, move |projects| {
-            projects.retain(|project| !same_project_path(&project.path, &path));
-            projects.insert(
-                0,
-                RecentProject {
-                    path,
-                    name,
-                    last_opened: last_opened.unwrap_or_else(|| Utc::now().timestamp_millis()),
-                },
-            );
-            projects.truncate(MAX_RECENT_PROJECTS);
-        })
+        remember_project(
+            &settings_path(&app)?,
+            &path,
+            name,
+            last_opened.unwrap_or_else(|| Utc::now().timestamp_millis()),
+        )
     })
     .await
     .map_err(|_| WRITE_FAILED.to_string())?
@@ -126,7 +138,7 @@ pub async fn forget_recent_storybook_project(
 ) -> Result<Vec<RecentProject>, String> {
     tokio::task::spawn_blocking(move || {
         update_recent(&settings_path(&app)?, |projects| {
-            projects.retain(|project| !same_project_path(&project.path, &path))
+            projects.retain(|project| project.path != path)
         })
     })
     .await
@@ -178,5 +190,37 @@ mod tests {
             Some(&json!("dark"))
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remembers_an_opened_alias_without_resolving_other_recent_paths() {
+        let directory = TaskDirectory::create().unwrap();
+        let settings_path = directory.path().join(SETTINGS_FILE);
+        let book = directory.path().join("book.scproj");
+        let alias = directory.path().join("alias.scproj");
+        fs::write(&book, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&book, &alias).unwrap();
+        let canonical = canonical_recent_path(book.to_str().unwrap());
+        let alias = alias.to_str().unwrap();
+        write_private_json(
+            &settings_path,
+            &json!({
+                "recentProjects": [
+                    {"name": "Old alias", "path": alias, "lastOpened": 1},
+                    {"name": "Other book", "path": "/offline/book.scproj", "lastOpened": 1}
+                ]
+            }),
+        )
+        .unwrap();
+
+        let recent = remember_project(&settings_path, &canonical, "Book".into(), 2).unwrap();
+        assert_eq!(recent[0].path, canonical);
+        assert_eq!(recent[1].path, alias);
+        assert_eq!(recent[2].path, "/offline/book.scproj");
+        let recent = remember_project(&settings_path, alias, "Book reopened".into(), 3).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].path, canonical);
+        assert_eq!(recent[1].path, "/offline/book.scproj");
     }
 }
