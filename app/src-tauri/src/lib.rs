@@ -37,6 +37,7 @@ mod storyboard_restyle;
 mod storybook_editor_bridge;
 mod style_fit;
 mod style_library;
+mod studio_dictation;
 mod system_fonts;
 
 use project_manager::ProjectManager;
@@ -72,6 +73,7 @@ pub fn run() {
             app.manage(illustration_notification::IllustrationNotificationJobs::default());
             app.manage(local_image_import::ArtworkClipboard::default());
             app.manage(storyboard_chat::StoryboardChats::default());
+            app.manage(studio_dictation::StudioDictation::default());
             app.manage(storyboard_jobs::StoryboardJobs::default());
             app.manage(storybook_editor_bridge::EditorBridge::default());
             #[cfg(target_os = "macos")]
@@ -145,6 +147,9 @@ pub fn run() {
             style_fit::style_fit_save_profile,
             storyboard_chat::storyboard_chat,
             storyboard_chat::storyboard_chat_followup,
+            studio_dictation::start_studio_dictation,
+            studio_dictation::stop_studio_dictation,
+            studio_dictation::studio_dictation_audio_played,
             storyboard_chat::close_storyboard_chat,
             storyboard_jobs::storyboard_cancel,
             codex_image_edit::storyboard_illustrate,

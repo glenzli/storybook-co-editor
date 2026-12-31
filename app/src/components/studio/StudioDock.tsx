@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessagesSquare, MessageSquare, Palette, Plus, Settings, Sparkles, Square, UsersRound, X } from 'lucide-react';
+import { ArrowUp, AtSign, BookOpen, Clipboard, FileText, ImageIcon, ImagePlus, MessagesSquare, MessageSquare, Mic, Palette, Plus, Settings, Sparkles, Square, UsersRound, X } from 'lucide-react';
+import { isTauri } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { regionLabel } from '../canvas-tools/compositionGeometry';
 import { localizeAppError } from '../../i18n';
@@ -34,8 +35,10 @@ import { filterStudioTargets, readStudioTargetMention, studioTargetKey, studioTa
 import { illustrationJobForResult, renderedIllustrationAttemptCount, useIllustrationQueue, type IllustrationJob } from './useIllustrationQueue';
 import { studioChatProgressKey, useStudioChat, type StudioIntent, type StudioTurn } from './useStudioChat';
 import { useStudioMaterials } from './useStudioMaterials';
+import { useStudioDictation } from './useStudioDictation';
 import { useStudioStyleTools } from './useStudioStyleTools';
 import { useKeyboardShortcuts } from '../shortcuts/KeyboardShortcutProvider';
+import { isMacOSDesktop } from '../titlebar/platform';
 import './studio.css';
 
 type Drawer = 'history' | 'script' | 'source' | 'style' | 'characters' | 'story' | 'proposal';
@@ -245,6 +248,24 @@ function StudioSession(props: StudioSessionProps) {
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
   const lastTurn = chat.turns[chat.turns.length - 1];
   const addingInstructions = Boolean(chat.phase && lastTurn && !lastTurn.external && !loadingPageChat);
+  const conversationId = loadingPageChat ? undefined : chat.archive?.summary?.id;
+  const voiceAvailable = isTauri() && isMacOSDesktop();
+  const voiceScope = voiceAvailable && panelActive && props.enabled && selection.model && !loadingPageChat
+    ? JSON.stringify([scopeKey, conversationId, provider, selection.model]) : null;
+  const dictation = useStudioDictation(voiceScope, selection, text => {
+    const input = textarea.current;
+    if (!input) return;
+    const previous = input.value;
+    const separator = previous && !/\s$/.test(previous) ? '\n' : '';
+    const next = previous + separator + text;
+    composerSources.current.set(scopeKey, updateStudioComposerSource(readComposerSource(), next));
+    pendingCaret.current = next.length;
+    setMessage(next);
+    input.focus({ preventScroll: true });
+  }, error => setError(localizeAppError(error)));
+  const dictationLabel = t(dictation.state ? 'studio.dictation.stop' : 'studio.dictation.start');
+  const dictationSource = dictation.state?.source === 'inferRuntime' ? t('studio.dictation.localRuntime')
+    : t(`ai.runtimeNames.${dictation.state?.source ?? provider}`);
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
   const composerLabel = t(addingInstructions ? 'studio.appendInstructions'
     : feedback?.maxAttempts !== undefined ? 'studio.continuous.composerLabel' : 'studio.composerLabel');
@@ -260,9 +281,10 @@ function StudioSession(props: StudioSessionProps) {
         : target?.pagination === 'revise' && !revision ? t('studio.paginationProposalUnavailable')
           : target?.pagination === 'new' && !attachedSource ? t('studio.paginationNeedsManuscript')
             : message.length > composerLimit ? t('studio.feedbackTooLong', { limit: composerLimit }) : '';
-  const canSend = panelActive && ready && !chat.phase && !materials.loading && !picker && !targetWarning
+  const canSend = panelActive && ready && !chat.phase && !dictation.state && !materials.loading && !picker && !targetWarning
     && Boolean(message.trim() || attachedSource || materials.attachments.length || target);
-  const canAppend = addingInstructions && panelActive && props.enabled && !picker && !chat.submittingFollowup && Boolean(message.trim());
+  const canAppend = addingInstructions && panelActive && props.enabled && !dictation.state && !picker
+    && !chat.submittingFollowup && message.length <= composerLimit && Boolean(message.trim());
   const queueActive = queue.jobs.some(job => job.status === 'drawing' || job.status === 'applying');
   const queueNeedsReview = queue.jobs.some(job => job.status === 'review' && !job.stale);
   const completedQuotaTurn = lastTurn?.selection && !lastTurn.external && !lastTurn.restored && !chat.phase && lastTurn.status !== 'pending'
@@ -1029,7 +1051,6 @@ function StudioSession(props: StudioSessionProps) {
     || window.confirm(t('studio.switchConversationDraftConfirm'));
 
   const displayedConversations = useRef(new Map<string, string>());
-  const conversationId = loadingPageChat ? undefined : chat.archive?.summary?.id;
   useLayoutEffect(() => {
     const id = conversationId;
     const previous = displayedConversations.current.get(scopeKey);
@@ -1267,7 +1288,13 @@ function StudioSession(props: StudioSessionProps) {
               open={openResult} latestClarificationId={latestClarification?.id} clarificationOpen={clarificationVisible}
               clarificationId={clarificationId} canAnswerClarification={canAnswerClarification} reopenClarification={reopenClarification}
               language={context.language} />}
-            <form className="studio-composer" onSubmit={submit}>
+            <form className="studio-composer" onSubmit={submit} onKeyDown={event => {
+              if (event.key !== 'Escape' || !dictation.state || isCompositionShortcutEvent(event.nativeEvent)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              dictation.cancel();
+              textarea.current?.focus({ preventScroll: true });
+            }}>
               <StudioComposerMaterials assets={assets} source={sourceChip} attachments={materials.attachments} materials={materials}
                 viewManuscript={() => openDrawer('source', 'manuscript')} detachManuscript={() => materials.detachSource()} />
               <div className="studio-composer-target" data-studio-feedback-target={feedback ? '' : undefined}>
@@ -1326,6 +1353,16 @@ function StudioSession(props: StudioSessionProps) {
                     targetWarning ? `${studioId}-target-warning` : ''].filter(Boolean).join(' ') || undefined}
                   aria-keyshortcuts={shortcutAria(shortcuts, 'focusConversation')} maxLength={composerLimit} placeholder={composerPlaceholder} />
               </div>
+              {dictation.state && <div className="studio-dictation-status" data-studio-dictation-status={dictation.state.phase}>
+                <div>
+                  <span className="studio-live-status" role="status">{t(`studio.dictation.${dictation.state.phase}`, { source: dictationSource })}</span>
+                  {dictation.state.preview && <p>{dictation.state.preview}</p>}
+                </div>
+                <button type="button" className="studio-icon-button" aria-label={t('studio.dictation.cancel')}
+                  title={t('studio.dictation.cancel')} onClick={() => { dictation.cancel(); textarea.current?.focus({ preventScroll: true }); }}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>}
               {picker && <StudioTargetPicker id={`${studioId}-targets`} options={matches} highlighted={highlighted} select={pickTarget}
                 highlight={index => setPicker(current => current && current.highlighted !== index ? { ...current, highlighted: index } : current)} />}
               {chat.phase && <div className="studio-composer-status"
@@ -1368,6 +1405,18 @@ function StudioSession(props: StudioSessionProps) {
                 <StudioModelPicker models={models} selection={selection} panelActive={panelActive} completedTurn={completedQuotaTurn}
                   onSelectionChange={() => setPolishOverride(null)} onOpen={() => { setPicker(null); setAttachmentMenu(false); }} />
                 <div className="studio-composer-controls">
+                  {voiceAvailable && <button type="button" className="studio-icon-button studio-dictation-button"
+                    data-studio-dictation data-recording={dictation.state?.phase === 'listening'}
+                    disabled={!voiceScope || (dictation.state !== null && dictation.state.phase !== 'listening')}
+                    aria-label={dictationLabel} title={dictationLabel} onClick={() => {
+                      if (dictation.state) { dictation.stop(); return; }
+                      closeStudioMenus();
+                      setError('');
+                      void dictation.start();
+                    }}>
+                    {dictation.state?.phase === 'listening' ? <Square size={12} fill="currentColor" aria-hidden="true" />
+                      : <Mic size={17} aria-hidden="true" />}
+                  </button>}
                   {!loadingPageChat && chat.phase && <button type="button" className={addingInstructions ? 'studio-icon-button' : 'studio-send'}
                     onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>}
                   {(!chat.phase || addingInstructions) && <button ref={sendButton} type="submit" className="studio-send"

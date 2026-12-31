@@ -234,6 +234,28 @@
 .studio-composer-context, .studio-composer-status { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .studio-composer-context { grid-column: 1; grid-row: 1; }
 .studio-composer-controls { grid-column: 3; grid-row: 1; display: flex; gap: 4px; align-items: center; }
+.studio-dictation-button[data-recording="true"] {
+  background: var(--studio-blue-soft);
+  color: var(--studio-blue-text);
+}
+.studio-dictation-status {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 4px 4px;
+}
+.studio-dictation-status > div { min-width: 0; }
+.studio-dictation-status p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin: 2px 0 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.studio-dictation-status .studio-icon-button { flex: none; }
 .studio-composer-status { padding: 0 4px 4px; }
 .studio-composer-status .studio-live-status { min-width: 0; overflow-wrap: anywhere; }
 .studio-composer-status .studio-spinner { flex: none; }
