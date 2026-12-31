@@ -1,4 +1,5 @@
 use crate::agy_chat::AgySession;
+use crate::chat_followups::{followup_input, ChatFollowups};
 use crate::codex_app_server::{
     open_storyboard_codex, tool_text, validate_model_choice, ChatTokenUsage, CodexSession,
     DynamicTurnOutcome, RegisteredToolCall, RegisteredToolHandler, StoryboardCodex,
@@ -45,7 +46,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use tauri::{AppHandle, Manager};
 use tokio::sync::oneshot;
@@ -476,6 +477,7 @@ impl NativeChatSession {
         effort: Option<&str>,
         input: Vec<Value>,
         handler: &mut impl RegisteredToolHandler,
+        followups: &ChatFollowups,
     ) -> Result<DynamicTurnOutcome, String> {
         match &mut self.transport {
             NativeChatTransport::Codex {
@@ -485,7 +487,15 @@ impl NativeChatSession {
             } => {
                 codex
                     .session
-                    .run_dynamic_turn(thread_id, model, effort, input, tool_names, handler)
+                    .run_dynamic_turn(
+                        thread_id,
+                        model,
+                        effort,
+                        input,
+                        tool_names,
+                        handler,
+                        Some(followups),
+                    )
                     .await
             }
             NativeChatTransport::Agy(agy) => agy.run_dynamic_turn(input, handler).await,
@@ -532,6 +542,7 @@ struct ChatThread {
     active_turn: Option<Uuid>,
     sessions: NativeChatSessions,
     closed: Option<oneshot::Sender<()>>,
+    followups: Option<(String, Arc<ChatFollowups>)>,
 }
 
 impl ChatThread {
@@ -553,6 +564,7 @@ impl ChatThread {
             active_turn: None,
             sessions: NativeChatSessions::default(),
             closed: None,
+            followups: None,
         })
     }
 }
@@ -722,6 +734,25 @@ impl StoryboardChats {
         Ok(())
     }
 
+    fn append_followup(
+        &self,
+        workspace_id: &str,
+        request_id: &str,
+        message: String,
+    ) -> Result<(), String> {
+        let conversations = self.0.lock().map_err(|_| "CODEX_REQUEST_FAILED")?;
+        if conversations.workspace_id != workspace_id {
+            return Err("STORYBOARD_FOLLOWUP_NOT_ACTIVE".into());
+        }
+        let inbox = conversations
+            .threads
+            .iter()
+            .filter_map(|thread| thread.followups.as_ref())
+            .find_map(|(active, inbox)| (active == request_id).then_some(inbox))
+            .ok_or("STORYBOARD_FOLLOWUP_NOT_ACTIVE")?;
+        inbox.append(message)
+    }
+
     #[cfg(test)]
     fn begin<'a>(
         &'a self,
@@ -787,6 +818,36 @@ impl StoryboardChats {
 }
 
 impl ChatTurn<'_> {
+    fn register_followups(
+        &self,
+        request_id: &str,
+        initial: &str,
+    ) -> Result<Arc<ChatFollowups>, String> {
+        let mut conversations = self.chats.0.lock().map_err(|_| "CODEX_REQUEST_FAILED")?;
+        if conversations.workspace_id != self.workspace_id {
+            return Err("PROJECT_CHANGED".into());
+        }
+        if conversations
+            .threads
+            .iter()
+            .filter_map(|thread| thread.followups.as_ref())
+            .any(|(active, _)| active == request_id)
+        {
+            return Err("STORYBOARD_REQUEST_INVALID".into());
+        }
+        let thread = conversations
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == self.thread_id && thread.active_turn == Some(self.turn_id))
+            .ok_or("STORYBOARD_THREAD_EXPIRED")?;
+        let inbox = Arc::new(ChatFollowups::new(
+            MAX_CHAT_MESSAGE_UNITS.saturating_sub(initial.encode_utf16().count()),
+            !initial.is_empty(),
+        ));
+        thread.followups = Some((request_id.to_owned(), inbox.clone()));
+        Ok(inbox)
+    }
+
     #[cfg(test)]
     fn record(
         &self,
@@ -908,6 +969,7 @@ impl Drop for ChatTurn<'_> {
             }
             thread.active_turn = None;
             thread.closed = None;
+            thread.followups = None;
             threads.push_back(thread);
             // Only finished conversations use idle cache slots. A slow turn keeps its session.
             let mut idle = threads
@@ -936,6 +998,24 @@ pub fn close_storyboard_chat(
     }
     app.state::<StoryboardChats>()
         .close(&workspace_id, &thread_id)
+}
+
+#[tauri::command]
+pub fn storyboard_chat_followup(
+    app: AppHandle,
+    workspace_id: String,
+    request_id: String,
+    message: String,
+) -> Result<(), String> {
+    if !valid_id(&request_id, 128)
+        || message.trim().is_empty()
+        || !valid_direction(&message, MAX_CHAT_MESSAGE_UNITS)
+    {
+        return Err("STORYBOARD_REQUEST_INVALID".into());
+    }
+    require_workspace(&app.state::<ProjectManager>(), &workspace_id)?;
+    app.state::<StoryboardChats>()
+        .append_followup(&workspace_id, &request_id, message)
 }
 
 #[derive(Default, Deserialize)]
@@ -3675,6 +3755,12 @@ impl RegisteredToolHandler for EditorToolTurn<'_> {
     {
         Box::pin(self.call_tool(call))
     }
+
+    fn user_followup(&mut self) {
+        self.staged = None;
+        self.resolved = None;
+        self.question_requested = false;
+    }
 }
 
 fn finish_editor_tool_turn(
@@ -4172,6 +4258,7 @@ async fn run_chat(
     feedback: Option<Value>,
     previous_execution: Option<&Value>,
     page_scope: Option<&str>,
+    followups: &ChatFollowups,
 ) -> Result<(ChatReply, NativeChatSession, Option<ChatTokenUsage>), String> {
     let previous = previous.filter(|session| session.reusable(provider, model, effort));
     // A native provider session only knows the exchanges that occurred before
@@ -4224,13 +4311,18 @@ async fn run_chat(
     let mut usage = ChatTokenUsage::zero();
     let narrative = loop {
         let outcome = session
-            .run_dynamic_turn(model, effort, input, &mut editor)
+            .run_dynamic_turn(model, effort, input, &mut editor, followups)
             .await?;
         usage.accumulate(outcome.usage);
-        if let Some(continuation) = editor.take_image_continuation()? {
-            input = continuation;
-        } else {
+        let continuation = editor.take_image_continuation()?;
+        let additions = followups.take_pending(continuation.is_none())?;
+        if continuation.is_none() && additions.is_empty() {
             break outcome.text;
+        }
+        input = continuation.unwrap_or_default();
+        if !additions.is_empty() {
+            editor.user_followup();
+            input.push(followup_input(&additions));
         }
     };
     let result = editor.finish(narrative)?;
@@ -4475,6 +4567,7 @@ pub async fn storyboard_chat(
     let mut history = chats.begin_for_provider(&workspace_id, thread_id, provider, |id| {
         load_native_history_suffix(&app, &workspace_id, id, MAX_HISTORY, MAX_HISTORY_BYTES)
     })?;
+    let followups = history.register_followups(&request_id, &message)?;
     let receipt =
         execution_receipt.filter(|receipt| valid_execution_receipt(receipt, &history.thread_id));
     let previous = history.session.take();
@@ -4511,6 +4604,7 @@ pub async fn storyboard_chat(
             feedback,
             receipt.as_ref(),
             page_scope.as_deref(),
+            &followups,
         ),
     );
     let (result, session, usage) = tokio::select! {
@@ -4525,7 +4619,7 @@ pub async fn storyboard_chat(
         verify_style_sources(&result, &workspace, &revision, &language)?;
     }
     history.record_completed(
-        message,
+        followups.complete_message(message)?,
         &result,
         &revision,
         &attachments,

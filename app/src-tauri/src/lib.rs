@@ -1,6 +1,7 @@
 mod agy_chat;
 mod ai_runtime;
 mod app_instance;
+mod chat_followups;
 mod codex_app_server;
 mod codex_binary;
 mod codex_image_edit;
@@ -143,6 +144,7 @@ pub fn run() {
             style_fit::style_fit_continue,
             style_fit::style_fit_save_profile,
             storyboard_chat::storyboard_chat,
+            storyboard_chat::storyboard_chat_followup,
             storyboard_chat::close_storyboard_chat,
             storyboard_jobs::storyboard_cancel,
             codex_image_edit::storyboard_illustrate,

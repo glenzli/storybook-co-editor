@@ -135,6 +135,49 @@ function questionHandle(overrides: Partial<StudioTurn> = {}): StudioTurn {
 
 beforeEach(() => { transport.invoke.mockReset(); transport.sampleBackdrop.mockReset(); });
 
+describe('In-flight chat instructions', () => {
+  it.for(['codex', 'agy'] as const)('appends to the active %s request and passes the updated exact direction to drawing', async provider => {
+    const { chat, pageId, chooseModel, enqueue } = setup();
+    if (provider === 'agy') chooseModel({ provider: 'agy', model: 'gemini-fixture' });
+    let finish!: (reply: unknown) => void;
+    transport.invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(null);
+    const pending = chat.send({ message: 'Draw a lantern.', illustrationUserInput: { explicitUserInstructions: 'Draw a lantern.' } });
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledOnce());
+    const wire = transport.invoke.mock.calls[0][1];
+    await expect(chat.appendFollowup('Keep the sky blue.')).resolves.toBe(true);
+    expect(transport.invoke.mock.calls[1]).toEqual(['storyboard_chat_followup', {
+      workspaceId: wire.workspaceId, requestId: wire.requestId, message: 'Keep the sky blue.',
+    }]);
+    finish({ ...response, actions: [{ type: 'illustrate', pageId, instructions: 'A lantern under a blue sky.' }] });
+    await pending;
+    expect(transport.invoke.mock.calls.filter(([command]) => command === 'storyboard_chat')).toHaveLength(1);
+    expect(enqueue.mock.calls[0][0][0]).toMatchObject({ explicitUserInstructions: 'Draw a lantern.\n\nKeep the sky blue.' });
+  });
+
+  it.for([false, true])('keeps a late addition on the same page and honors stop (%s)', async stop => {
+    const { chat, pageId, otherPageId, choosePage } = setup();
+    let finish!: (reply: unknown) => void;
+    transport.invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce('STORYBOARD_FOLLOWUP_NOT_ACTIVE')
+      .mockResolvedValueOnce({ ...response, reply: 'Noted.' });
+    const pending = chat.send({ message: 'Adjust the picture.' });
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledOnce());
+    await expect(chat.appendFollowup('Keep the hand position.')).resolves.toBe(true);
+    choosePage(otherPageId);
+    if (stop) chat.stop();
+    finish({ ...response, reply: 'Updated.' });
+    await pending;
+    if (stop) {
+      expect(transport.invoke.mock.calls.map(([name]) => name)).toEqual(['storyboard_chat', 'storyboard_chat_followup', 'storyboard_cancel']);
+      return;
+    }
+    await vi.waitFor(() => expect(transport.invoke).toHaveBeenCalledTimes(3));
+    expect(transport.invoke.mock.calls[2]).toEqual(['storyboard_chat', expect.objectContaining({
+      message: 'Keep the hand position.', threadId: response.threadId, context: expect.objectContaining({ selectedPageId: pageId }),
+    })]);
+  });
+});
+
 describe('Persistent Studio conversation entry points', () => {
   function mockArchive() {
     type Stored = { summary: { id: string; title: string; createdAt: number; updatedAt: number; turnCount: number; pageId?: string };

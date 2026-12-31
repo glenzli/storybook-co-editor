@@ -233,10 +233,11 @@
 }
 .studio-composer-context, .studio-composer-status { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .studio-composer-context { grid-column: 1; grid-row: 1; }
-.studio-composer-footer > .studio-send { grid-column: 3; grid-row: 1; }
+.studio-composer-controls { grid-column: 3; grid-row: 1; display: flex; gap: 4px; align-items: center; }
 .studio-composer-status { padding: 0 4px 4px; }
 .studio-composer-status .studio-live-status { min-width: 0; overflow-wrap: anywhere; }
 .studio-composer-status .studio-spinner { flex: none; }
+.studio-followup-status { flex: none; color: var(--studio-muted); font-size: 11px; }
 .studio-elapsed { color: var(--studio-muted); white-space: nowrap; font-size: 11px; font-variant-numeric: tabular-nums; }
 .studio-turn-action { display: inline-flex; align-items: center; justify-self: start; gap: 4px; color: var(--studio-blue-text); text-align: start; font-size: 12px; }
 .studio-turn-action:hover { text-decoration: underline; }

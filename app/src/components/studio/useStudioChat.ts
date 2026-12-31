@@ -165,6 +165,24 @@ interface ActiveStudioRequest {
   formatting?: AbortController;
   artworkTransfer?: AbortController;
   pageBasis?: { pageId: string; project: ProjectInfo; regionIds?: string[] };
+  followups?: {
+    intent: StudioIntent;
+    included: string[];
+    queued: string[];
+    submitting?: Promise<boolean>;
+  };
+}
+
+function withFollowups(intent: StudioIntent, additions: readonly string[]): StudioIntent {
+  if (!additions.length) return intent;
+  const join = (initial?: string) => [initial, ...additions].filter(Boolean).join('\n\n');
+  const previousInput = intent.illustrationUserInput;
+  const latest = additions.join('\n\n');
+  const illustrationUserInput = previousInput?.explicitUserClarification
+    ? { ...previousInput, explicitUserClarification: boundedExplicitUserInstructions(join(previousInput.explicitUserClarification)) ?? latest }
+    : { explicitUserInstructions: boundedExplicitUserInstructions(join(previousInput?.explicitUserInstructions)) ?? latest };
+  return { ...intent, message: join(intent.message), illustrationUserInput,
+    ...(intent.userLabel !== undefined && { userLabel: join(intent.userLabel) }) };
 }
 
 interface PendingClarification {
@@ -210,6 +228,8 @@ export function useStudioChat(
   const archiveState = useSyncExternalStore(archive?.subscribe ?? noArchiveSubscription,
     archive?.getSnapshot ?? noArchive, archive?.getSnapshot ?? noArchive);
   const [phase, setPhase] = useState<StudioChatPhase>(null);
+  const [followupStatus, setFollowupStatus] = useState<'accepted' | 'queued' | null>(null);
+  const [submittingFollowup, setSubmittingFollowup] = useState(false);
   const [proposal, setProposal] = useState<StudioPaginationProposal | null>(null);
   const liveProposal = useRef<StudioPaginationProposal | null>(null);
   const assignProposal = useCallback((value: StudioPaginationProposal | null) => {
@@ -228,6 +248,42 @@ export function useStudioChat(
     replaceTurns(liveTurns.current.map(turn => turn.id === id ? { ...turn, ...updates } : turn));
     persistLatest.current();
   }, [replaceTurns]);
+
+  const appendFollowup = useCallback(async (input: string) => {
+    const request = active.current;
+    const followups = request?.followups;
+    const turn = liveTurns.current.find(candidate => candidate.id === request?.id);
+    if (!request || !followups || !turn?.workspaceId || followups.submitting || request.finished
+      || getProps().getProjectSnapshot()?.workspace_id !== turn.workspaceId) return false;
+    const message = input.trim();
+    if (!message) return false;
+    const intent = withFollowups(followups.intent, [...followups.included, ...followups.queued, message]);
+    if (!boundedExplicitUserInstructions(intent.message)) throw new Error('STORYBOARD_FOLLOWUP_TOO_LONG');
+    const submit = async () => {
+      let appended = false;
+      if (request.sent && !followups.queued.length) {
+        try {
+          await invoke('storyboard_chat_followup', { workspaceId: turn.workspaceId, requestId: request.id, message });
+          appended = true;
+        } catch (error) {
+          if (String(error instanceof Error ? error.message : error) !== 'STORYBOARD_FOLLOWUP_NOT_ACTIVE') throw error;
+        }
+      }
+      if (active.current !== request) return false;
+      (appended ? followups.included : followups.queued).push(message);
+      updateTurn(request.id, { intent });
+      setFollowupStatus(appended && turn.selection?.provider !== 'agy' ? 'accepted' : 'queued');
+      return true;
+    };
+    setSubmittingFollowup(true);
+    followups.submitting = submit();
+    try {
+      return await followups.submitting;
+    } finally {
+      followups.submitting = undefined;
+      if (active.current === request) setSubmittingFollowup(false);
+    }
+  }, [getProps, updateTurn]);
 
   const recordDecision = useCallback((id: string, decision: 'adopted' | 'discarded') => {
     const previous = previousExecution.current;
@@ -284,6 +340,8 @@ export function useStudioChat(
     const request = stopRequest();
     if (!request) return;
     setPhase(null);
+    setSubmittingFollowup(false);
+    setFollowupStatus(null);
     const currentThread = thread.current;
     const snapshot = getProps().getProjectSnapshot();
     if (!request.external && currentThread && snapshot?.workspace_id === currentThread.workspaceId && request.dispatched) {
@@ -900,7 +958,8 @@ export function useStudioChat(
       ...(input.proposal && { proposal: structuredClone(input.proposal) }) };
     const threadId = archive?.getSnapshot().summary?.id ?? (thread.current?.workspaceId === context.workspaceId ? thread.current.id : undefined);
     if (archive && (!threadId || thread.current?.id !== threadId || context.workspaceId !== archive.workspaceId)) return;
-    const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false, illustrationUserInput,
+    const followups: NonNullable<ActiveStudioRequest['followups']> = { intent, included: [], queued: [] };
+    const request: ActiveStudioRequest = { id: crypto.randomUUID(), sent: false, illustrationUserInput, followups,
       ...(pageScope && { pageBasis: { pageId: pageScope, project } }) };
     const preflightPage = pageScope ?? (!intent.proposal && !continuation
       ? (intent.target ? studioTargetPageId(intent.target) : selectedPageId) : undefined);
@@ -909,6 +968,7 @@ export function useStudioChat(
     let nativeThreadId = threadId;
     let sentContext = context;
     let sentProject = project;
+    let completed = false;
     active.current = request;
     pendingClarification.current = null;
     if (continuation) updateTurn(continuation.turn.id, { clarificationAnswered: true, error: undefined });
@@ -923,6 +983,7 @@ export function useStudioChat(
     replaceTurns([...liveTurns.current, startedTurn]);
     persistLatest.current();
     setPhase('responding');
+    setFollowupStatus(null);
 
     try {
       onStarted?.();
@@ -936,7 +997,7 @@ export function useStudioChat(
         model: chosen.model,
         effort: chosen.effort,
         ...(chosen.provider === 'agy' && { provider: 'agy' }),
-        message: intent.message,
+        message: withFollowups(intent, followups.included).message,
         context: { ...sentContext, pendingCandidates: getPendingCandidates(), ...(intent.proposal && { draftStoryboard: intent.proposal }) },
         executionReceipt: executionReceipt(threadId),
         source: intent.source,
@@ -967,6 +1028,7 @@ export function useStudioChat(
           requireCurrentChatContext(getProps(), sentContext, 'STALE_PROJECT_STATE');
           if (!currentCandidate()) throw new Error(t('studio.feedbackCandidateUnavailable'));
           if (sentContext.lastModified !== context.lastModified) updateTurn(request.id, { requestRevision: sentContext.lastModified });
+          followups.included.push(...followups.queued.splice(0));
           request.dispatched = true;
           request.sent = true;
           releasedThread.current = null;
@@ -991,6 +1053,10 @@ export function useStudioChat(
       }
       if (active.current !== request) return;
       request.sent = false;
+      await followups.submitting?.catch(() => false);
+      if (active.current !== request) return;
+      const finalIntent = withFollowups(intent, followups.included);
+      request.illustrationUserInput = finalIntent.illustrationUserInput;
       if (isProjectRecord(rawResult) && typeof rawResult.threadId === 'string' && rawResult.threadId.trim()
           && getProps().getProjectSnapshot()?.workspace_id === context.workspaceId) {
         if (archive && rawResult.threadId !== threadId) throw new Error('STORYBOARD_CONVERSATION_INVALID');
@@ -1006,13 +1072,14 @@ export function useStudioChat(
       if (archive && result.threadId !== threadId) throw new Error('STORYBOARD_CONVERSATION_INVALID');
       thread.current = { workspaceId: context.workspaceId, id: result.threadId };
 
-      const executed = await executeResult(result, sentContext, sentProject, intent, imageSelection, request, currentCandidate);
+      const executed = await executeResult(result, sentContext, sentProject, finalIntent, imageSelection, request, currentCandidate);
       if (!executed || active.current !== request) return;
       if (executed.status === 'clarify') {
-        pendingClarification.current = { turn: { ...startedTurn, requestRevision: sentContext.lastModified, ...executed.updates, usage },
+        pendingClarification.current = { turn: { ...startedTurn, intent: finalIntent, requestRevision: sentContext.lastModified, ...executed.updates, usage },
           threadId: result.threadId, context: sentContext, project: sentProject };
       }
       recordExecution(request, result.threadId, sentContext, executed);
+      completed = true;
       persistLatest.current();
       return { destination: executed.destination, revealTarget: executed.revealTarget };
     } catch (error) {
@@ -1035,12 +1102,26 @@ export function useStudioChat(
     } finally {
       if (active.current === request) {
         request.finished = true;
+        await followups.submitting?.catch(() => false);
         persistLatest.current();
         if (archive) await archive.flush();
       }
       if (active.current === request) {
         active.current = null;
         setPhase(null);
+        setSubmittingFollowup(false);
+        setFollowupStatus(null);
+        if (completed && followups.queued.length) {
+          const message = followups.queued.join('\n\n');
+          const nextIntent: StudioIntent = { message, target: intent.target, restyleDraft: intent.restyleDraft,
+            illustrationUserInput: { explicitUserInstructions: message } };
+          // A request that arrives after the model result belongs to the same
+          // conversation, starting from the editor state after its current work.
+          queueMicrotask(() => {
+            if (thread.current?.id !== nativeThreadId || thread.current?.workspaceId !== context.workspaceId) return;
+            void send(nextIntent, startedTurn, () => updateTurn(request.id, { intent: withFollowups(intent, followups.included) }));
+          });
+        }
       }
     }
   }, [archive, enabled, executeResult, executionReceipt, getPendingCandidates, getProps, pageScope, queueTools, recordExecution, replaceTurns, selection, t, updateTurn]);
@@ -1217,7 +1298,8 @@ export function useStudioChat(
   };
 
   return {
-    turns, phase, proposal, proposalError, send: sendNormal, executeExternal, getPendingCandidates, stop, newConversation, dismissProposal, confirmProposal, characterDesign, styleDesign,
+    turns, phase, proposal, proposalError, send: sendNormal, appendFollowup, followupStatus, submittingFollowup,
+    executeExternal, getPendingCandidates, stop, newConversation, dismissProposal, confirmProposal, characterDesign, styleDesign,
     archive: archiveState, conversationReady: !archive || archive.canChat, openConversation, retryArchive, prepareWorkspaceChange,
     latestClarificationId: turns[turns.length - 1]?.status === 'clarify' && !turns[turns.length - 1].external
       && !turns[turns.length - 1].clarificationAnswered && !turns[turns.length - 1].archiveInterrupted

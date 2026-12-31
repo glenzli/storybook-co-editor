@@ -243,11 +243,15 @@ function StudioSession(props: StudioSessionProps) {
     && feedback.version !== feedbackVersion(pinnedPage, project.visible_images[pinnedPage.index], pinnedRegion || undefined, feedbackBaseline));
   const revision = target?.pagination === 'revise' ? chat.proposal : null;
   const proposalStale = Boolean(chat.proposal && !sameStudioRevision(chat.proposal.context, context));
+  const lastTurn = chat.turns[chat.turns.length - 1];
+  const addingInstructions = Boolean(chat.phase && lastTurn && !lastTurn.external && !loadingPageChat);
   const composerLimit = feedback ? MAX_PAGE_REFINEMENT_FEEDBACK_LENGTH : COMPOSER_LIMIT;
-  const composerLabel = t(feedback?.maxAttempts !== undefined ? 'studio.continuous.composerLabel' : 'studio.composerLabel');
-  const composerPlaceholder = t(feedback?.maxAttempts !== undefined ? 'studio.continuous.composerHint'
+  const composerLabel = t(addingInstructions ? 'studio.appendInstructions'
+    : feedback?.maxAttempts !== undefined ? 'studio.continuous.composerLabel' : 'studio.composerLabel');
+  const composerPlaceholder = t(addingInstructions ? 'studio.appendInstructionsPlaceholder'
+    : feedback?.maxAttempts !== undefined ? 'studio.continuous.composerHint'
     : feedback ? 'studio.refinePagePrompt' : revision ? 'studio.reviseProposal' : 'studio.emptyPrompt');
-  const sendLabel = t('studio.send');
+  const sendLabel = t(addingInstructions ? 'studio.appendInstructions' : 'studio.send');
   const targetWarning = pageScope && target && studioTargetPageId(target.target) !== pageScope ? t('studio.pageConversationOnly')
     : target && !liveTargetLabel ? t('studio.targetUnavailable')
     : feedback && feedback.language !== context.language ? t('studio.feedbackLanguageChanged', { language: feedback.language })
@@ -258,9 +262,9 @@ function StudioSession(props: StudioSessionProps) {
             : message.length > composerLimit ? t('studio.feedbackTooLong', { limit: composerLimit }) : '';
   const canSend = panelActive && ready && !chat.phase && !materials.loading && !picker && !targetWarning
     && Boolean(message.trim() || attachedSource || materials.attachments.length || target);
+  const canAppend = addingInstructions && panelActive && props.enabled && !picker && !chat.submittingFollowup && Boolean(message.trim());
   const queueActive = queue.jobs.some(job => job.status === 'drawing' || job.status === 'applying');
   const queueNeedsReview = queue.jobs.some(job => job.status === 'review' && !job.stale);
-  const lastTurn = chat.turns[chat.turns.length - 1];
   const completedQuotaTurn = lastTurn?.selection && !lastTurn.external && !lastTurn.restored && !chat.phase && lastTurn.status !== 'pending'
       && (lastTurn.selection.provider !== 'agy' || models.agyEnabled)
     ? { id: lastTurn.id, provider: lastTurn.selection.provider ?? 'codex' as const } : undefined;
@@ -867,6 +871,17 @@ function StudioSession(props: StudioSessionProps) {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (chat.phase) {
+      if (!canAppend) return;
+      setError('');
+      void chat.appendFollowup(message).then(accepted => {
+        if (!accepted) return;
+        updateDraft(draft => draft.message === message ? { ...draft, message: '' } : draft);
+      }).catch(error => {
+        if (activeScope.current === scopeKey) setError(localizeAppError(error));
+      });
+      return;
+    }
     if (!canSend) return;
     const instruction = message.trim();
     const attachments = materials.attachments.length ? [...materials.attachments] : undefined;
@@ -1319,6 +1334,9 @@ function StudioSession(props: StudioSessionProps) {
                 data-studio-style-design-phase={chat.phase === 'drawing-style' ? 'drawing' : undefined}>
                 <span className="studio-live-status" role="status"><span className="studio-spinner" aria-hidden="true" />
                   {t(studioChatProgressKey(chat.phase), { name: currentTurn?.characterDesign?.name ?? '', provider: currentTurn?.selection?.provider === 'agy' ? currentTurn.modelLabel || currentTurn.selection.model : t('studio.codex') })}</span>
+                {chat.followupStatus && <span className="studio-followup-status" role="status">
+                  {t(chat.followupStatus === 'accepted' ? 'studio.followupAccepted' : 'studio.followupQueued')}
+                </span>}
                 {currentTurn && <StudioElapsedTime key={currentTurn.id} startedAt={currentTurn.startedAt} />}
               </div>}
               <div className="studio-composer-footer">
@@ -1349,12 +1367,16 @@ function StudioSession(props: StudioSessionProps) {
                 </div>
                 <StudioModelPicker models={models} selection={selection} panelActive={panelActive} completedTurn={completedQuotaTurn}
                   onSelectionChange={() => setPolishOverride(null)} onOpen={() => { setPicker(null); setAttachmentMenu(false); }} />
-                {!loadingPageChat && chat.phase ? <button type="button" className="studio-send" onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>
-                  : <button ref={sendButton} type="submit" className="studio-send"
-                    data-studio-refinement-submit={feedback ? '' : undefined} disabled={!canSend} aria-label={sendLabel}
+                <div className="studio-composer-controls">
+                  {!loadingPageChat && chat.phase && <button type="button" className={addingInstructions ? 'studio-icon-button' : 'studio-send'}
+                    onClick={chat.stop} aria-label={t('studio.stop')} title={t('studio.stop')}><Square size={12} fill="currentColor" /></button>}
+                  {(!chat.phase || addingInstructions) && <button ref={sendButton} type="submit" className="studio-send"
+                    data-studio-refinement-submit={!addingInstructions && feedback ? '' : undefined}
+                    disabled={addingInstructions ? !canAppend : !canSend} aria-label={sendLabel}
                     aria-keyshortcuts={shortcutAria(shortcuts, 'sendMessage')} title={shortcutTitle(sendLabel, shortcuts, 'sendMessage')}>
                     <ArrowUp size={19} aria-hidden="true" />
                   </button>}
+                </div>
               </div>
             </form>
           </>

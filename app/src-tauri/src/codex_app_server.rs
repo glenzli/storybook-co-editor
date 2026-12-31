@@ -1,3 +1,4 @@
+use crate::chat_followups::{followup_input, ChatFollowups};
 use crate::codex_binary::codex_candidates;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -53,6 +54,7 @@ pub(crate) struct CodexSession {
     child: Child,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<ChildStdout>,
+    read_buffer: Vec<u8>,
     message_limit: u64,
     structured_visual_input: bool,
     next_dynamic_request_id: i64,
@@ -240,7 +242,7 @@ impl CodexSession {
 
     pub(crate) async fn next_message(&mut self) -> Result<Value, String> {
         let limit = notification_message_limit(self.message_limit, self.structured_visual_input);
-        read_protocol_message(&mut self.stdout, limit).await
+        read_protocol_message(&mut self.stdout, limit, &mut self.read_buffer).await
     }
 
     pub(crate) async fn response(&mut self, id: i64) -> Result<Value, String> {
@@ -382,21 +384,24 @@ fn notification_message_limit(base: u64, structured_visual_input: bool) -> u64 {
 async fn read_protocol_message(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: u64,
+    buffer: &mut Vec<u8>,
 ) -> Result<Value, String> {
     loop {
-        let mut line = Vec::new();
-        let size = (&mut *reader)
-            .take(limit + 1)
-            .read_until(b'\n', &mut line)
+        // Steering can wake the turn while stdout is midway through a line.
+        let remaining = (limit + 1).saturating_sub(buffer.len() as u64);
+        (&mut *reader)
+            .take(remaining)
+            .read_until(b'\n', buffer)
             .await
             .map_err(|error| {
                 log::warn!("Codex App Server message read failed ({:?})", error.kind());
                 "CODEX_PROTOCOL_ERROR|READ_FAILED"
             })?;
-        if size == 0 {
+        let line = std::mem::take(buffer);
+        if line.is_empty() {
             return Err("CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF".into());
         }
-        if size as u64 > limit {
+        if line.len() as u64 > limit {
             log::warn!("Codex App Server message exceeds the configured {limit}-byte limit");
             return Err("CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED".into());
         }
@@ -430,6 +435,8 @@ pub(crate) trait RegisteredToolHandler: Send {
         &mut self,
         call: RegisteredToolCall,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>>;
+
+    fn user_followup(&mut self) {}
 }
 
 pub(crate) fn tool_text(value: &Value) -> Value {
@@ -521,6 +528,14 @@ fn match_dynamic_turn(active: &mut Option<String>, id: &str) -> Result<(), Strin
     Ok(())
 }
 
+struct PendingSteer {
+    id: i64,
+    message: String,
+    text: Value,
+    accepted: bool,
+    landed: bool,
+}
+
 impl CodexSession {
     /// Start a tool-enabled conversation turn. The JSON-RPC request ID is
     /// monotonically allocated within this process; no outputSchema is sent.
@@ -532,13 +547,10 @@ impl CodexSession {
         input: Vec<Value>,
         tool_names: &HashSet<String>,
         handler: &mut impl RegisteredToolHandler,
+        followups: Option<&ChatFollowups>,
     ) -> Result<DynamicTurnOutcome, String> {
         self.structured_visual_input = false;
-        let request_id = self.next_dynamic_request_id;
-        self.next_dynamic_request_id = self
-            .next_dynamic_request_id
-            .checked_add(1)
-            .ok_or("CODEX_PROTOCOL_ERROR")?;
+        let request_id = self.dynamic_request_id()?;
         let mut params = json!({"threadId":thread_id,"model":model,"input":input});
         if let Some(effort) = effort {
             params["effort"] = json!(effort);
@@ -549,19 +561,42 @@ impl CodexSession {
         let mut active_turn = None;
         let mut acknowledged = false;
         let mut completed = false;
+        let mut steer: Option<PendingSteer> = None;
+        let mut steer_this_turn = true;
         let mut call_ids = HashMap::<String, String>::new();
         let mut request_ids = HashSet::new();
         let mut tool_items = HashMap::<String, String>::new();
         let mut final_text = None;
         let mut partial_text = None;
+        let mut user_items = HashSet::new();
         let baseline = self
             .dynamic_usage_baseline
             .take()
             .filter(|(thread, _)| thread == thread_id)
             .map(|(_, usage)| usage);
         let mut usage = CodexTurnUsage::new(baseline);
-        while !acknowledged || !completed {
-            let message = self.next_message().await?;
+        while !acknowledged || !completed || steer.as_ref().is_some_and(|request| !request.accepted)
+        {
+            let message = match (followups, active_turn.as_deref()) {
+                (Some(inbox), Some(expected))
+                    if acknowledged && !completed && steer_this_turn && steer.is_none() =>
+                {
+                    tokio::select! {
+                        biased;
+                        result = self.next_message() => result?,
+                        followup = inbox.next() => {
+                            let followup = followup?;
+                            let id = self.dynamic_request_id()?;
+                            let input = followup_input(std::slice::from_ref(&followup));
+                            steer = Some(PendingSteer { id, message: followup, text: input["text"].clone(), accepted: false, landed: false });
+                            self.send(json!({"jsonrpc":"2.0", "id":id, "method":"turn/steer",
+                                "params":{"threadId":thread_id, "expectedTurnId":expected, "input":[input]}})).await?;
+                            continue;
+                        }
+                    }
+                }
+                _ => self.next_message().await?,
+            };
             let method = message["method"].as_str();
             if let (Some(method), Some(id)) = (method, message.get("id")) {
                 if method != "item/tool/call" {
@@ -618,6 +653,30 @@ impl CodexSession {
                     .await?;
                 if let Some(error) = fatal {
                     return Err(error);
+                }
+                continue;
+            }
+
+            if steer
+                .as_ref()
+                .is_some_and(|request| message["id"].as_i64() == Some(request.id))
+            {
+                let request = steer.as_mut().ok_or("CODEX_PROTOCOL_ERROR")?;
+                if message.get("error").is_some() && !request.landed {
+                    followups
+                        .ok_or("CODEX_PROTOCOL_ERROR")?
+                        .put_back(std::mem::take(&mut request.message))?;
+                    steer_this_turn = false;
+                    steer = None;
+                } else if message.pointer("/result/turnId").and_then(Value::as_str)
+                    == active_turn.as_deref()
+                {
+                    request.accepted = true;
+                    if request.landed {
+                        steer = None;
+                    }
+                } else {
+                    return Err("CODEX_PROTOCOL_ERROR".into());
                 }
                 continue;
             }
@@ -699,7 +758,30 @@ impl CodexSession {
                         .pointer("/params/item")
                         .ok_or("CODEX_PROTOCOL_ERROR")?;
                     match item["type"].as_str() {
-                        Some("userMessage" | "reasoning" | "plan") => (),
+                        Some("userMessage") => {
+                            if let Some(request) = steer.as_mut().filter(|request| !request.landed)
+                            {
+                                if item["id"]
+                                    .as_str()
+                                    .is_some_and(|id| user_items.insert(id.to_owned()))
+                                    && item["content"].as_array().is_some_and(|items| {
+                                        items.iter().any(|content| {
+                                            content["type"] == "text"
+                                                && content["text"] == request.text
+                                        })
+                                    })
+                                {
+                                    request.landed = true;
+                                    handler.user_followup();
+                                    final_text = None;
+                                    partial_text = None;
+                                    if request.accepted {
+                                        steer = None;
+                                    }
+                                }
+                            }
+                        }
+                        Some("reasoning" | "plan") => (),
                         Some("contextCompaction") => {
                             usage.uncertain = true;
                             usage.latest = None;
@@ -758,11 +840,24 @@ impl CodexSession {
         }
         let (turn_usage, next_baseline) = usage.completed();
         self.dynamic_usage_baseline = next_baseline.map(|total| (thread_id.to_owned(), total));
+        if let Some(request) = steer {
+            // An acknowledged steer can still arrive at the completion boundary
+            // without a user message being inserted into this turn.
+            followups
+                .ok_or("CODEX_PROTOCOL_ERROR")?
+                .put_back(request.message)?;
+        }
         self.last_dynamic_turn_id = active_turn;
         Ok(DynamicTurnOutcome {
             text: final_text.or(partial_text),
             usage: turn_usage,
         })
+    }
+
+    fn dynamic_request_id(&mut self) -> Result<i64, String> {
+        let id = self.next_dynamic_request_id;
+        self.next_dynamic_request_id = id.checked_add(1).ok_or("CODEX_PROTOCOL_ERROR")?;
+        Ok(id)
     }
 }
 
@@ -874,6 +969,7 @@ pub(crate) fn spawn_session(
         child,
         stdin,
         stdout: BufReader::new(stdout),
+        read_buffer: Vec::new(),
         message_limit,
         structured_visual_input: false,
         next_dynamic_request_id: 100,
@@ -1217,13 +1313,18 @@ mod tests {
         let mut encoded = serde_json::to_vec(&event).unwrap();
         encoded.push(b'\n');
         assert!(encoded.len() as u64 > MAX_TEXT_MESSAGE_BYTES);
-        let prior_error = read_protocol_message(&mut Cursor::new(&encoded), MAX_TEXT_MESSAGE_BYTES)
-            .await
-            .unwrap_err();
+        let prior_error = read_protocol_message(
+            &mut Cursor::new(&encoded),
+            MAX_TEXT_MESSAGE_BYTES,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(prior_error, "CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED");
-        let actual = read_protocol_message(&mut Cursor::new(&encoded), visual_limit)
-            .await
-            .unwrap();
+        let actual =
+            read_protocol_message(&mut Cursor::new(&encoded), visual_limit, &mut Vec::new())
+                .await
+                .unwrap();
         assert_eq!(actual["params"]["item"]["type"], "userMessage");
         let url = actual["params"]["item"]["content"][0]["url"]
             .as_str()
@@ -1247,7 +1348,7 @@ mod tests {
     #[tokio::test]
     async fn protocol_reads_distinguish_visual_cap_eof_and_invalid_json() {
         let mut oversized = BufReader::new(tokio::io::repeat(b'A'));
-        let error = read_protocol_message(&mut oversized, MAX_MESSAGE_BYTES)
+        let error = read_protocol_message(&mut oversized, MAX_MESSAGE_BYTES, &mut Vec::new())
             .await
             .unwrap_err();
         assert_eq!(error, "CODEX_PROTOCOL_ERROR|READ_LIMIT_EXCEEDED");
@@ -1256,10 +1357,90 @@ mod tests {
             (&b"{\"id\":"[..], "CODEX_PROTOCOL_ERROR|UNEXPECTED_EOF"),
             (&b"{\"id\":\n"[..], "CODEX_PROTOCOL_ERROR|INVALID_JSON"),
         ] {
-            let error = read_protocol_message(&mut Cursor::new(line), MAX_TEXT_MESSAGE_BYTES)
-                .await
-                .unwrap_err();
+            let error = read_protocol_message(
+                &mut Cursor::new(line),
+                MAX_TEXT_MESSAGE_BYTES,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_steering_survives_partial_stdout_and_requeues_a_late_message() {
+        const FIXTURE: &str = r#"
+import json,sys
+mode=sys.argv[1]
+def send(**value): print(json.dumps(value),flush=True)
+def item(method,**value): send(method=method,params={'threadId':'fixture','turnId':'active','item':value})
+start=json.loads(sys.stdin.readline())
+assert start['method']=='turn/start'
+send(id=start['id'],result={'turn':{'id':'active'}})
+sys.stdout.write('{"method":"item/completed",'); sys.stdout.flush()
+steer=json.loads(sys.stdin.readline())
+assert steer['method']=='turn/steer' and steer['params']['expectedTurnId']=='active'
+assert steer['params']['threadId']=='fixture'
+input=steer['params']['input']
+assert json.loads(input[0]['text'])['additionalUserInstructions']==['Add rain.']
+print('"params":{"threadId":"fixture","turnId":"active","item":{"id":"old","type":"agentMessage","text":"Earlier."}}}',flush=True)
+if mode=='landed':
+ item('item/started',id='steered',type='userMessage',content=input)
+ send(id=steer['id'],result={'turnId':'active'})
+ item('item/completed',id='steered',type='userMessage',content=input)
+ item('item/completed',id='answer',type='agentMessage',text='Added rain.')
+elif mode=='rejected':
+ send(id=steer['id'],error={'code':-32601,'message':'Unsupported method'})
+send(method='turn/completed',params={'threadId':'fixture','turn':{'id':'active','status':'completed'}})
+if mode=='late': send(id=steer['id'],result={'turnId':'active'})
+"#;
+        #[derive(Default)]
+        struct Handler(u32);
+        impl RegisteredToolHandler for Handler {
+            fn call(
+                &mut self,
+                _: RegisteredToolCall,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+                Box::pin(async { panic!("no tool calls expected") })
+            }
+            fn user_followup(&mut self) {
+                self.0 += 1;
+            }
+        }
+
+        let directory = TaskDirectory::create().unwrap();
+        for mode in ["landed", "rejected", "late"] {
+            let mut command = Command::new("python3");
+            command.args(["-u", "-c", FIXTURE, mode]);
+            let mut session =
+                spawn_session(command, directory.path(), MAX_TEXT_MESSAGE_BYTES).unwrap();
+            let followups = ChatFollowups::new(256, true);
+            followups.append("Add rain.".into()).unwrap();
+            let mut handler = Handler::default();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.run_dynamic_turn(
+                    "fixture",
+                    "fixture-model",
+                    None,
+                    vec![json!({"type":"text","text":"Draw the street."})],
+                    &HashSet::new(),
+                    &mut handler,
+                    Some(&followups),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if mode == "landed" {
+                assert_eq!(handler.0, 1);
+                assert_eq!(outcome.text.as_deref(), Some("Added rain."));
+                assert!(followups.take_pending(true).unwrap().is_empty());
+            } else {
+                assert_eq!(handler.0, 0);
+                assert_eq!(followups.take_pending(true).unwrap(), ["Add rain."]);
+            }
         }
     }
 
@@ -1623,8 +1804,8 @@ send(method="turn/completed", params={"threadId":"fixture-thread","turn":{"id":"
             .await
             .unwrap();
         let mut handler = Handler;
-        let first = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Read get_editor_context and reply with its marker only.","text_elements":[]})], &names, &mut handler).await.unwrap();
-        let second = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Reply with the word continued.","text_elements":[]})], &names, &mut handler).await.unwrap();
+        let first = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Read get_editor_context and reply with its marker only.","text_elements":[]})], &names, &mut handler, None).await.unwrap();
+        let second = codex.session.run_dynamic_turn(&thread, "gpt-6.2-sol", Some("low"), vec![json!({"type":"text","text":"Reply with the word continued.","text_elements":[]})], &names, &mut handler, None).await.unwrap();
         let first_total = first
             .usage
             .and_then(|usage| usage.total_tokens)
@@ -1742,6 +1923,7 @@ for index in range(1 if mode=="blocked" else 2):
                     vec![json!({"type":"text","text":"First request","text_elements":[]})],
                     &names,
                     &mut handler,
+                    None,
                 )
                 .await;
             if mode == "blocked" {
@@ -1755,7 +1937,7 @@ for index in range(1 if mode=="blocked" else 2):
                     vec![
                         json!({"type":"text","text":"Continue with requested page image","text_elements":[]}),
                         json!({"type":"image","url":"data:image/png;base64,Zml4dHVyZQ=="})
-                    ],&names,&mut handler).await.unwrap();
+                    ],&names,&mut handler,None).await.unwrap();
                 assert_eq!(second.text.as_deref(), Some("plain answer 1"));
                 let second_usage = second.usage.unwrap();
                 assert_eq!(second_usage.input_tokens, Some(90));
