@@ -35,9 +35,9 @@ mod storyboard_page_feedback;
 mod storyboard_prompt;
 mod storyboard_restyle;
 mod storybook_editor_bridge;
+mod studio_dictation;
 mod style_fit;
 mod style_library;
-mod studio_dictation;
 mod system_fonts;
 
 use project_manager::ProjectManager;

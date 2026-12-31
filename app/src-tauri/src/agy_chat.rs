@@ -1,8 +1,8 @@
 //! Scoped Antigravity ACP client. The CLI's per-session MCP server is a private
 //! bridge to the already active native editor turn, with no workspace file API.
 use crate::codex_app_server::{
-    fatal_editor_error, registered_tool_rejection, response_json_text, token_count,
-    ChatTokenUsage, DynamicTurnOutcome, RegisteredToolCall, RegisteredToolHandler,
+    fatal_editor_error, registered_tool_rejection, response_json_text, token_count, ChatTokenUsage,
+    DynamicTurnOutcome, RegisteredToolCall, RegisteredToolHandler,
 };
 use crate::mcp_server::ScopedMcpHost;
 use crate::storyboard_jobs::TaskDirectory;
@@ -1014,9 +1014,7 @@ impl AgySession {
         if !self.tool_names.is_empty() {
             return Err(TOOL_BLOCKED.into());
         }
-        let outcome = self
-            .run_turn(input, &mut NoTools, max_bytes)
-            .await?;
+        let outcome = self.run_turn(input, &mut NoTools, max_bytes).await?;
         outcome.text.ok_or_else(|| "CODEX_INVALID_RESPONSE".into())
     }
 
@@ -1306,13 +1304,16 @@ pub(crate) async fn transcribe_audio(model: &str, wav: &[u8]) -> Result<String, 
         if !agy.accepts_audio {
             return Err(UNAVAILABLE);
         }
-        let response = agy.run_untooled_turn(
-            vec![
-                json!({"type":"text","text":PROMPT}),
-                json!({"type":"audio","mimeType":"audio/wav","data":STANDARD.encode(wav)}),
-            ],
-            MAX_NARRATIVE_BYTES,
-        ).await.map_err(|_| UNAVAILABLE)?;
+        let response = agy
+            .run_untooled_turn(
+                vec![
+                    json!({"type":"text","text":PROMPT}),
+                    json!({"type":"audio","mimeType":"audio/wav","data":STANDARD.encode(wav)}),
+                ],
+                MAX_NARRATIVE_BYTES,
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         serde_json::from_str::<Transcription>(response_json_text(&response))
             .map(|output| output.text)
             .map_err(|_| UNAVAILABLE)
