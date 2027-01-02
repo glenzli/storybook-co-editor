@@ -244,6 +244,10 @@ pub struct PageDecoration {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stroke_variation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub brush_texture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2611,7 +2615,14 @@ mod tests {
         composition.decorations = serde_json::from_value(json!([{
             "id":"decoration-one", "shape":"rays", "rotation":30.5,
             "rect":{"x":0.4,"y":0.3,"width":0.2,"height":0.18},
-            "source":"painted.png", "original_source":"first.png", "color":"#263078", "stroke_width":4
+            "source":"painted.png", "original_source":"first.png", "color":"#263078", "stroke_width":4,
+            "brush_texture":true
+        }, {
+            "id":"decoration-variation", "shape":"rays", "stroke_variation":true,
+            "rect":{"x":0.1,"y":0.4,"width":0.2,"height":0.18}
+        }, {
+            "id":"decoration-plain", "shape":"line",
+            "rect":{"x":0.1,"y":0.1,"width":0.2,"height":0.18}
         }])).unwrap();
         state.apply_page_composition("body", composition).unwrap();
         state.validate_page_compositions().unwrap();
@@ -2624,6 +2635,10 @@ mod tests {
             restored.page_compositions["body"].decorations[0].shape,
             Some(DecorationShape::Rays)
         ));
+        let layers = &restored.page_compositions["body"].decorations;
+        assert!(!layers[0].stroke_variation && layers[0].brush_texture);
+        assert!(layers[1].stroke_variation && !layers[1].brush_texture);
+        assert!(!layers[2].stroke_variation && !layers[2].brush_texture);
         assert_eq!(restored.visible_images, state.visible_images);
     }
 

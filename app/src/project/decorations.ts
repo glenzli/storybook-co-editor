@@ -46,7 +46,8 @@ export function decorationAssetSources(composition: PageComposition): string[] {
 
 const rectRevision = ({ x, y, width, height }: RegionRect) => [x, y, width, height];
 const layerRevision = (layer: PageDecoration) => [layer.id, rectRevision(layer.rect), layer.rotation ?? 0, layer.shape,
-  layer.source, layer.original_source, layer.color, layer.stroke_width, layer.opacity ?? 1, Boolean(layer.hidden), Boolean(layer.replaces_page)];
+  layer.source, layer.original_source, layer.color, layer.stroke_width, Boolean(layer.stroke_variation), Boolean(layer.brush_texture),
+  layer.opacity ?? 1, Boolean(layer.hidden), Boolean(layer.replaces_page)];
 
 /** Text, language, page numbers and other pages are outside the Paint edit. */
 export function pagePaintRevision(state: ProjectState, composition: PageComposition): string {

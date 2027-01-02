@@ -1,5 +1,6 @@
 import type { PageDecoration } from '../project/model';
 import { normalizeTextRotation } from '../project/pageComposition';
+import { decorationBrushSource } from './brush';
 import { DECORATION_PATHS } from './presets';
 
 function loadDecorationImage(source: string, signal?: AbortSignal): Promise<HTMLImageElement> {
@@ -20,17 +21,21 @@ export async function drawDecorations(ctx: CanvasRenderingContext2D, decorations
   signal?: AbortSignal) {
   for (const layer of decorations) {
     signal?.throwIfAborted();
-    const image = layer.source ? await loadDecorationImage(layer.source, signal) : undefined;
     const rect = layer.rect;
     const w = rect.width * width;
     const h = rect.height * height;
+    const brush = !layer.source && (layer.stroke_variation || layer.brush_texture) ? layer.shape : undefined;
+    const source = layer.source || (brush ? decorationBrushSource(brush, layer, w, h) : undefined);
+    const image = source ? await loadDecorationImage(source, signal) : undefined;
     ctx.save();
     try {
       ctx.globalAlpha = layer.opacity ?? 1;
       ctx.translate(rect.x * width + w / 2, rect.y * height + h / 2);
       const rotation = normalizeTextRotation(layer.rotation);
       if (rotation) ctx.rotate(rotation * Math.PI / 180);
-      if (image) {
+      if (image && brush) {
+        ctx.drawImage(image, -w / 2, -h / 2, w, h);
+      } else if (image) {
         const scale = Math.min(w / image.naturalWidth, h / image.naturalHeight);
         const width = scale * image.naturalWidth;
         const height = scale * image.naturalHeight;

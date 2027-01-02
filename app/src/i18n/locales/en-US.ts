@@ -1172,6 +1172,8 @@ export const enUS = {
     speech_bubble: 'Speech bubble', thought_bubble: 'Thought bubble', shout_bubble: 'Shout bubble', whisper_bubble: 'Whisper bubble', music_note: 'Music notes',
     forward: 'Bring forward', backward: 'Send backward', hideLayer: 'Hide layer', showLayer: 'Show layer', remove: 'Delete decoration',
     restoreVector: 'Restore vector', restoreArtwork: 'Restore original', opacity: 'Opacity', color: 'Color', lineWidth: 'Stroke width',
+    strokeVariation: 'Natural stroke', strokeVariationHint: 'Simulate pressure changes, tapered ends, and slight wobble.',
+    brushTexture: 'Dry-brush texture', brushTextureHint: 'Add fine grain and flecks of exposed paper inside the stroke.',
     sources: 'Decoration sources', generate: 'Generate with AI', prompt: 'Describe a standalone transparent decoration', generatePreview: 'Generate preview',
     paintSelection: 'Edit decoration in Paint', paintPage: 'Edit page artwork in Paint',
     paintStatus: { preparing: 'Preparing artwork', waiting: 'Waiting for Paint', editing: 'Editing in Paint', ready: 'Returned from Paint' },

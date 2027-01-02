@@ -5,6 +5,7 @@ import { isUnmodifiedDeleteKey } from '../editor/keyboardShortcuts';
 import { visiblePageDecorations } from '../project/decorations';
 import type { PageDecoration, RegionRect } from '../project/model';
 import { normalizeTextRotation } from '../project/pageComposition';
+import { decorationBrushSource } from '../decorations/brush';
 import { DECORATION_PATHS } from '../decorations/presets';
 import { dragRegionRect, dragRegionRotation, rectStyle, resizeRotatedRegion, rotationHandlePoint, sameRegionRect,
   snapRegionToGuides, type RegionHandle } from './canvas-tools/compositionGeometry';
@@ -12,6 +13,8 @@ import { dragRegionRect, dragRegionRotation, rectStyle, resizeRotatedRegion, rot
 export function DecorationAppearance({ layer }: { layer: PageDecoration }) {
   if (layer.source) return <img src={layer.source} alt="" draggable={false} className="block size-full object-contain" />;
   if (!layer.shape) return null;
+  if (layer.stroke_variation || layer.brush_texture) return <img src={decorationBrushSource(layer.shape, layer)} alt="" draggable={false}
+    className="block size-full object-fill" />;
   return <svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
     <path d={DECORATION_PATHS[layer.shape]} fill="none" stroke={layer.color ?? '#252525'}
       strokeLinecap="round" strokeLinejoin="round" strokeWidth={layer.stroke_width ?? 5} />

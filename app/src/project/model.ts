@@ -138,6 +138,8 @@ export interface PageDecoration {
   original_source?: string;
   color?: string;
   stroke_width?: number;
+  stroke_variation?: boolean;
+  brush_texture?: boolean;
   opacity?: number;
   hidden?: boolean;
   replaces_page?: boolean;

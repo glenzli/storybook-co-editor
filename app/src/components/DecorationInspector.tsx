@@ -139,6 +139,17 @@ export function DecorationInspector({ pageId, layers, selected, onSelect, onClea
         </label>
         <SliderControl label={t('decoration.lineWidth')} value={selected.stroke_width ?? 5} min={0.5} max={24} defaultValue={5} step={0.5}
           onChange={stroke_width => onChange(selected, { stroke_width })} />
+        <div className="col-span-2 flex flex-wrap gap-x-4 gap-y-1.5">
+          {([
+            ['stroke_variation', 'decoration.strokeVariation', 'decoration.strokeVariationHint'],
+            ['brush_texture', 'decoration.brushTexture', 'decoration.brushTextureHint'],
+          ] as const).map(([field, label, hint]) => <label key={field} className="flex items-center gap-1.5 text-muted-foreground">
+            <input type="checkbox" className="size-3.5 shrink-0 accent-primary" checked={Boolean(selected[field])}
+              aria-label={t(label)} title={t(hint)}
+              onChange={event => onChange(selected, { [field]: event.currentTarget.checked || undefined })} />
+            {t(label)}
+          </label>)}
+        </div>
       </div>}
       {!selected.replaces_page && <>
         <SliderControl label={t('decoration.opacity')} value={(selected.opacity ?? 1) * 100} min={0} max={100} defaultValue={100} unit="%"

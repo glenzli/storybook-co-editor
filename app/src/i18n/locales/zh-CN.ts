@@ -1154,6 +1154,8 @@ export const zhCN = {
     speech_bubble: '对白泡泡', thought_bubble: '思考泡泡', shout_bubble: '喊叫泡泡', whisper_bubble: '悄声泡泡', music_note: '音符',
     forward: '移到上一层', backward: '移到下一层', hideLayer: '隐藏图层', showLayer: '显示图层', remove: '删除装饰',
     restoreVector: '恢复矢量', restoreArtwork: '恢复原图', opacity: '不透明度', color: '颜色', lineWidth: '线宽',
+    strokeVariation: '线条起伏', strokeVariationHint: '模拟运笔时的粗细变化、收尖和轻微摆动。',
+    brushTexture: '干笔纹理', brushTextureHint: '在笔画内部增加细颗粒和透底的纸纹。',
     sources: '装饰素材', generate: 'AI 生成', prompt: '描述独立的透明装饰', generatePreview: '生成预览',
     paintSelection: '装饰送去 Paint', paintPage: '整页画面送去 Paint',
     paintStatus: { preparing: '正在准备画面', waiting: '等待 Paint 打开', editing: '在 Paint 编辑中', ready: '收到 Paint 回传' },
