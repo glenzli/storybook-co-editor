@@ -9,7 +9,7 @@ pages/
   0002.webp
 ```
 
-The current format supports `20260908.02` and `20261222.01`. The exporter uses `20261222.01` when a non-copyright page has more than two text layers or any layer has a clipping rectangle in any edition. Other books continue to use `20260908.02`. Format versions use `YYYYMMDD.NN`; `NN` starts at `01` for each date. An emitted version is never reassigned to a different schema. Readers accept explicitly supported versions instead of inferring compatibility from date order.
+The exporter uses `20270101.01` when at least one language edition includes a text image overlay. Layouts with more than two story text layers or region clipping use `20261222.01` if they need no overlay. Other books use `20260908.02`. Format versions use `YYYYMMDD.NN`, starting with `01` for each date. An emitted version is never reassigned to a different schema. Readers accept explicitly supported versions instead of inferring compatibility from date order.
 
 Page artwork is shared by every language. Text and publication metadata are stored separately for each language.
 
@@ -18,7 +18,7 @@ Page artwork is shared by every language. Text and publication metadata are stor
 `manifest.json` is UTF-8 JSON with:
 
 - `format`: `storybook-publication`
-- `formatVersion`: `20260908.02` or `20261222.01`
+- `formatVersion`: `20260908.02`, `20261222.01`, or `20270101.01`
 - `createdAt`: export time in ISO 8601 form
 - `defaultLanguage`: the BCP 47 language shown first by readers
 - `languages`: language-specific publication metadata, page roles, and frozen text layers
@@ -66,7 +66,7 @@ All resource paths are relative, use `/`, and remain under `pages/`. Absolute pa
 
 ## Consumer update
 
-Readers and importers, including dev-site, need to support both `20260908.02` and `20261222.01`, font pack 2, `style.fontWeight`, shared `pages`, language-specific `languages[].pages`, and the resolved text readability fields before accepting newly exported packages.
+Readers and importers need to support the version of each package, font pack 2, `style.fontWeight`, shared `pages`, language-specific `languages[].pages`, and the resolved text readability fields. Packages using `20270101.01` also need the text image rendering described below.
 
 ## Excluded state
 
@@ -125,3 +125,9 @@ The exporter must report any exceeded limit to the user. All text remains in
 the editable project.
 Shared artwork, page subsets, copyright pages, and integrity behavior follow
 `20260908.02`.
+
+## Rendered text overlays (20270101.01)
+
+A story page in a language edition may supply an optional `textImage` for precise typography, including rotation, styled text ranges, and optical spacing. Its lossless transparent WebP uses the full canvas dimensions and is named `pages/text-<edition-number>-<page-number>.webp`. Both numbers start at 1. The image follows the same path, size, media type, and digest checks as shared artwork.
+
+When present, place this image over the shared artwork and use it for the visible text rendering. Keep `textLayers` available for text access. The same shared base image serves all editions, and copyright pages continue to render from their text layers.

@@ -134,19 +134,17 @@ cat > "RELEASE_NOTES_v${VERSION}.md" <<EOF
 
 ### 本次更新
 
-- 从「会话」标题旁切换全书或按页模式。按页时翻页自动打开对应会话，多页可以并行处理。排队、处理或待确认的页码直接显示在侧栏，任务结束即可切回全书。切换保留历史、草稿和候选图。
-- 右键缩略图可将待配图页或已有插图的页面设为空白页。清空内容后保留页码，操作可撤销。
-- Codex 或 Agy 正在处理时，可在输入框选择「追加要求」，让当前请求纳入补充或更正。
-- macOS 支持将语音转为可编辑的会话草稿。Agy 转写不可用时，可由已配置并授权的本机 infer-runtime 接手。
-- 修复最近项目里的旧路径可能阻塞当前绘本保存的问题。
+- **细调文字和排版。** 可旋转文字框、调整选中文字的字体、字号、颜色和上下偏移，也可使用模拟加粗、紧凑标点和引号视觉对齐。拖动画布对象时可用参考线对齐。
+- **给画面加独立装饰。** 可添加矢量装饰或透明图层。线条起伏和干笔纹理可以分别开关。使用支持绘本往返的本机 Paint，可把装饰或整页画面送去修改，再把结果作为图层采用。配文留在绘本中继续排版。
+- **导出带配文的整页图片。** 右键缩略图可导出单页 PNG、JPEG 或 WebP。「出版 → 导出图片」可按原绘本顺序、指定范围或电子出版顺序导出，支持 ZIP 和文件夹。复制预览图仍使用当前画面的原样像素。
+- **使用可在本机读取的出版水印。** 可为图片、电子 PDF 和网页出版包添加 PixelSeal 编号，默认关闭。启用需要在本机 Infer Runtime 配置 PixelSeal，并授予 Storybook 编码和读取权限。水印可能轻微改变局部纹理。纹理不足或成品回读失败时，应用会停止带水印导出并指出对应页面。
 
 ### What's New
 
-- Switch between Book and By page next to the conversation heading. By page follows the selected page and supports several pages at once. The sidebar shows queued or running tasks and pages waiting for an answer. Return to Book once the tasks finish, with history, drafts, and candidates intact.
-- Right-click a thumbnail and choose **Set as blank page** to clear a draft or illustrated page. Its page number stays in place, and you can undo the change.
-- Choose **Add instructions** in the composer to send follow-up details or corrections while Codex or Agy is working.
-- Dictate an editable conversation draft on macOS. If Agy transcription is unavailable, a configured and authorized local infer-runtime can take over.
-- Fixed a save stall caused by checking old paths in the recent projects list.
+- **Refine text and placement.** Rotate text boxes and change the font, size, color, or baseline of selected text. Use simulated bold, compact punctuation, and optical quote alignment. Canvas guides help align objects as you drag.
+- **Add separate decorations.** Add editable vectors or transparent layers. Stroke variation and dry-brush texture have separate controls. Send a decoration or the artwork for an entire page to a compatible local Paint app and bring the result back as a layer. Captions stay editable in Storybook.
+- **Export rendered page images with captions.** Right-click a thumbnail for a single PNG, JPEG, or WebP. Open **Publish → Export images** to export the original page order, a range, or digital publication order to a ZIP or folder. Clipboard copies use the original rendering.
+- **Add a locally readable publication watermark.** PixelSeal IDs are available for images, electronic PDFs, and web publications. Watermarking is off by default and requires a configured local Infer Runtime with embed and decode access for Storybook. It may slightly affect local texture. If a page lacks sufficient texture or its export cannot be read back, Storybook stops the marked export and identifies the page.
 
 ### 下载内容 / Downloads
 

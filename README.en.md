@@ -4,13 +4,20 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides book-wide and per-page conversations through local Codex and optional Antigravity (AGY/Gemini) for pagination, text polishing, layout, storyboards, character design, and art direction. Codex generates the artwork.
+Storybook Co-Editor is a local workspace for making picture books. Arrange pages, edit scripts and illustrations, compose multiple image and text regions on a page, and export rendered page images, electronic PDFs, print PDFs, or web publication packages. **Story Studio** in the sidebar provides book-wide and per-page conversations through local Codex and optional Antigravity (AGY/Gemini) for pagination, text polishing, layout, storyboards, character design, and art direction. Codex generates the artwork.
 
 Today's generative AI can already produce complete picture books for many straightforward projects. Storybook Co-Editor is designed for books that need repeated refinement. Starting with a manuscript or an existing illustrated draft, creators can work with AI in the same editable project, refining storyboards, captions, illustrations, and layouts page by page while maintaining consistent characters and visual style across successive revisions until the work is ready for publication.
 
 Projects use the `.scproj` format, and the interface is available in English and Simplified Chinese.
 
-[Download v1.16.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.16.0) · [Run the development build](#local-development)
+[Download v1.17.0](https://github.com/glenzli/storybook-co-editor/releases/tag/v1.17.0) · [Run the development build](#local-development)
+
+## Typography, Decorations, and Image Publishing in 1.17.0
+
+- **Refine text and placement.** Rotate text boxes and change the font, size, color, or baseline of selected text. Use simulated bold, compact punctuation, and optical quote alignment. Canvas guides help align objects as you drag.
+- **Add separate decorations.** Add editable vectors or transparent layers. Stroke variation and dry-brush texture have separate controls. Send a decoration or the artwork for an entire page to a compatible local Paint app and bring the result back as a layer. Captions stay editable in Storybook.
+- **Export rendered page images with captions.** Right-click a thumbnail for a single PNG, JPEG, or WebP. Open **Publish → Export images** to export the original page order, a range, or digital publication order to a ZIP or folder. Clipboard copies use the original rendering.
+- **Add a locally readable publication watermark.** PixelSeal IDs are available for images, electronic PDFs, and web publications. Watermarking is off by default and requires a configured local Infer Runtime with embed and decode access for Storybook. It may slightly affect local texture. If a page lacks sufficient texture or its export cannot be read back, Storybook stops the marked export and identifies the page.
 
 ## Per-Page Conversations, Follow-up Instructions, and Dictation in 1.16.0
 
@@ -150,7 +157,7 @@ When a page or region changes during editing, choose **Retry using current page*
 - **Storybook editing** uses the primary script for page count and order. It supports covers, title pages, body pages, and composition with multiple independent image and text regions on a page. Adjust image scale and position, and choose left, center, or right text alignment. Readability effects also include a clear panel. Existing books retain their legacy painted washes.
 - **Image adjustments** include reversible per-page or per-region composition, brightness, exposure, contrast, highlights, shadows, saturation, temperature, tint, and selective HSL, with background processing based on a selected color. Common image adjustments are also available through the conversation.
 - **Project storage** uses `.scproj` packages for project data, image assets, and pinned versions. The app supports recent projects, autosave, Save As, undo, and redo.
-- **Publication export** includes page-by-page electronic PDFs, print PDFs imposed for the paper and binding, and multilingual `.scpub` packages for web readers. Publication metadata, copyright pages, and electronic PDF permissions are supported. In web publication packages, multiple image regions are composited into one page artwork while each edition retains its own readable, positioned text layers. The exporter uses format `20261222.01` when any edition of a non-copyright page has clipping on a text layer or more than two text layers. Compatible layouts continue to use `20260908.02`. [Web publication format](docs/publication-format.md)
+- **Publication export** includes individual and batched page images with captions, page-by-page electronic PDFs, print PDFs imposed for the paper and binding, and multilingual `.scpub` packages for web readers. Publication metadata, copyright pages, and electronic PDF permissions are supported. In web publication packages, multiple image regions are composited into one page artwork while each edition retains its own readable, positioned text layers. Rich typography uses `20270101.01` when it needs a text overlay. Multi-region layouts and clipping use `20261222.01` when no overlay is needed. Basic compatible layouts use `20260908.02`. [Web publication format](docs/publication-format.md)
 - **AI (optional)** provides shared editing tools through Codex and Antigravity (AGY/Gemini), including pagination, polishing, character and art direction, page refinement, and illustration candidates and review. Codex draws the artwork. **MCP (optional)** exposes the same editor tools to trusted local clients.
 
 <details>

@@ -4,7 +4,7 @@ This project publishes releases on GitHub and mirrors the source branch to GitLa
 
 ## Release Checklist
 
-1. Confirm the workspace is clean.
+1. Confirm the release checkout is clean. Run packaging from a separate clean checkout if the shared workspace has pending changes. The script recreates the release output directory in the checkout where it runs.
 
 ```bash
 git status --short
@@ -48,6 +48,9 @@ RELEASE_NOTES_v<version>.md
 - Export an electronic PDF with an open password and confirm the correct password opens it.
 - Export an unencrypted electronic PDF with the open-reading preset.
 - Export a small print PDF from the print tab.
+- Export a single rendered page and a page range in PNG, JPEG, and WebP. Verify page numbering in the ZIP and folder outputs.
+- Use a locally configured Infer Runtime to export and read back a PixelSeal ID. Check that a rendered page copied with watermarking enabled matches its plain export.
+- Check that watermark controls report an unavailable local service, and verify that plain export still works.
 
 5. Push the release commit to both source remotes.
 
