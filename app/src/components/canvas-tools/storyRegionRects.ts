@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getProjectLanguage, getProjectLanguageTags } from '../../project/languages';
-import type { PageRegionEdit, ProjectState, RegionRect } from '../../project/model';
+import type { CaptionStyleSpan, PageRegionEdit, ProjectState, RegionRect } from '../../project/model';
 import { canMakeLegacyTextGeometryAutomatic, regionTextKey } from '../../project/pageComposition';
 import { getStoryTextRegionRects, type StoryPage, type StoryTextLayer } from '../../utils/storyPageRenderer';
 import type { CompositionRegion } from './compositionGeometry';
@@ -12,6 +12,18 @@ export function measureStoryRegionRects(page?: StoryPage): StoryRegionRects {
   if (!page || typeof document === 'undefined') return {};
   const context = document.createElement('canvas').getContext('2d');
   return context ? getStoryTextRegionRects(context, page) : {};
+}
+
+export function measureNewCaptionHeight(page: StoryPage | undefined, id: string, text: string, rect: RegionRect,
+  spans?: CaptionStyleSpan[]): number | undefined {
+  if (!page) return;
+  const source = [...(page.hiddenTextLayers ?? page.textLayers), ...(page.emptyLegacyTextLayers ?? [])]
+    .find(layer => layer.id === id || layer.id === 'main' && id === 'text-1');
+  if (!source) return;
+  return measureStoryRegionRects({
+    ...page, hiddenTextLayers: undefined, emptyLegacyTextLayers: undefined,
+    textLayers: [{ ...source, id, text, spans, rect: { ...rect, y: 0, height: 1 }, autoHeight: true }],
+  })[id]?.height;
 }
 
 /** Match the same font lifecycle as StoryTextOverlay. Scale only affects the canvas display. */
@@ -48,13 +60,11 @@ export function textRegionHeightEdit(region: TextRegion, rect: RegionRect, local
   };
 }
 
-/** A geometry edit makes a previously implicit text region explicit. Mirror that layout in the preview. */
-export function storyPageWithTextRect(page: StoryPage, region: TextRegion, rect: RegionRect): StoryPage {
-  const replace = (layer: StoryTextLayer): StoryTextLayer => {
+function updateStoryTextRegion(page: StoryPage, region: TextRegion, update: (layer: StoryTextLayer) => StoryTextLayer): StoryPage {
+  const replace = (layer: StoryTextLayer) => {
     const matches = layer.id === region.id || region.legacy_layout && ((layer.id === 'main' && region.slot === 1)
       || (layer.id === 'author' && region.role === 'author'));
-    const autoHeight = region.legacy_layout ? !layer.legacyFixedFrame : region.auto_height === true;
-    return matches ? { ...layer, id: region.id, rect, autoHeight, offsetX: 0, offsetY: 0 } : layer;
+    return matches ? update(layer) : layer;
   };
   return {
     ...page,
@@ -62,6 +72,16 @@ export function storyPageWithTextRect(page: StoryPage, region: TextRegion, rect:
     ...(page.hiddenTextLayers && { hiddenTextLayers: page.hiddenTextLayers.map(replace) }),
     ...(page.emptyLegacyTextLayers && { emptyLegacyTextLayers: page.emptyLegacyTextLayers.map(replace) }),
   };
+}
+
+/** A geometry edit makes a previously implicit text region explicit. Mirror that layout in the preview. */
+export function storyPageWithTextRect(page: StoryPage, region: TextRegion, rect: RegionRect): StoryPage {
+  return updateStoryTextRegion(page, region, layer => ({ ...layer, id: region.id, rect, offsetX: 0, offsetY: 0,
+    autoHeight: region.legacy_layout ? !layer.legacyFixedFrame : region.auto_height === true }));
+}
+
+export function storyPageWithTextRotation(page: StoryPage, region: TextRegion, rotation: number): StoryPage {
+  return updateStoryTextRegion(page, region, layer => ({ ...layer, rotation }));
 }
 
 /** Persist the measured result of an actual geometry change, including any changed wrapping height. */

@@ -381,7 +381,7 @@ export function canSetStoryPageBlank(state: ProjectState, index: number): boolea
   const board = getStoryboard(state);
   const id = board.page_ids[index];
   const composition = state.page_compositions?.[id];
-  if (composition && (composition.image_regions.length > 0 || composition.text_regions.length > 0
+  if (composition && (composition.image_regions.length > 0 || composition.text_regions.length > 0 || Boolean(composition.decorations?.length)
       || composition.background_color !== undefined || (composition.preset !== undefined && composition.preset !== 'free'))) return true;
   if (Object.prototype.hasOwnProperty.call(board.scenes, id) || (index === 0 && state.author_name)
       || state.image_adjustments?.[String(index)]?.bg_color !== undefined

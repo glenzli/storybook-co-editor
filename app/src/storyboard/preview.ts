@@ -23,6 +23,7 @@ function layerTextStyle(layer?: StoryTextLayer) {
     fontFamily: layer.fontFamily,
     fontSize: layer.fontSize,
     fontWeight: layer.fontWeight,
+    ...(layer.simulateBold && { simulateBold: true }),
     lineHeightFactor: layer.lineHeightFactor,
     maxWidthPercent: layer.maxWidthPercent,
     offsetX: layer.offsetX,
@@ -68,7 +69,7 @@ export function buildStudioContext(snapshot: ProjectInfo, language: string, sele
         ...composition.text_regions.map(region => {
           const { settings, overrides } = getPageRegionTextStyle(snapshot.state, id, region, language);
           return { kind: 'text' as const, id: region.id, name: region.name, rect: region.rect, slot: region.slot,
-            role: region.role, legacy_layout: region.legacy_layout, auto_height: region.auto_height,
+            role: region.role, legacy_layout: region.legacy_layout, auto_height: region.auto_height, rotation: region.rotation,
             text: getPageRegionText(snapshot.state, id, region, language), style: { ...settings, ...overrides } };
         }),
       ] : [];

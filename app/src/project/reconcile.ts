@@ -1,4 +1,5 @@
 import type { IllustrationBaseline, PageComposition, ProjectLanguage, ProjectState, Storyboard } from './model';
+import { MAX_PAGE_DECORATIONS } from './decorations';
 import { isProjectRecord, sameProjectValue } from './history';
 import { getIllustrationBaseline, getStoryboard, LEGACY_ILLUSTRATION_SLOT } from './storyboard';
 import { getActiveArtworkSources, getPageComposition, getProjectAssetSources, normalizeArtworkTrash, synchronizePageCompositionSources } from './pageComposition';
@@ -29,8 +30,10 @@ function alignComposition(composition: PageComposition, materialized: boolean) {
     materialized,
     image_regions: Object.fromEntries(composition.image_regions.map(region => [region.id, region])),
     text_regions: Object.fromEntries(composition.text_regions.map(region => [region.id, region])),
+    decorations: Object.fromEntries((composition.decorations ?? []).map(layer => [layer.id, layer])),
     image_order: composition.image_regions.map(region => region.id),
     text_order: composition.text_regions.map(region => region.id),
+    decoration_order: (composition.decorations ?? []).map(layer => layer.id),
     retired_region_ids: Object.fromEntries((composition.retired_region_ids || []).map(id => [id, true])),
   };
 }
@@ -232,6 +235,14 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
       return Object.fromEntries([...keys].map(field => [field, merge(previous[field], mine[field], theirs[field], field)]));
     }
     if (sameProjectValue(prior, mine)) return theirs;
+    if (key === 'decoration_order' && Array.isArray(mine) && Array.isArray(theirs)) {
+      const before = Array.isArray(prior) ? prior : [];
+      const reordered = (order: string[]) => !sameProjectValue(before.filter(id => order.includes(id)), order.filter(id => before.includes(id)));
+      const localReordered = reordered(mine);
+      const externalReordered = reordered(theirs);
+      if (localReordered && externalReordered) conflict = true;
+      return !localReordered && externalReordered ? [...new Set([...theirs, ...mine])] : [...new Set([...mine, ...theirs])];
+    }
     if ((key === 'image_order' || key === 'text_order') && Array.isArray(mine) && Array.isArray(theirs)) {
       // Region creation/removal never reorders existing items. Preserve both independently added IDs.
       return [...new Set([...mine, ...theirs])];
@@ -250,10 +261,12 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
   for (const id of ids) {
     const composition: AlignedComposition | undefined = merged.page_compositions?.[id];
     if (!composition?.materialized) continue;
-    const { materialized: _, image_order, text_order, image_regions, text_regions, retired_region_ids, ...settings } = composition;
+    const { materialized: _, image_order, text_order, decoration_order, image_regions, text_regions, decorations, retired_region_ids, ...settings } = composition;
     void _;
     let images = orderedRegions(image_regions, image_order);
     let captions = orderedRegions(text_regions, text_order);
+    const layers = orderedRegions(decorations, decoration_order);
+    if (layers.length > MAX_PAGE_DECORATIONS) conflict = true;
     // Conflicting independent additions may claim the same custom ID or script slot.
     // Keep the local owner and report the conflict, while retaining every disjoint region.
     const localComposition = mine.page_compositions?.[id];
@@ -277,6 +290,7 @@ export function reconcileExternalProject(base: ProjectState, local: ProjectState
     for (const region of [...images, ...captions]) retired.delete(region.id);
     compositions[id] = {
       ...settings, image_regions: images, text_regions: captions,
+      ...(layers.length && { decorations: layers.slice(0, MAX_PAGE_DECORATIONS) }),
       ...(retired.size && { retired_region_ids: [...retired] }),
     };
   }

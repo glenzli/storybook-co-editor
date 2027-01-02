@@ -8,6 +8,12 @@
 
 .canvas-viewport {
   flex: 1 1 0;
+  scrollbar-width: none;
+}
+
+.canvas-page-frame {
+  overflow: clip;
+  overflow-clip-margin: 12px;
 }
 
 .composition-transparency {
@@ -56,6 +62,10 @@
 .composition-region-target[data-guides='true'] {
   outline: var(--composition-outline) dashed #6669;
   outline-offset: calc(-1 * var(--composition-outline));
+  cursor: grab;
+}
+
+.canvas-viewport[data-canvas-pan-ready] .composition-region-target[data-guides='false'] {
   cursor: grab;
 }
 
@@ -141,6 +151,53 @@
 .composition-resize-se { top: 100%; left: 100%; cursor: nwse-resize; }
 .composition-resize-w { top: 50%; left: 0; cursor: ew-resize; }
 .composition-resize-e { top: 50%; left: 100%; cursor: ew-resize; }
+
+.composition-rotation-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(var(--composition-handle) * .6);
+  height: calc(var(--composition-handle) * .6);
+  border: var(--composition-outline) solid #bd801c;
+  border-radius: 50%;
+  background: #fff;
+  transform: translate(-50%, -50%);
+}
+
+.composition-rotation-handle {
+  position: absolute;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: var(--composition-rotation-handle);
+  height: var(--composition-rotation-handle);
+  border: var(--composition-outline) solid #bd801c;
+  border-radius: 50%;
+  background: #fff;
+  color: #87540e;
+  box-shadow: 0 0 var(--composition-outline) #0006;
+  transform: translate(-50%, -50%);
+  cursor: grab;
+  touch-action: none;
+}
+
+.composition-rotation-handle:active { cursor: grabbing; }
+.composition-rotation-handle:focus-visible { outline: var(--composition-outline) solid #217bdc; }
+.composition-rotation-handle svg { width: 70%; height: 70%; pointer-events: none; }
+
+.composition-rotation-angle {
+  position: absolute;
+  bottom: 100%;
+  padding: .15em .35em;
+  border-radius: .3em;
+  background: #583504;
+  color: #fff;
+  font: 500 var(--composition-label)/1.2 system-ui, sans-serif;
+  pointer-events: none;
+}
+
+.decoration-target[data-guides='true'] { outline-color: #6753b48a; }
+.decoration-target[data-selected='true'] { outline-color: #6753b4; }
 
 .composition-text-overflow {
   position: absolute;

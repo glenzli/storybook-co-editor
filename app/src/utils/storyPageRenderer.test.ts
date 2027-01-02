@@ -50,12 +50,183 @@ function makeComposition(automatic = false) {
 function measuringContext() {
   const context = {
     font: '', save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), fillText: vi.fn(), strokeText: vi.fn(),
+    translate: vi.fn(), rotate: vi.fn(),
     measureText(text: string) { return { width: Array.from(text).length * Number(this.font.match(/([\d.]+)px/)?.[1] ?? 20) / 2 }; },
   };
   return { mock: context, context: context as unknown as CanvasRenderingContext2D };
 }
 
 describe('shared region rendering', () => {
+  it('translates the text without reflow and clips the overhanging frame to the output page', () => {
+    const [page] = buildStoryPages(resolveProjectLanguageState(base, 'en-US'));
+    const caption = { ...page.textLayers[0], text: 'A line near the edge', readabilityMode: 'none' as const,
+      rect: { x: .06, y: .25, width: .94, height: .2 } };
+    const moved = { ...page, textLayers: [{ ...caption, rect: { ...caption.rect, x: .12 } }] };
+    const { context, mock } = measuringContext();
+    const [before] = layoutStoryPageText(context, { ...page, textLayers: [caption] });
+    const [after] = layoutStoryPageText(context, moved);
+    expect(after.lines.map(line => line.text)).toEqual(before.lines.map(line => line.text));
+    expect(after.fontSize).toBe(before.fontSize);
+    expect(after.lines[0].x - before.lines[0].x).toBeCloseTo(60);
+    expect(after.lines[0].y).toBeCloseTo(before.lines[0].y);
+    drawStoryPageText(context, moved, { x: 140, y: 70, width: 500, height: 400 });
+    expect(mock.rect.mock.calls).toEqual([[200, 170, 440, 80]]);
+  });
+
+  it('rotates a legacy caption around its measured frame without reflow, including after reloading and scaling', () => {
+    const { context, mock } = measuringContext();
+    const before = buildStoryPages(resolveProjectLanguageState(base, 'en-US'))[1];
+    const patch = applyPageRegionEdits(base, 'body', 'en-US', [{ id: 'text-1', kind: 'text', action: 'update', rotation: -32.5 }]);
+    const restored = JSON.parse(JSON.stringify({ ...base, ...patch })) as ProjectState;
+    const after = buildStoryPages(resolveProjectLanguageState(restored, 'en-US'))[1];
+    const frame = getStoryTextRegionRects(context, before)['text-1'];
+    const [oldLayout] = layoutStoryPageText(context, before);
+    const [layout] = layoutStoryPageText(context, after);
+    expect(layout.lines).toEqual(oldLayout.lines);
+    expect(layout.rotation).toEqual({ degrees: -32.5, x: (frame.x + frame.width / 2) * before.width,
+      y: (frame.y + frame.height / 2) * before.height });
+    expect(restored.languages).toEqual(base.languages);
+    expect(restored.visible_images).toEqual(base.visible_images);
+    const viewport = { x: 14, y: 24, width: after.width / 2, height: after.height / 2 };
+    drawStoryPageText(context, after, viewport);
+    expect(mock.rect).toHaveBeenCalledWith(14, 24, viewport.width, viewport.height);
+    expect(mock.translate.mock.calls[0][0]).toBeCloseTo(14 + layout.rotation!.x / 2);
+    expect(mock.translate.mock.calls[0][1]).toBeCloseTo(24 + layout.rotation!.y / 2);
+    expect(mock.rotate).toHaveBeenCalledWith(-32.5 * Math.PI / 180);
+    const reset = applyPageRegionEdits(restored, 'body', 'en-US', [{ id: 'text-1', kind: 'text', action: 'update', rotation: 0 }]);
+    expect(reset.page_compositions?.body.text_regions[0]).not.toHaveProperty('rotation');
+  });
+
+  it('positions selected fonts on a common baseline with real and simulated bold', () => {
+    const [page] = buildStoryPages(resolveProjectLanguageState(base, 'en-US'));
+    const text = 'Go fast then';
+    const layer = { ...page.textLayers[0], text, fontFamily: 'Yozai', fontSize: 32, alignment: 'left' as const,
+      rect: { x: .1, y: .1, width: .75, height: .8 }, autoHeight: true,
+      spans: [{ start: 3, end: 7, font_family: 'Xiaolai', font_size: 52, bold: true, baseline_shift: .2 },
+        { start: 8, end: 12, font_family: 'Noto Sans SC', bold: true, baseline_shift: -.1 }] };
+    const { context, mock } = measuringContext();
+    const styled = { ...page, textLayers: [layer] };
+    const [layout] = layoutStoryPageText(context, styled);
+    const runs = layout.lines[0].runs!;
+    expect(layout.sourceText).toBe(text);
+    expect(runs.map(run => run.text).join('')).toBe(text);
+    expect(runs[1]).toMatchObject({ fontFamily: 'Xiaolai', fontSize: 52, fontWeight: 400 });
+    expect(runs[1].boldStroke).toBeGreaterThan(0);
+    expect(runs[1].y).toBeCloseTo(runs[0].y - 10.4);
+    expect(runs[3]).toMatchObject({ fontFamily: 'Noto Sans SC', fontWeight: 700, boldStroke: 0 });
+    expect(runs[3].y).toBeCloseTo(runs[0].y + 3.2);
+    expect(layout.region!.height).toBeGreaterThan(.065);
+    drawStoryPageText(context, styled);
+    expect(mock.fillText.mock.calls).toContainEqual(['fast', runs[1].x, runs[1].y]);
+    expect(mock.strokeText.mock.calls).toContainEqual(['fast', runs[1].x, runs[1].y]);
+  });
+
+  it('thickens the entire box in place and paints a selected color with the same simulated stroke', () => {
+    const state = resolveProjectLanguageState(base, 'en-US');
+    const [page] = buildStoryPages({ ...state, cover_text_settings: { font_family: 'Xiaolai', simulate_bold: true } });
+    const layer = { ...page.textLayers[0], text: 'Go now', color: '#112233', readabilityMode: 'none' as const };
+    const { context, mock } = measuringContext();
+    const bold = { ...page, textLayers: [layer] };
+    const [plain] = layoutStoryPageText(context, { ...page, textLayers: [{ ...layer, simulateBold: false }] });
+    const [thickened] = layoutStoryPageText(context, bold);
+    expect(thickened.lines).toEqual(plain.lines);
+    expect(thickened.boldStroke).toBeGreaterThan(0);
+    drawStoryPageText(context, bold);
+    expect(mock.strokeText.mock.calls).toContainEqual(['Go now', plain.lines[0].x, plain.lines[0].y]);
+
+    const fills: Array<[string, string | CanvasGradient | CanvasPattern]> = [];
+    const strokes: typeof fills = [];
+    mock.fillText.mockImplementation(function (this: CanvasRenderingContext2D, text: string) { fills.push([text, this.fillStyle]); });
+    mock.strokeText.mockImplementation(function (this: CanvasRenderingContext2D, text: string) { strokes.push([text, this.strokeStyle]); });
+    const rich = { ...page, textLayers: [{ ...layer, spans: [{ start: 0, end: 2, text_color: '#e23456' },
+      { start: 3, end: 6, bold: false }] }] };
+    const [layout] = layoutStoryPageText(context, rich);
+    expect(layout.sourceText).toBe('Go now');
+    const runs = layout.lines[0].runs!;
+    expect(runs[0]).toMatchObject({ text: 'Go', color: '#e23456', fontWeight: 400 });
+    expect(runs[0].boldStroke).toBeGreaterThan(0);
+    expect(runs[2]).toMatchObject({ text: 'now', boldStroke: 0 });
+    drawStoryPageText(context, rich);
+    expect(fills).toEqual([['Go', '#e23456'], [' ', '#112233'], ['now', '#112233']]);
+    expect(strokes).toEqual([['Go', '#e23456'], [' ', '#112233']]);
+  });
+
+  it('moves only the visual left edge of opening quotes when requested', () => {
+    const [page] = buildStoryPages(resolveProjectLanguageState(base, 'en-US'));
+    const text = 'First line\n“Second line”';
+    const layer = { ...page.textLayers[0], text, alignment: 'left' as const };
+    const { mock, context } = measuringContext();
+    const measure = mock.measureText;
+    mock.measureText = function(value) {
+      return { ...measure.call(this, value), actualBoundingBoxLeft: value.startsWith('“') ? -22 : -3 };
+    };
+    const [defaultLayout] = layoutStoryPageText(context, { ...page, textLayers: [layer] });
+    const [opticalLayout] = layoutStoryPageText(context, { ...page, textLayers: [{ ...layer, opticalQuoteAlignment: true }] });
+    expect(opticalLayout.lines[0]).toEqual(defaultLayout.lines[0]);
+    expect(opticalLayout.lines[1].x).toBeCloseTo(defaultLayout.lines[1].x - 19);
+    expect(opticalLayout.lines[1].text).toBe(defaultLayout.lines[1].text);
+  });
+
+  it('compacts only a wide apostrophe between Latin letters and retains the original caption', () => {
+    const text = 'Mom’s rock’n’roll e\u0301’s ’Quote’ 中’文 3’s Mom’ s';
+    const state = resolveProjectLanguageState({ ...base, languages: {
+      'en-US': { script: `[Cover]\n${text}\n[1]\nForest` },
+    }, default_language: 'en-US' }, 'en-US');
+    const [page] = buildStoryPages(state);
+    const { mock, context } = measuringContext();
+    const normal = mock.measureText;
+    mock.measureText = function (value) {
+      const result = normal.call(this, value);
+      return { width: result.width + (value.match(/’/gu)?.length ?? 0) * 17 };
+    };
+    const [layout] = layoutStoryPageText(context, page);
+    const expected = 'Momʼs rockʼnʼroll e\u0301ʼs ’Quote’ 中’文 3’s Mom’ s';
+    expect(layout.sourceText).toBe(text);
+    expect(layout.displayText).toBe(expected);
+    expect(layout.lines.map(line => line.text).join(' ')).toBe(expected);
+    expect(page.textLayers[0].text).toBe(text);
+    drawStoryPageText(context, page);
+    expect(mock.fillText.mock.calls.map(([value]) => value).join(' ')).toBe(expected);
+
+    const narrow = measuringContext();
+    expect(layoutStoryPageText(narrow.context, page)[0].lines.map(line => line.text).join(' ')).toBe(text);
+
+    const disabled = {
+      ...state, cover_text_settings: { ...state.cover_text_settings, compact_apostrophes: false },
+    };
+    const [unmodified] = buildStoryPages(disabled);
+    const [originalLayout] = layoutStoryPageText(context, unmodified);
+    expect(originalLayout.displayText).toBeUndefined();
+    expect(originalLayout.lines.map(line => line.text).join(' ')).toBe(text);
+  });
+
+  it('tightens wide quotation and sentence punctuation using the same positioned glyphs for preview and export', () => {
+    const [page] = buildStoryPages(resolveProjectLanguageState(base, 'en-US'));
+    const text = '“Ready，” she said。 Go!';
+    const caption = { ...page.textLayers[0], text, fontSize: 32, punctuationSpacing: 'compact' as const };
+    const { context, mock } = measuringContext();
+    const wide = /[“”，。]/gu;
+    mock.measureText = value => ({
+      width: value.length * 16 + (value.match(wide)?.length ?? 0) * 16,
+      actualBoundingBoxLeft: /^[“”，。]/u.test(value) ? -11 : -2,
+      actualBoundingBoxRight: value.length === 1 ? /^[“”，。]/u.test(value) ? 20 : 14 : value.length * 16 - 2,
+    });
+    const legacy = layoutStoryPageText(context, { ...page, textLayers: [{ ...caption, punctuationSpacing: 'apostrophes' }] })[0];
+    const compact = { ...page, textLayers: [caption] };
+    const [layout] = layoutStoryPageText(context, compact);
+    expect(layout.sourceText).toBe(text);
+    expect(layout.displayText).toBeUndefined();
+    expect(layout.lines[0].width).toBeLessThan(legacy.lines[0].width - 40);
+    const runs = layout.lines.flatMap(line => line.runs ?? []);
+    expect(runs.map(run => run.text)).toEqual(['“', 'Ready', '，', '”', ' she said', '。', ' Go!']);
+    drawStoryPageText(context, compact);
+    expect(mock.fillText.mock.calls).toEqual(runs.map(run => [run.text, run.x, run.y]));
+    const standard = measuringContext();
+    const standardCompact = layoutStoryPageText(standard.context, compact)[0];
+    const standardLegacy = layoutStoryPageText(standard.context, { ...page, textLayers: [{ ...caption, punctuationSpacing: 'font' }] })[0];
+    expect(standardCompact.lines).toEqual(standardLegacy.lines);
+  });
+
   it('resolves legacy artwork in previews without trying to load blank placeholders', () => {
     const blank = 'blank://empty-body';
     const state = resolveProjectLanguageState({ ...base, visible_images: ['cover.png', 'reassigned.png', blank] }, 'en-US');

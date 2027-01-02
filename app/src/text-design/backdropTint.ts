@@ -1,6 +1,6 @@
 import { getFontFamilyStack } from '../utils/fonts';
 import {
-  layoutStoryPageText, renderStoryPageArtworkToCanvas,
+  layoutStoryPageText, renderStoryPageArtworkToCanvas, rotateTextBounds,
   type StoryPage, type StoryTextLayer, type StoryTextLayout,
 } from '../utils/storyPageRenderer';
 
@@ -113,10 +113,12 @@ function paddedTextLines(layout: StoryTextLayout, width: number, height: number)
     if (!line.text.trim() || !Number.isFinite(line.x) || !Number.isFinite(line.y)
       || !Number.isFinite(line.width) || line.width <= 0) continue;
     const start = layout.alignment === 'left' ? line.x : layout.alignment === 'right' ? line.x - line.width : line.x - line.width / 2;
-    const left = Math.max(0, Math.floor(start - padding));
-    const right = Math.min(width, Math.ceil(start + line.width + padding));
-    const top = Math.max(0, Math.floor(line.y - layout.fontSize - padding));
-    const bottom = Math.min(height, Math.ceil(line.y + padding));
+    const rotated = rotateTextBounds({ x: start - padding, y: line.y - layout.fontSize - padding,
+      width: line.width + padding * 2, height: layout.fontSize + padding * 2 }, layout.rotation);
+    const left = Math.max(0, Math.floor(rotated.x));
+    const right = Math.min(width, Math.ceil(rotated.x + rotated.width));
+    const top = Math.max(0, Math.floor(rotated.y));
+    const bottom = Math.min(height, Math.ceil(rotated.y + rotated.height));
     if (left < right && top < bottom) rectangles.push({ left, right, top, bottom });
   }
   return rectangles;

@@ -3,6 +3,7 @@ import type { ProjectState, PublicationContributor, PublicationIdentifier } from
 export const PUBLICATION_FORMAT = 'storybook-publication';
 export const PUBLICATION_VERSION = '20260908.02';
 export const REGION_PUBLICATION_VERSION = '20261222.01';
+export const TEXT_IMAGE_PUBLICATION_VERSION = '20270101.01';
 export const MAX_PUBLISHED_STORY_TEXT_LAYERS = 16;
 
 export const PUBLICATION_FONT_REGISTRY = {
@@ -48,6 +49,8 @@ export interface PublishedPigmentPass {
 export interface PublishedTextLayer {
   id: string;
   text: string;
+  /** Authored text retained when the published glyphs use a display substitution. */
+  sourceText?: string;
   /** Page pixel bounds for an explicitly positioned text region in format 20261222.01. */
   clip?: { x: number; y: number; width: number; height: number };
   lines: PublishedTextLine[];
@@ -102,6 +105,8 @@ export interface PublishedLanguagePage {
   id: string;
   role: 'cover' | 'title' | 'body' | 'copyright';
   textLayers: PublishedTextLayer[];
+  /** Lossless transparent typography when the page uses local glyph metrics. */
+  textImage?: PublishedPage['image'];
 }
 
 export interface PublishedLanguage {
@@ -119,7 +124,7 @@ export interface PublishedResource {
 
 export interface PublicationManifest {
   format: typeof PUBLICATION_FORMAT;
-  formatVersion: typeof PUBLICATION_VERSION | typeof REGION_PUBLICATION_VERSION;
+  formatVersion: typeof PUBLICATION_VERSION | typeof REGION_PUBLICATION_VERSION | typeof TEXT_IMAGE_PUBLICATION_VERSION;
   createdAt: string;
   defaultLanguage: string;
   languages: PublishedLanguage[];
@@ -249,7 +254,8 @@ export async function createPublishedPageId(sourceKey: string, occurrence = 0): 
 export async function buildPublicationManifest(
   input: PublicationManifestInput,
 ): Promise<PublicationManifest> {
-  if (input.pages.length !== input.resources.length) {
+  const textImages = input.languages.flatMap(edition => edition.pages.flatMap(page => page.textImage ? [page.textImage] : []));
+  if (input.pages.length + textImages.length !== input.resources.length) {
     throw new Error('PUBLICATION_RESOURCE_COUNT_MISMATCH');
   }
   if (input.resources.some(resource => !isSafePublicationPath(resource.path))) {
@@ -304,7 +310,7 @@ export async function buildPublicationManifest(
   })));
   const base = {
     format: PUBLICATION_FORMAT,
-    formatVersion: regionFormat ? REGION_PUBLICATION_VERSION : PUBLICATION_VERSION,
+    formatVersion: textImages.length ? TEXT_IMAGE_PUBLICATION_VERSION : regionFormat ? REGION_PUBLICATION_VERSION : PUBLICATION_VERSION,
     createdAt: input.createdAt,
     defaultLanguage: input.defaultLanguage,
     languages,

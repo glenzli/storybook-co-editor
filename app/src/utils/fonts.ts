@@ -144,6 +144,10 @@ function collectSettingFamilies(projectState: ProjectState | null | undefined): 
     );
   });
   const families = settings.map(setting => setting?.font_family || 'serif');
+  const allOverrides = [projectState?.region_text_overrides, ...Object.values(projectState?.languages || {}).map(edition => edition.region_text_overrides)];
+  for (const overrides of allOverrides) for (const region of Object.values(overrides ?? {})) {
+    for (const span of region.formatting?.spans ?? []) if (span.font_family) families.push(span.font_family);
+  }
   if (projectState) {
     families.push(getPublicationFontFamily(projectState));
     Object.values(projectState.languages || {}).forEach(language => {
@@ -196,7 +200,7 @@ export async function waitForProjectFonts(projectState: ProjectState | null | un
 
   const loads = [...loadFamilies].flatMap(family => {
     const quoted = quoteFontFamily(family);
-    return getAvailableFontWeights(family).map(weight => fontSet.load(`${weight} 32px ${quoted}`));
+    return getAvailableFontWeights(family).map(weight => fontSet.load(`${weight} 32px ${quoted}`, 'A’ʼ'));
   });
 
   await Promise.allSettled(loads);

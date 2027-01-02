@@ -3,7 +3,9 @@ import { ClipboardPaste, Copy, Eraser, ImagePlus, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next';
 import { useProject } from '../ProjectContext';
 import { captureUnambiguousArtworkTarget, type ArtworkTarget } from '../editor/artworkTargets';
-import type { PageComposition, PageLayoutPreset, ProjectState } from '../project/model';
+import type { CaptionStyle, PageComposition, PageLayoutPreset, ProjectState } from '../project/model';
+import { MAX_PAGE_REGIONS_PER_KIND } from '../project/pageComposition';
+import type { CaptionSelection, PageTextGroupEdit } from '../project/pageTextEditing';
 import { isBackCoverPage, isPagePrintOnly, isPageTextHidden, isStoryDraftPlaceholder } from '../project/pageSettings';
 import { getStoryboard } from '../project/storyboard';
 import { getStoryPageRole, hasStoryTitle } from '../story/script';
@@ -15,13 +17,15 @@ import { LayoutInspector, RegionGeometryControls, RegionPicker, type RegionEditH
 import { compositionRegions, type CompositionRegion } from './canvas-tools/compositionGeometry';
 import type { StoryRegionRects } from './canvas-tools/storyRegionRects';
 
-export type CanvasTool = 'text' | 'image' | 'layout';
+export type CanvasTool = 'text' | 'image' | 'layout' | 'decoration';
 
 interface CanvasToolsProps {
   tool: CanvasTool | null;
   projectState: ProjectState | null;
   updateProjectState: (updates: Partial<ProjectState>) => void;
   setGlobalScript: (script: string, expectedScript: string) => boolean;
+  onFormatCaption: (regionId: string, selection: CaptionSelection, style: CaptionStyle | null) => boolean;
+  onEditTextGroups: (operation: PageTextGroupEdit) => boolean;
   contentLanguage: string;
   selectedIdx: number | null;
   getSelectedPageId: (state: ProjectState) => string | null;
@@ -41,6 +45,7 @@ interface CanvasToolsProps {
   onClearSelection: () => void;
   onTextVisibilityChange: (visible: boolean) => void;
   onOpenRegionTool: (region: CompositionRegion) => void;
+  onRemoveRegion: (region: CompositionRegion) => void;
   onEditRegions: RegionEditHandler;
   onRectCommit: RegionRectCommit;
   onSetLayout: (preset: PageLayoutPreset) => void;
@@ -57,10 +62,10 @@ interface CanvasToolsProps {
 
 const actionClass = 'flex min-w-0 items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1.5 text-[11px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40';
 
-export function CanvasTools({ tool, projectState, updateProjectState, setGlobalScript, contentLanguage, selectedIdx,
+export function CanvasTools({ tool, projectState, updateProjectState, setGlobalScript, onFormatCaption, onEditTextGroups, contentLanguage, selectedIdx,
   getSelectedPageId, imageMeta, isAiAvailable, isCodexAvailable, onAskAiText, systemFonts, extractedColors,
   composition, storyPage, textRegionRects, composed, selectedRegionId, getSelectedRegionId, onSelectRegion,
-  onClearSelection, onTextVisibilityChange, onOpenRegionTool, onEditRegions, onRectCommit, onSetLayout, onAddRegion, onAskAiLayout,
+  onClearSelection, onTextVisibilityChange, onOpenRegionTool, onRemoveRegion, onEditRegions, onRectCommit, onSetLayout, onAddRegion, onAskAiLayout,
   onRedrawArtwork, onImportArtwork, onCopyArtwork, onClearArtwork, onPasteArtwork, isImporting, isCopying }: CanvasToolsProps) {
   const { t } = useTranslation();
   const { activeWorkspaceId, getProjectSnapshot } = useProject();
@@ -125,14 +130,16 @@ export function CanvasTools({ tool, projectState, updateProjectState, setGlobalS
           {textVisibleControl}
           <LayoutInspector composition={composition} project={projectState} pageId={pageId} pageRole={role}
             selectedRegionId={selectedRegionId} onSelect={onSelectRegion} onClearSelection={onClearSelection} onPreset={onSetLayout}
-            onEdit={onEditRegions} onRectCommit={onRectCommit} onAdd={onAddRegion} onOpenTool={onOpenRegionTool} />
+            onEdit={onEditRegions} onRectCommit={onRectCommit} onAdd={onAddRegion} onOpenTool={onOpenRegionTool} onRemoveRegion={onRemoveRegion} />
         </>}
         {tool === 'text' && <>
           <RegionPicker regions={regions} selectedId={selectedRegionId} onSelect={onSelectRegion} onAdd={onAddRegion} kind="text" pageRole={role}
-            action={textVisibleControl} />
+            onRemove={onRemoveRegion} action={textVisibleControl} />
           {toolRegion?.kind === 'text' && <CanvasTextInspector key={`${pageId}/${contentLanguage}/${toolRegion.id}`}
             project={projectState} index={index} pageId={pageId} language={contentLanguage} pageRole={role} region={toolRegion} composed={composed}
             updateProjectState={updateProjectState} setGlobalScript={setGlobalScript} drafts={drafts} setDrafts={setDrafts}
+            onFormatCaption={onFormatCaption}
+            onEditTextGroups={onEditTextGroups} availableTextRegions={MAX_PAGE_REGIONS_PER_KIND - (composition?.text_regions.length ?? 0)}
             systemFonts={systemFonts} colors={extractedColors} isCurrent={isCurrent} sampling={sampling}
             textRegionRects={textRegionRects} onEdit={onEditRegions} onRectCommit={onRectCommit} />}
         </>}

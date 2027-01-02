@@ -7,15 +7,18 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   buildStoryPages: vi.fn(),
   layoutStoryPageText: vi.fn(),
+  drawStoryPageText: vi.fn(),
   renderStoryPageArtworkToCanvas: vi.fn(),
 }));
 
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key, getFixedT: (language: string) => (key: string) => `${language}:${key}` }, getPublicationLanguage: (language: string) => language }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
-vi.mock('../utils/storyPageRenderer', () => ({
+vi.mock(import('../utils/storyPageRenderer'), async importOriginal => ({
+  ...await importOriginal(),
   buildStoryPages: mocks.buildStoryPages,
   layoutStoryPageText: mocks.layoutStoryPageText,
+  drawStoryPageText: mocks.drawStoryPageText,
   renderStoryPageArtworkToCanvas: mocks.renderStoryPageArtworkToCanvas,
 }));
 
@@ -127,6 +130,47 @@ describe('web publication export', () => {
     });
     vi.stubGlobal('btoa', () => 'AQ==');
     vi.stubGlobal('atob', () => String.fromCharCode(1));
+  });
+
+  it('preserves authored apostrophes alongside the display text and frozen web lines', () => {
+    mocks.layoutStoryPageText.mockReturnValue([{
+      ...washTextLayout(), sourceText: 'Mom’s Board', displayText: 'Momʼs Board',
+      lines: [{ text: 'Momʼs Board', x: 60, y: 60, width: 80 }],
+    }]);
+    const [published] = buildPublishedTextLayers(storyPage(0));
+    expect(published.text).toBe('Momʼs Board');
+    expect(published.lines[0].text).toBe(published.text);
+    expect(published.sourceText).toBe('Mom’s Board');
+  });
+
+  it.each([[-12, 70, 0, 58], [35, 90, 35, 65]])('intersects an overhanging text clip with the paper', (x, width, pageX, pageWidth) => {
+    const frame = { x, y: 15, width, height: 40 };
+    mocks.layoutStoryPageText.mockReturnValue([{ ...washTextLayout(), region: frame, clip: frame }]);
+    const [published] = buildPublishedTextLayers(storyPage(0));
+    expect(published.clip).toEqual({ x: pageX, y: 15, width: pageWidth, height: 40 });
+    expect(published.text).toBe('A quiet line');
+  });
+
+  it.each([{ opticalQuoteAlignment: true }, { rotation: -27 }, { punctuationSpacing: 'compact' as const },
+    { simulateBold: true }, { spans: [{ start: 1, end: 6, text_color: '#b23456' }] },
+  ])('keeps special text paint in separate lossless layers (%o)', async textPaint => {
+    const cover = { ...storyPage(0), textLayers: [{
+      id: 'main', text: '“Cover”', fontFamily: 'Yozai', fontWeight: 400, fontSize: 40,
+      color: '#111111', alignment: 'left' as const, readabilityMode: 'none' as const,
+      readabilityStrength: 0, maxWidthPercent: 90, offsetX: 0, offsetY: 0, ...textPaint,
+    }] };
+    mocks.buildStoryPages.mockReturnValue([cover, storyPage(1), storyPage(2)]);
+    mocks.layoutStoryPageText.mockImplementation((_context, page: StoryPage) => page.index === 0 ? [washTextLayout()] : []);
+    await exportWebPublication({ projectState, imageSources: projectState.visible_images, resolveImageSource: source => source, targetPath: '/tmp/book.scpub' });
+    const manifest = JSON.parse(mocks.invoke.mock.calls[mocks.invoke.mock.calls.length - 1][1].manifestJson);
+    expect(manifest.formatVersion).toBe('20270101.01');
+    expect(manifest.resources.map((resource: { path: string }) => resource.path)).toEqual([
+      'pages/0001.webp', 'pages/0002.webp', 'pages/text-1-1.webp', 'pages/text-2-1.webp',
+    ]);
+    expect(manifest.languages[0].pages[0].textImage.src).toBe('pages/text-1-1.webp');
+    expect(manifest.languages[1].pages[0].textImage.src).toBe('pages/text-2-1.webp');
+    expect(manifest.languages[0].pages[1].textImage).toBeUndefined();
+    expect(mocks.invoke.mock.calls.filter(([command, args]) => command === 'encode_publication_webp' && args.lossless)).toHaveLength(2);
   });
 
   it.each([

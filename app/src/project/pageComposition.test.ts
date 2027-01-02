@@ -523,6 +523,26 @@ describe('canonical page compositions', () => {
     ])).toThrow('INVALID_REGION_EDIT');
   });
 
+  it('keeps horizontal caption overflow through project reload and language-specific geometry', () => {
+    const original = book();
+    const shared = { ...original, ...applyPageRegionEdits(original, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', rect: { x: .17, width: .9 } },
+    ]) };
+    const local = { ...shared, ...applyPageRegionEdits(shared, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', language_rect: { x: -.12 } },
+    ]) };
+    const reopened = migrateProjectState(JSON.parse(JSON.stringify(local)));
+    expect(getPageComposition(reopened, 'first', 'en-US')!.text_regions[0].rect).toMatchObject({ x: -.12, width: .9 });
+    expect(getPageComposition(reopened, 'first', 'zh-CN')!.text_regions[0].rect).toMatchObject({ x: .17, width: .9 });
+    expect(reopened.languages?.['en-US'].script).toBe(original.languages?.['en-US'].script);
+    expect(() => applyPageRegionEdits(reopened, 'first', 'en-US', [
+      { id: 'text-1', kind: 'text', action: 'update', rect: { x: -1 } },
+    ])).toThrow('INVALID_REGION_RECT');
+    expect(() => applyPageRegionEdits(reopened, 'first', 'en-US', [
+      { id: 'image-1', kind: 'image', action: 'update', rect: { x: .17, width: .9 } },
+    ])).toThrow('INVALID_REGION_RECT');
+  });
+
   it('reorders and inserts physical pages with multi-caption content, and releases all assets on deletion', () => {
     const initial = book();
     let state = { ...initial, ...setPageLayout(initial, 'first', 'columns') };

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, LayoutTemplate, MessageCircle, Type, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Image as ImageIcon, LayoutTemplate, MessageCircle, Shapes, Type, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { StudioActivity } from '../storyboard/contract';
 import { shortcutAria, shortcutTitle } from '../editor/keyboardShortcuts';
@@ -55,8 +55,9 @@ export function RightSidebar({
     studioActivity === 'review' ? 'studio.activityReview' : 'studio.activityWorking',
   );
   const toggleLabel = t(isRightOpen ? 'rightSidebar.collapse' : 'rightSidebar.expand');
-  const toolLabel = tool ? t(tool === 'text' ? 'rightSidebar.canvasTextTool' : tool === 'image' ? 'rightSidebar.canvasImageTool' : 'layout.title') : '';
-  const ToolIcon = tool === 'text' ? Type : tool === 'image' ? ImageIcon : LayoutTemplate;
+  const toolLabel = tool ? t(tool === 'text' ? 'rightSidebar.canvasTextTool' : tool === 'image' ? 'rightSidebar.canvasImageTool'
+    : tool === 'decoration' ? 'decoration.title' : 'layout.title') : '';
+  const ToolIcon = tool === 'text' ? Type : tool === 'image' ? ImageIcon : tool === 'decoration' ? Shapes : LayoutTemplate;
   const statusColor = studioActivity === 'review' ? 'bg-amber-500' : 'bg-muted-foreground';
 
   const closeTool = () => {

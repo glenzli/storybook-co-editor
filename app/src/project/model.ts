@@ -1,5 +1,7 @@
 export type TextReadabilityMode = 'none' | 'outline' | 'halo' | 'wash' | 'panel';
 export type TextAlignment = 'left' | 'center' | 'right';
+export const PUNCTUATION_SPACING_OPTIONS = ['font', 'apostrophes', 'compact'] as const;
+export type PunctuationSpacing = typeof PUNCTUATION_SPACING_OPTIONS[number];
 
 export interface TextEffects {
   outline: number;
@@ -20,7 +22,11 @@ export interface TextSettings {
   text_align?: TextAlignment;
   font_family?: string;
   font_weight?: number;
+  simulate_bold?: boolean;
   line_height?: number;
+  compact_apostrophes?: boolean;
+  punctuation_spacing?: PunctuationSpacing;
+  optical_quote_alignment?: boolean;
   has_shadow?: boolean;
   has_backdrop?: boolean;
   readability_mode?: TextReadabilityMode;
@@ -39,7 +45,11 @@ export interface PageTextOverride {
   font_family?: string;
   font_size?: number;
   font_weight?: number;
+  simulate_bold?: boolean;
   line_height?: number;
+  compact_apostrophes?: boolean;
+  punctuation_spacing?: PunctuationSpacing;
+  optical_quote_alignment?: boolean;
   text_color?: string;
   text_align?: TextAlignment;
   readability_mode?: TextReadabilityMode;
@@ -108,21 +118,66 @@ export interface PageTextRegion {
   legacy_layout?: true;
   /** New explicit regions size to their caption; absent means legacy fixed height. */
   auto_height?: boolean;
+  /** Clockwise degrees about the effective frame center, shared by editions. */
+  rotation?: number;
+}
+
+export type DecorationShape =
+  | 'line' | 'motion' | 'rays' | 'sparkle'
+  | 'speed_lines' | 'swoosh' | 'vibration' | 'impact' | 'dust'
+  | 'sparkle_cluster' | 'heart' | 'surprise' | 'sweat' | 'dizzy' | 'anger'
+  | 'breeze' | 'steam' | 'raindrops' | 'ripples' | 'leaves' | 'cloud' | 'snowflake'
+  | 'speech_bubble' | 'thought_bubble' | 'shout_bubble' | 'whisper_bubble' | 'music_note';
+
+export interface PageDecoration {
+  id: string;
+  rect: RegionRect;
+  rotation?: number;
+  shape?: DecorationShape;
+  source?: string;
+  original_source?: string;
+  color?: string;
+  stroke_width?: number;
+  opacity?: number;
+  hidden?: boolean;
+  replaces_page?: boolean;
 }
 
 export interface PageComposition {
   image_regions: PageImageRegion[];
   text_regions: PageTextRegion[];
+  decorations?: PageDecoration[];
   background_color?: string;
   preset?: PageLayoutPreset;
   /** Prevent a deleted region identity from being reassigned to future artwork. */
   retired_region_ids?: string[];
 }
 
+export interface CaptionStyle {
+  font_family?: string;
+  font_size?: number;
+  bold?: boolean;
+  text_color?: string;
+  /** Positive values raise the baseline, in em of the selected font. */
+  baseline_shift?: number;
+}
+
+export interface CaptionStyleSpan extends CaptionStyle {
+  start: number;
+  end: number;
+}
+
+export interface CaptionFormatting {
+  /** The edition's caption at the time these UTF-16 offsets were assigned. */
+  source: string;
+  spans: CaptionStyleSpan[];
+}
+
 /** Edition-specific typography and optional geometry, keyed by page ID / region ID. */
 export interface RegionTextOverride {
   style?: PageTextOverride;
   rect?: RegionRect;
+  formatting?: CaptionFormatting;
 }
 
 export interface PageRegionEdit {
@@ -134,6 +189,7 @@ export interface PageRegionEdit {
   language_rect?: Partial<RegionRect>;
   clear_language_rect?: boolean;
   auto_height?: boolean;
+  rotation?: number;
   scene?: string;
   fit?: PageImageFit;
   /** Clear existing image artwork while retaining the region and its other fields. */

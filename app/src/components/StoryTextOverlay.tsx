@@ -1,4 +1,4 @@
-import { useEffect, useState, useId } from 'react';
+import { useEffect, useState, useId, type SVGProps } from 'react';
 import { layoutStoryPageText, type StoryPage, type StoryTextLayer } from '../utils/storyPageRenderer';
 
 interface StoryTextOverlayProps {
@@ -28,10 +28,21 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1,
   const [layout] = layoutStoryPageText(context, page);
   const { x, y, width, height } = layout.region ?? layout.bounds;
   const textAnchor = layout.alignment === 'left' ? 'start' : layout.alignment === 'right' ? 'end' : 'middle';
+  const glyphs = layout.lines.flatMap<{ text: string; x: number; y: number; boldStroke: number; color: string; attrs: SVGProps<SVGTextElement> }>(
+    line => line.runs ? line.runs.map(run => ({
+    text: run.text, x: run.x, y: run.y, boldStroke: run.boldStroke, color: run.color ?? layout.color,
+    attrs: { direction: run.direction, textAnchor: run.direction === 'rtl' ? 'end' as const : 'start' as const,
+      dominantBaseline: 'alphabetic' as const, fontFamily: run.fontFamilyStack, fontSize: run.fontSize, fontWeight: run.fontWeight },
+  })) : [{ text: line.text, x: line.x, y: line.y, boldStroke: layout.boldStroke ?? 0, color: layout.color,
+    attrs: { dominantBaseline: 'text-after-edge', textAnchor } }]);
   return <div className={hideOnPdfExport ? 'hide-on-export' : undefined}
     data-text-region-overflow={layout.regionOverflow || undefined}
+    data-text-rotation={layout.rotation?.degrees}
     style={{ position: 'absolute', left: x * scale, top: y * scale,
-      width: width * scale, height: height * scale, pointerEvents: 'none' }}>
+      width: width * scale, height: height * scale, pointerEvents: 'none',
+      transform: layout.rotation && `rotate(${layout.rotation.degrees}deg)`,
+      transformOrigin: layout.rotation && `${(layout.rotation.x - x) * scale}px ${(layout.rotation.y - y) * scale}px`,
+    }}>
     <svg role="img" aria-label={layer.text} width="100%" height="100%" viewBox={`${x} ${y} ${width} ${height}`}
       style={{ overflow: layout.clip ? 'hidden' : 'visible', display: 'block' }}>
       {layout.backdrop?.pigment && layout.backdrop.path ? <>
@@ -60,14 +71,17 @@ export function StoryTextOverlay({ layer, pageWidth, pageHeight, scale = 1,
           rx={layout.backdrop.radius} fill={layout.backdrop.color} />)}
       <g fontFamily={layout.fontFamilyStack} fontWeight={layout.fontWeight} fontSize={layout.fontSize}
         textAnchor={textAnchor} strokeLinejoin="round">
-        {layout.shadow && layout.lines.map((line, index) => <text key={`h${index}`} x={line.x} y={line.y}
-          dominantBaseline="text-after-edge"
-          fill="none" stroke={layout.shadow!.color} strokeWidth={layout.shadow!.spread * 2}
-          style={{ whiteSpace: 'pre', filter: `drop-shadow(0px 0px ${layout.shadow!.blur / 2}px ${layout.shadow!.color})` }}>{line.text}</text>)}
-        {layout.lines.map((line, index) => <text key={index} x={line.x} y={line.y}
-          dominantBaseline="text-after-edge"
-          fill={layout.color} stroke={layout.stroke?.color || 'none'} strokeWidth={layout.stroke?.width || 0}
-          paintOrder="stroke fill" style={{ whiteSpace: 'pre' }}>{line.text}</text>)}
+        {layout.shadow && glyphs.map((glyph, index) => <text key={`h${index}`} x={glyph.x} y={glyph.y} {...glyph.attrs}
+          fill="none" stroke={layout.shadow!.color} strokeWidth={layout.shadow!.spread * 2 + glyph.boldStroke}
+          style={{ whiteSpace: 'pre', filter: `drop-shadow(0px 0px ${layout.shadow!.blur / 2}px ${layout.shadow!.color})` }}>{glyph.text}</text>)}
+        {layout.stroke && glyphs.filter(glyph => glyph.boldStroke > 0).map((glyph, index) =>
+          <text key={`b${index}`} x={glyph.x} y={glyph.y} {...glyph.attrs} fill="none"
+            stroke={layout.stroke!.color} strokeWidth={layout.stroke!.width + glyph.boldStroke}
+            style={{ whiteSpace: 'pre' }}>{glyph.text}</text>)}
+        {glyphs.map((glyph, index) => <text key={index} x={glyph.x} y={glyph.y} {...glyph.attrs}
+          fill={glyph.color} stroke={glyph.boldStroke ? glyph.color : layout.stroke?.color || 'none'}
+          strokeWidth={glyph.boldStroke || layout.stroke?.width || 0}
+          paintOrder="stroke fill" style={{ whiteSpace: 'pre' }}>{glyph.text}</text>)}
       </g>
     </svg>
     {layout.regionOverflow && overflowLabel && <span role="status" className="composition-text-overflow">{overflowLabel}</span>}

@@ -2823,6 +2823,43 @@ pub async fn storyboard_generate_style_reference(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DecorationRequest {
+    workspace_id: String,
+    request_id: String,
+    model: String,
+    effort: Option<String>,
+    description: String,
+}
+
+#[tauri::command]
+pub(crate) async fn storyboard_generate_decoration(
+    app: AppHandle,
+    request: DecorationRequest,
+) -> Result<CodexImageEditResult, String> {
+    validate_model_choice(&request.model, request.effort.as_deref())?;
+    if request.description.trim().is_empty() || !valid_direction(&request.description, 1200) {
+        return Err("STORYBOARD_REQUEST_INVALID".into());
+    }
+    project_storage::get_workspace_dir_for_active(&app, &request.workspace_id)?;
+    run_project_job(&app, &request.workspace_id, &request.request_id, CODEX_IMAGE_TIMEOUT, async {
+        let prompt = format!("Draw one small standalone picture-book decoration matching this description. Center it with a small transparent margin. Preserve true alpha transparency around it. Include only the motif, without a surrounding scene, paper, lettering, checkerboard or solid backdrop.\n{}", json!({"description": request.description}));
+        let (bytes, usage) = run_storyboard_image_turn(&app, &request.request_id, &request.model, request.effort.as_deref(),
+            prompt, Vec::new(), "Use the dedicated image generation tool to produce one transparent PNG decoration. Set a transparent background explicitly.").await?;
+        let handle = app.clone();
+        let workspace_id = request.workspace_id.clone();
+        let request_id = request.request_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::decoration_raster::require_transparent_decoration(&bytes)?;
+            let manager = handle.state::<ProjectManager>();
+            let _guard = manager.operation_lock.lock().map_err(|_| "PROJECT_LOCK_POISONED")?;
+            let workspace = project_storage::get_workspace_dir_for_active(&handle, &workspace_id)?;
+            save_image_candidate(&handle, &workspace, &request_id, bytes, usage)
+        }).await.map_err(|_| "CODEX_IMAGE_WRITE_FAILED")?
+    }).await
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoryboardPageRefinementRequest {

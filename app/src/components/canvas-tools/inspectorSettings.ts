@@ -1,8 +1,8 @@
 import type { ImageAdjustments, PageTextOverride, TextSettings } from '../../project/model';
-import { resolveStoryTextTypography } from '../../utils/storyPageRenderer';
+import { resolvePunctuationSpacing, resolveStoryTextTypography } from '../../utils/storyPageRenderer';
 
-const TYPOGRAPHY_FIELDS = ['font_family', 'font_size', 'font_weight', 'line_height'] as const;
-export type TypographyFields = Pick<TextSettings, typeof TYPOGRAPHY_FIELDS[number]>;
+const TYPOGRAPHY_FIELDS = ['font_family', 'font_size', 'font_weight', 'simulate_bold', 'line_height', 'punctuation_spacing', 'compact_apostrophes'] as const;
+export type TypographyFields = Pick<TextSettings, Exclude<typeof TYPOGRAPHY_FIELDS[number], 'compact_apostrophes'>>;
 
 export function resolveInspectorTypography(shared: TextSettings | undefined, page: PageTextOverride | undefined, fontSize: number): Required<TypographyFields> {
   const typography = resolveStoryTextTypography(shared, fontSize, page);
@@ -10,7 +10,9 @@ export function resolveInspectorTypography(shared: TextSettings | undefined, pag
     font_family: typography.fontFamily,
     font_size: typography.fontSize,
     font_weight: typography.fontWeight,
+    simulate_bold: typography.simulateBold ?? false,
     line_height: typography.lineHeightFactor,
+    punctuation_spacing: resolvePunctuationSpacing(shared, page),
   };
 }
 

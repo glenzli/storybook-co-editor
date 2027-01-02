@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { deletePage, movePage } from '../editor/pageCollection';
+import { newDecoration } from './decorations';
 import { createProjectLanguage } from './languages';
 import { migrateProjectState, PROJECT_SCHEMA_VERSION } from './migrate';
+import type { ProjectState } from './model';
 import { nextProjectRevision, reconcileExternalProject } from './reconcile';
-import { adoptPageRegionArtwork, applyPageRegionEdits, getPageComposition, getPageRegionText, setPageLayout } from './pageComposition';
+import { adoptPageRegionArtwork, applyPageComposition, applyPageRegionEdits, getPageComposition, getPageRegionText, setPageLayout } from './pageComposition';
 import { withIllustrationBaseline, withIllustrationContinuity } from './storyboard';
 
 const base = migrateProjectState({
@@ -132,6 +134,26 @@ describe('external changes during a local debounce', () => {
     expect(conflict).toBe(false);
     expect(state.storyboard?.characters).toEqual(characters);
     expect(state.visible_images).toEqual(external.visible_images);
+  });
+
+  it('keeps independently edited decorations and captions on the same page', () => {
+    const pageId = base.storyboard!.page_ids[1];
+    const composition = getPageComposition(base, pageId)!;
+    const rays = newDecoration({ shape: 'rays' });
+    const sparkle = newDecoration({ shape: 'sparkle' });
+    const editLayers = (project: ProjectState, decorations: NonNullable<typeof composition.decorations>) => ({
+      ...project, ...applyPageComposition(project, pageId, { ...composition, decorations }),
+    });
+    const start = editLayers(base, [rays, sparkle]);
+    const local = editLayers(start, [{ ...sparkle, rotation: 15 }, rays]);
+    const external = editLayers(start, [{ ...rays, color: '#e23436' }, sparkle]);
+    Object.assign(external, applyPageRegionEdits(external, pageId, 'en-US',
+      [{ id: 'text-1', kind: 'text', action: 'update', text: 'Revised caption' }]));
+    const { state, conflict } = reconcileExternalProject(start, local, external);
+    const merged = getPageComposition(state, pageId)!;
+    expect(conflict).toBe(false);
+    expect(merged.decorations).toEqual([{ ...sparkle, rotation: 15 }, { ...rays, color: '#e23436' }]);
+    expect(getPageRegionText(state, pageId, merged.text_regions[0], 'en-US')).toBe('Revised caption');
   });
 
   it('preserves approvals by exact page and frame through a reorder, project reopen, and an unrelated preset sample update', () => {

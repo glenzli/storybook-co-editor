@@ -8,10 +8,14 @@ import {
 } from '../project/languages';
 import { getElectronicStoryPageCount, isPagePrintOnly } from '../project/pageSettings';
 import { getStoryboard } from '../project/storyboard';
+import { hasCompactablePunctuation } from '../story/storyTextFlow';
 import {
   buildStoryPages,
+  drawStoryPageText,
+  intersectStoryViewports,
   layoutStoryPageText,
   renderStoryPageArtworkToCanvas,
+  type StoryPage,
 } from '../utils/storyPageRenderer';
 import {
   buildPublicationManifest,
@@ -89,13 +93,20 @@ function base64ToBytes(value: string): Uint8Array {
   return bytes;
 }
 
-async function canvasToWebpBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+async function canvasToWebpBytes(canvas: HTMLCanvasElement, lossless = false): Promise<Uint8Array> {
   const pngBlob = await canvasToPng(canvas);
   const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
   const webpBase64 = await invoke<string>('encode_publication_webp', {
     pngBase64: bytesToBase64(pngBytes),
+    ...(lossless && { lossless }),
   });
   return base64ToBytes(webpBase64);
+}
+
+function usesTextImage(page: StoryPage): boolean {
+  return page.textLayers.some(layer => layer.text && (layer.spans?.length || layer.simulateBold
+    || layer.rotation || layer.opticalQuoteAlignment && layer.alignment === 'left'
+    || layer.punctuationSpacing === 'compact' && hasCompactablePunctuation(layer.text)));
 }
 
 export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages>[number]): PublishedTextLayer[] {
@@ -110,8 +121,9 @@ export function buildPublishedTextLayers(page: ReturnType<typeof buildStoryPages
   const pageClip = { x: 0, y: 0, width: page.width, height: page.height };
   return layouts.map(layout => ({
     id: layout.id,
-    text: layout.sourceText,
-    ...(layout.region ? { clip: layout.clip ?? pageClip } : {}),
+    text: layout.displayText ?? layout.sourceText,
+    ...(layout.displayText !== undefined && { sourceText: layout.sourceText }),
+    ...(layout.region ? { clip: layout.clip ? intersectStoryViewports(layout.clip, pageClip) : pageClip } : {}),
     // Encode the frozen physical line positions using the existing reader's center anchor.
     lines: layout.lines.map(line => ({
       text: line.text,
@@ -198,13 +210,27 @@ export async function exportWebPublication({
   const includeCopyright = languageStates.some(({ state }) => shouldIncludeCopyrightPage(state, 'electronic'));
   const sharedPages: Array<(typeof storyPages)[number] | null> = [...electronicPages];
   if (includeCopyright) sharedPages.splice(copyrightPageInsertionIndex(electronicPages), 0, null);
-  const totalPages = sharedPages.length;
   const resources: PublishedResource[] = [];
   const archiveAssets: PublicationArchiveAsset[] = [];
   const pages: PublishedPage[] = [];
   const pageIds = new Map<number, string>();
   const sourceOccurrences = new Map<string, number>();
   const storyPageIds = getStoryboard(projectState).page_ids;
+  const editions = languageStates.map(({ language, state }) => ({
+    language, state, storyPages: new Map(buildStoryPages(state, imageSources, resolveImageSource).map(page => [page.index, page])),
+  }));
+  const overlayCount = editions.reduce((total, edition) => total + electronicPages
+    .filter(page => usesTextImage(edition.storyPages.get(page.index)!)).length, 0);
+  const totalPages = sharedPages.length + overlayCount;
+  let completed = 0;
+  const recordImage = async (canvas: HTMLCanvasElement, path: string, bytes: Uint8Array): Promise<PublishedPage['image']> => {
+    const resource = { path, mimeType: 'image/webp' as const, bytes: bytes.byteLength, sha256: await sha256Hex(bytes) };
+    resources.push(resource);
+    archiveAssets.push({ path, dataBase64: bytesToBase64(bytes) });
+    onProgress?.({ current: ++completed, total: totalPages });
+    return { src: path, width: canvas.width, height: canvas.height, alt: null,
+      mimeType: resource.mimeType, bytes: resource.bytes, sha256: resource.sha256 };
+  };
 
   // Count source occurrences before filtering, so print-only changes do not change story IDs.
   for (const page of storyPages) {
@@ -229,45 +255,38 @@ export async function exportWebPublication({
       ctx.fillRect(0, 0, artworkCanvas.width, artworkCanvas.height);
     }
     const artworkBytes = await canvasToWebpBytes(artworkCanvas);
-    const sha256 = await sha256Hex(artworkBytes);
-
     pages.push({
       id: pageId,
       order: outputIndex,
-      image: {
-        src: artworkPath,
-        width: artworkCanvas.width,
-        height: artworkCanvas.height,
-        alt: null,
-        mimeType: 'image/webp',
-        bytes: artworkBytes.byteLength,
-        sha256,
-      },
+      image: await recordImage(artworkCanvas, artworkPath, artworkBytes),
     });
-    resources.push({
-      path: artworkPath,
-      mimeType: 'image/webp',
-      bytes: artworkBytes.byteLength,
-      sha256,
-    });
-    archiveAssets.push({ path: artworkPath, dataBase64: bytesToBase64(artworkBytes) });
-    onProgress?.({ current: outputIndex + 1, total: totalPages });
   }
 
-  const languages = languageStates.map(({ language, state }) => {
-    const languageStoryPages = new Map(buildStoryPages(state, imageSources, resolveImageSource).map(page => [page.index, page]));
-    const languagePages: PublishedLanguagePage[] = sharedPages.flatMap<PublishedLanguagePage>(page => {
+  const languages: Parameters<typeof buildPublicationManifest>[0]['languages'] = [];
+  for (const [editionIndex, { language, state, storyPages: languageStoryPages }] of editions.entries()) {
+    const languagePages: PublishedLanguagePage[] = [];
+    for (const [outputIndex, page] of sharedPages.entries()) {
       if (!page) {
-        return shouldIncludeCopyrightPage(state, 'electronic')
-          ? [{ id: copyrightPageId, role: 'copyright' as const,
-            textLayers: buildPublishedCopyrightTextLayers(buildPublicationPage(state)) }]
-          : [];
+        if (shouldIncludeCopyrightPage(state, 'electronic')) languagePages.push({
+          id: copyrightPageId, role: 'copyright', textLayers: buildPublishedCopyrightTextLayers(buildPublicationPage(state)),
+        });
+        continue;
       }
       const localized = languageStoryPages.get(page.index)!;
-      return [{ id: pageIds.get(page.index)!, role: localized.role, textLayers: buildPublishedTextLayers(localized) }];
-    });
-    return { language, projectState: state, pages: languagePages };
-  });
+      const published: PublishedLanguagePage = { id: pageIds.get(page.index)!, role: localized.role, textLayers: buildPublishedTextLayers(localized) };
+      if (usesTextImage(localized)) {
+        const canvas = document.createElement('canvas');
+        canvas.width = localized.width;
+        canvas.height = localized.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('PUBLICATION_CANVAS_UNAVAILABLE');
+        drawStoryPageText(ctx, localized, undefined, true);
+        published.textImage = await recordImage(canvas, `pages/text-${editionIndex + 1}-${outputIndex + 1}.webp`, await canvasToWebpBytes(canvas, true));
+      }
+      languagePages.push(published);
+    }
+    languages.push({ language, projectState: state, pages: languagePages });
+  }
   const manifest = await buildPublicationManifest({
     projectState,
     createdAt,

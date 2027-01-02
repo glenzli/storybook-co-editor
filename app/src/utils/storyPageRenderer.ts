@@ -2,11 +2,15 @@ import { createPigmentWash, drawPigmentWash, type PigmentPass } from '../text-de
 import { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, createAdaptiveWashPath, createSoftWashPath, effectsFromLegacyMode } from '../text-design/effects';
 export { getStoryTextReadabilityPaint, normalizeStoryTextWidthPercent, normalizeTextReadabilityStrength, resolveTextReadabilityMode, getStrokeColor, getBackdropColor } from '../text-design/effects';
 import type {
+  CaptionFormatting,
+  CaptionStyleSpan,
   ImageAdjustments,
+  PageDecoration,
   RegionRect,
   TextEffects,
   PageTextOverride,
   ProjectState,
+  PunctuationSpacing,
   TextAlignment,
   TextReadabilityMode,
   TextSettings,
@@ -17,8 +21,14 @@ import { getFontFamilyStack, normalizeFontWeight } from './fonts';
 import { getStoryPageRole, getStoryTags, parseStoryScript, type StoryPageRole } from '../story/script';
 import { normalizeStoryTextLineHeight, normalizeTextAlignment, STORY_TEXT_BOTTOM } from '../story/textLayout';
 import { getStoryboard } from '../project/storyboard';
-import { canMakeLegacyTextGeometryAutomatic, getPageComposition, getPageRegionText, getPageRegionTextStyle, requiresPageComposition } from '../project/pageComposition';
+import { canMakeLegacyTextGeometryAutomatic, getPageComposition, getPageRegionText, getPageRegionTextStyle,
+  normalizeTextRotation, regionTextKey, requiresPageComposition } from '../project/pageComposition';
 import { isPageTextHidden } from '../project/pageSettings';
+import { resolveCaptionSpans } from '../story/captionFormatting';
+import { visiblePageDecorations } from '../project/decorations';
+import { drawDecorations } from '../decorations/renderer';
+import { compactApostrophes, fontNeedsNarrowApostrophe, hasCompactablePunctuation, opticalQuoteOffset, shapeCaption, simulatedBoldStroke, wrapStoryText,
+  type ShapedCaptionLine, type StoryTextRun } from '../story/storyTextFlow';
 export { STORY_TEXT_BOTTOM, STORY_TEXT_LINE_HEIGHT } from '../story/textLayout';
 export const STORY_TEXT_DEFAULT_WIDTH_PERCENT = 90;
 export const STORY_TEXT_MIN_WIDTH_PERCENT = 30;
@@ -32,6 +42,7 @@ export interface StoryTextLayer {
   slot?: number;
   role?: 'author';
   rect?: RegionRect;
+  rotation?: number;
   autoHeight?: boolean;
   /** An older edition override has a fixed box and shares the height setting. */
   legacyFixedFrame?: true;
@@ -39,8 +50,12 @@ export interface StoryTextLayer {
   text: string;
   fontFamily: string;
   fontWeight: number;
+  simulateBold?: boolean;
   fontSize: number;
   lineHeightFactor?: number;
+  punctuationSpacing?: PunctuationSpacing;
+  opticalQuoteAlignment?: boolean;
+  spans?: CaptionStyleSpan[];
   color: string;
   alignment?: TextAlignment;
   readabilityMode: TextReadabilityMode;
@@ -72,6 +87,7 @@ export interface StoryPage {
   imageLayers?: StoryImageLayer[];
   backgroundColor?: string;
   textLayers: StoryTextLayer[];
+  decorations?: PageDecoration[];
   /** Retained for editor measurement, never drawn or included in publication. */
   hiddenTextLayers?: StoryTextLayer[];
   /** Empty legacy slots have no publishing layer but still need a selectable frame. */
@@ -90,14 +106,17 @@ export interface StoryTextLineLayout {
   x: number;
   y: number;
   width: number;
+  runs?: StoryTextRun[];
 }
 
 export interface StoryTextLayout {
   id: StoryTextLayer['id'];
   sourceText: string;
+  displayText?: string;
   fontFamily: string;
   fontFamilyStack: string;
   fontWeight: number;
+  boldStroke?: number;
   fontSize: number;
   lineHeight: number;
   color: string;
@@ -107,6 +126,7 @@ export interface StoryTextLayout {
   lines: StoryTextLineLayout[];
   bounds: StoryPageViewport;
   region?: StoryPageViewport;
+  rotation?: { degrees: number; x: number; y: number };
   /** The text-box clip when required. The page clips outlying paint otherwise. */
   clip?: StoryPageViewport;
   regionOverflow?: boolean;
@@ -160,6 +180,7 @@ export function getProAdjustments(adjustments?: ImageAdjustments): ProAdjustment
 export interface StoryTextTypography {
   fontFamily: string;
   fontWeight: number;
+  simulateBold?: boolean;
   fontSize: number;
   lineHeightFactor: number;
 }
@@ -173,9 +194,16 @@ export function resolveStoryTextTypography(
   return {
     fontFamily,
     fontWeight: normalizeFontWeight(fontFamily, overrides?.font_weight ?? settings?.font_weight),
+    ...((overrides?.simulate_bold ?? settings?.simulate_bold) && { simulateBold: true }),
     fontSize: overrides?.font_size || settings?.font_size || defaultFontSize,
     lineHeightFactor: normalizeStoryTextLineHeight(overrides?.line_height ?? settings?.line_height),
   };
+}
+
+export function resolvePunctuationSpacing(settings?: TextSettings, overrides?: PageTextOverride): PunctuationSpacing {
+  if (overrides?.punctuation_spacing) return overrides.punctuation_spacing;
+  if (overrides?.compact_apostrophes !== undefined) return overrides.compact_apostrophes ? 'apostrophes' : 'font';
+  return settings?.punctuation_spacing ?? (settings?.compact_apostrophes === false ? 'font' : 'apostrophes');
 }
 
 function buildTextLayer(
@@ -184,12 +212,17 @@ function buildTextLayer(
   settings: TextSettings | undefined,
   defaultFontSize: number,
   overrides?: PageTextOverride,
+  formatting?: CaptionFormatting,
 ): StoryTextLayer {
   const readabilityMode = overrides?.readability_mode ?? resolveTextReadabilityMode(settings);
+  const spans = resolveCaptionSpans(formatting, text);
   return {
     id,
     text,
     ...resolveStoryTextTypography(settings, defaultFontSize, overrides),
+    punctuationSpacing: resolvePunctuationSpacing(settings, overrides),
+    opticalQuoteAlignment: overrides?.optical_quote_alignment ?? settings?.optical_quote_alignment,
+    ...(spans.length > 0 && { spans }),
     color: (overrides?.text_color ?? settings?.text_color) || '#ffffff',
     alignment: normalizeTextAlignment(overrides?.text_align ?? settings?.text_align),
     readabilityMode,
@@ -255,9 +288,11 @@ export function buildStoryPages(
           const text = getPageRegionText(projectState, pageId, region);
           const { settings, overrides } = getPageRegionTextStyle(projectState, pageId, region);
           const layer: StoryTextLayer = {
-            ...buildTextLayer(region.id, text, settings, region.role === 'author' ? 16 : defaultFontSize, overrides),
+            ...buildTextLayer(region.id, text, settings, region.role === 'author' ? 16 : defaultFontSize, overrides,
+              projectState.region_text_overrides?.[regionTextKey(pageId, region.id)]?.formatting),
             slot: region.slot,
             role: region.role,
+            ...(region.rotation && { rotation: region.rotation }),
             ...(region.legacy_layout ? (!canMakeLegacyTextGeometryAutomatic(projectState, pageId, region.id) && { legacyFixedFrame: true })
               : { rect: region.rect, offsetX: 0, offsetY: 0,
               ...(region.auto_height !== undefined && { autoHeight: region.auto_height }) }),
@@ -270,6 +305,9 @@ export function buildStoryPages(
           index, role, width, height,
           image: imageLayers.find(layer => !layer.source.startsWith('blank://')) ?? legacyImage,
           imageLayers,
+          ...(composition.decorations?.length && { decorations: composition.decorations.map(layer => ({ ...layer,
+            ...(layer.source && { source: resolveSource(layer.source) }),
+          })) }),
           backgroundColor: composition.background_color || '#ffffff',
           ...(emptyLegacyTextLayers.length && { emptyLegacyTextLayers }),
           ...(textHidden ? { textLayers: [], hiddenTextLayers: textLayers } : { textLayers }),
@@ -282,8 +320,10 @@ export function buildStoryPages(
         ? projectState.title_text_settings
         : projectState.inner_text_settings;
     const pageOverride = role === 'body' ? projectState.page_text_overrides?.[String(index)] : undefined;
-    const layers = [buildTextLayer('main', parsed.pageText.get(index) ?? '', settings, defaultFontSize, pageOverride)];
-    if (role === 'cover') layers.push(buildTextLayer('author', author, projectState.author_text_settings, 16));
+    const layers = [buildTextLayer('main', parsed.pageText.get(index) ?? '', settings, defaultFontSize, pageOverride,
+      projectState.region_text_overrides?.[regionTextKey(pageId, 'text-1')]?.formatting)];
+    if (role === 'cover') layers.push(buildTextLayer('author', author, projectState.author_text_settings, 16, undefined,
+      projectState.region_text_overrides?.[regionTextKey(pageId, 'author')]?.formatting));
     const textLayers = layers.filter(layer => layer.text);
     const emptyLegacyTextLayers = layers.filter(layer => !layer.text);
 
@@ -296,88 +336,6 @@ export function buildStoryPages(
       ...(emptyLegacyTextLayers.length && { emptyLegacyTextLayers }),
       ...(textHidden ? { textLayers: [], hiddenTextLayers: textLayers } : { textLayers }),
     };
-  });
-}
-
-const graphemeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-const wrapSpace = /^[ \t\u1680\u2000-\u2006\u2008-\u200b\u205f\u3000]$/u;
-const noBreak = /^[\u00a0\u2007\u2011\u202f\u2060\ufeff]/u;
-const eastAsian = /^[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}！，．？：；％…‥]/u;
-const keepWithNext = /^[\p{Ps}\p{Pi}]/u;
-const keepWithPrevious = /^[\p{Pe}\p{Pf}\p{Terminal_Punctuation}%％…‥・･々〻ゝゞヽヾーｰぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰ-ㇿ]/u;
-const longDash = /^[\u2013\u2014]/u;
-const breakableHyphen = /^[-\u2010]/u;
-const apostrophe = /^['\u2019\u02bc]/u;
-const latinWord = /^[\p{scx=Latin}\p{N}]/u;
-
-function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, allowGraphemeFallback = true): string[] {
-  const fits = (line: string) => ctx.measureText(line).width <= maxWidth;
-
-  return text.split(/\r\n?|[\n\u2028\u2029]/u).flatMap(paragraph => {
-    if (fits(paragraph)) return [paragraph];
-
-    const graphemes = graphemeSegmenter
-      ? Array.from(graphemeSegmenter.segment(paragraph), part => part.segment)
-      : Array.from(paragraph);
-    const breaks: Array<{ end: number; nextStart: number; preferred: boolean }> = [];
-    let previous = '';
-    let firstText = 0;
-    let textEnd = 0;
-    let offset = 0;
-    for (const grapheme of graphemes) {
-      const start = offset;
-      offset += grapheme.length;
-      if (wrapSpace.test(grapheme)) continue;
-      if (!previous) {
-        firstText = start;
-      } else {
-        const spaceBetween = textEnd < start;
-        const joinedApostrophe = !spaceBetween && (apostrophe.test(previous) && latinWord.test(grapheme)
-          || latinWord.test(previous) && apostrophe.test(grapheme));
-        const joinedDash = !spaceBetween && longDash.test(previous) && longDash.test(grapheme);
-        const beforeHyphen = !spaceBetween && breakableHyphen.test(grapheme);
-        if (!keepWithNext.test(previous) && !keepWithPrevious.test(grapheme)
-          && !noBreak.test(previous) && !noBreak.test(grapheme)
-          && !joinedApostrophe && !joinedDash && !beforeHyphen) {
-          // Spaces stay inside a line and drop out at its soft break. Long
-          // dashes allow a break on either side and ordinary hyphens after.
-          const preferred = spaceBetween || eastAsian.test(previous) || eastAsian.test(grapheme)
-            || longDash.test(previous) || longDash.test(grapheme) || breakableHyphen.test(previous);
-          if (preferred || allowGraphemeFallback) breaks.push({ end: textEnd, nextStart: start, preferred });
-        }
-      }
-      previous = grapheme;
-      textEnd = offset;
-    }
-    if (!textEnd) return [''];
-    breaks.push({ end: textEnd, nextStart: paragraph.length, preferred: true });
-
-    const lines: string[] = [];
-    let start = 0;
-    let firstBreak = 0;
-    while (firstBreak < breaks.length) {
-      let next = firstBreak;
-      let preferred = -1;
-      while (next < breaks.length && fits(paragraph.slice(start, breaks[next].end))) {
-        if (breaks[next].preferred) preferred = next;
-        next += 1;
-      }
-      if (preferred === -1 && start < firstText) {
-        start = firstText;
-        continue;
-      }
-      // Legacy text can use an emergency grapheme boundary for a truly wide
-      // token. Explicit boxes contain only natural breaks here, so an overwide
-      // word survives intact and lets the box's adaptive font sizing fit it.
-      const chosen = preferred === -1 ? Math.max(firstBreak, next - 1) : preferred;
-      const { end, nextStart } = breaks[chosen];
-      const keepTrailingSpace = chosen === breaks.length - 1 && end < paragraph.length && fits(paragraph.slice(start));
-      lines.push(paragraph.slice(start, keepTrailingSpace ? paragraph.length : end));
-      start = nextStart;
-      firstBreak = chosen + 1;
-    }
-
-    return lines;
   });
 }
 
@@ -412,16 +370,53 @@ export function storyRegionViewport(rect: RegionRect, viewport: StoryPageViewpor
   };
 }
 
+export function intersectStoryViewports(rect: StoryPageViewport, page: StoryPageViewport): StoryPageViewport {
+  const x = Math.max(page.x, rect.x);
+  const y = Math.max(page.y, rect.y);
+  const right = Math.min(page.x + page.width, rect.x + rect.width);
+  const bottom = Math.min(page.y + page.height, rect.y + rect.height);
+  return {
+    x, y,
+    width: x === rect.x && right === rect.x + rect.width ? rect.width : Math.max(0, right - x),
+    height: y === rect.y && bottom === rect.y + rect.height ? rect.height : Math.max(0, bottom - y),
+  };
+}
+
+function measureCaptionLines(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, fontSize: number,
+  lineHeight: number, maxWidth: number, allowGraphemeFallback: boolean) {
+  if (layer.spans?.length || layer.punctuationSpacing === 'compact' && hasCompactablePunctuation(layer.text)) {
+    const rich = shapeCaption(ctx, layer, fontSize, lineHeight, maxWidth, allowGraphemeFallback);
+    if (layer.spans?.length || rich.punctuationTrimmed) {
+      return { displayText: rich.displayText, frozenLines: rich.lines.map(line => line.text),
+        widths: rich.lines.map(line => line.width), textHeight: rich.height, richLines: rich.lines, metrics: [] };
+    }
+  }
+  const displayText = layer.punctuationSpacing !== 'font' && layer.text.includes('’') && fontNeedsNarrowApostrophe(ctx)
+    ? compactApostrophes(layer.text, () => true) : layer.text;
+  const frozenLines = wrapStoryText(displayText, maxWidth, (start, end) => ctx.measureText(displayText.slice(start, end)).width,
+    allowGraphemeFallback).map(({ start, end }) => displayText.slice(start, end));
+  const metrics = frozenLines.map(line => ctx.measureText(line));
+  return { displayText, frozenLines, widths: metrics.map(metric => metric.width),
+    textHeight: frozenLines.length * lineHeight, richLines: undefined, metrics };
+}
+
+function scaleShapedLines(lines: ShapedCaptionLine[], scale: number): ShapedCaptionLine[] {
+  if (scale === 1) return lines;
+  return lines.map(line => ({
+    ...line, width: line.width * scale, baseline: line.baseline * scale, descent: line.descent * scale, opticalOffset: line.opticalOffset * scale,
+    runs: line.runs.map(run => ({ ...run, x: run.x * scale, y: run.y * scale, fontSize: run.fontSize * scale, boldStroke: run.boldStroke * scale })),
+  }));
+}
+
 function measureLegacyText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer, page: StoryPage,
   fontFamilyStack: string, viewport: StoryPageViewport, scale: number) {
   const fontSize = layer.fontSize * scale;
   const lineHeight = fontSize * normalizeStoryTextLineHeight(layer.lineHeightFactor);
   ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
   const maxWidth = Math.max(1, page.width * (layer.maxWidthPercent / 100) * scale);
-  const frozenLines = wrapText(ctx, layer.text, maxWidth);
   return {
-    fontSize, lineHeight, maxWidth, frozenLines,
-    widths: frozenLines.map(line => ctx.measureText(line).width),
+    ...measureCaptionLines(ctx, layer, fontSize, lineHeight, maxWidth, true),
+    fontSize, lineHeight, maxWidth,
     centerX: viewport.x + viewport.width / 2 + layer.offsetX * scale,
     bottomY: viewport.y + viewport.height - (STORY_TEXT_BOTTOM - layer.offsetY) * scale,
   };
@@ -448,11 +443,9 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
     const lineHeight = fontSize * lineHeightFactor;
     const inset = fontSize * TEXT_REGION_INSET_EM;
     const maxWidth = Math.max(1, Math.min(logicalWidth * layer.maxWidthPercent / 100, logicalWidth - inset * 2));
-    const frozenLines = wrapText(ctx, layer.text, maxWidth, false);
-    const metrics = frozenLines.map(line => ctx.measureText(line));
-    const widths = metrics.map(metric => metric.width);
+    const measured = measureCaptionLines(ctx, layer, fontSize, lineHeight, maxWidth, false);
+    const { metrics, widths, textHeight } = measured;
     const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
-    const textHeight = frozenLines.length * lineHeight;
     let extraTop = 0;
     let extraBottom = 0;
     if (autoHeight) {
@@ -469,7 +462,7 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
     const requiredHeight = textHeight + extraTop + extraBottom + inset * 2;
     const fits = maxLineWidth <= maxWidth && maxLineWidth + inset * 2 <= logicalWidth
       && requiredHeight <= logicalHeight;
-    return { fontSize, lineHeight, maxWidth, frozenLines, widths, maxLineWidth, inset, textHeight, extraTop, extraBottom, requiredHeight, fits };
+    return { ...measured, fontSize, lineHeight, maxWidth, maxLineWidth, inset, extraTop, extraBottom, requiredHeight, fits };
   };
   let result = measure(Math.max(1, layer.fontSize));
   if (!result.fits) {
@@ -503,6 +496,9 @@ function measureRegionText(ctx: CanvasRenderingContext2D, layer: StoryTextLayer,
     fontSize: result.fontSize * scale,
     lineHeight: result.lineHeight * scale,
     maxWidth,
+    displayText: result.displayText,
+    textHeight: result.textHeight * scale,
+    richLines: result.richLines && scaleShapedLines(result.richLines, scale),
     frozenLines: result.frozenLines,
     widths: result.widths.map(width => width * scale),
     centerX,
@@ -577,18 +573,30 @@ export function layoutStoryPageText(
     const measuredRegion = layer.rect
       ? measureRegionText(ctx, layer, page, fontFamilyStack, viewport, scale)
       : undefined;
-    const { fontSize, centerX, bottomY, maxWidth, frozenLines, widths, lineHeight } = measuredRegion
+    const degrees = normalizeTextRotation(layer.rotation);
+    // The projected legacy frame is also the one used for hit testing. Its
+    // center rotates the existing glyphs without activating explicit reflow.
+    const frame = degrees ? measuredRegion?.region ?? storyRegionViewport(projectLegacyTextFrame(ctx, layer, page,
+      fontFamilyStack, { x: 0, y: 0, width: page.width, height: page.height }), viewport) : undefined;
+    const { fontSize, centerX, bottomY, maxWidth, displayText, frozenLines, widths, lineHeight, textHeight: nominalTextHeight, richLines } = measuredRegion
       ?? measureLegacyText(ctx, layer, page, fontFamilyStack, viewport, scale);
     ctx.font = `${layer.fontWeight} ${fontSize}px ${fontFamilyStack}`;
+    ctx.textAlign = 'left';
     const maxLineWidth = widths.reduce((maximum, width) => Math.max(maximum, width), 0);
     const alignment = normalizeTextAlignment(layer.alignment);
     const anchorX = textAnchorAt(centerX, maxLineWidth, alignment);
-    const lines = frozenLines.map((text, lineIndex) => ({
-      text,
-      x: anchorX,
-      y: bottomY - (frozenLines.length - 1 - lineIndex) * lineHeight,
-      width: widths[lineIndex],
-    }));
+    const textTop = bottomY - nominalTextHeight - (measuredRegion?.extraTop ?? 0);
+    const lines = frozenLines.map((text, lineIndex): StoryTextLineLayout => {
+      const rich = richLines?.[lineIndex];
+      const quoteOffset = layer.opticalQuoteAlignment && alignment === 'left' ? rich?.opticalOffset ?? opticalQuoteOffset(ctx, text) : 0;
+      const x = anchorX - quoteOffset;
+      const width = widths[lineIndex];
+      if (!rich) return { text, x, y: bottomY - (frozenLines.length - 1 - lineIndex) * lineHeight, width };
+      const left = alignment === 'center' ? x - width / 2 : alignment === 'right' ? x - width : x;
+      const baseline = textTop + rich.baseline;
+      return { text, x, y: baseline + rich.descent, width,
+        runs: rich.runs.map(run => ({ ...run, x: left + run.x, y: baseline + run.y })) };
+    });
     const readability = getStoryTextReadabilityPaint(
       layer.readabilityMode,
       layer.color,
@@ -598,8 +606,6 @@ export function layoutStoryPageText(
     );
     const paddingX = readability.backdrop?.paddingX ?? 0;
     const paddingY = readability.backdrop?.paddingY ?? 0;
-    const nominalTextHeight = frozenLines.length * lineHeight;
-    const textTop = bottomY - nominalTextHeight - (measuredRegion?.extraTop ?? 0);
     const textHeight = nominalTextHeight + (measuredRegion?.extraTop ?? 0) + (measuredRegion?.extraBottom ?? 0);
     const boundWidth = Math.max(1, maxLineWidth);
     const bounds = { x: centerX - boundWidth / 2, y: textTop, width: boundWidth, height: textHeight };
@@ -638,9 +644,11 @@ export function layoutStoryPageText(
     return [{
       id: layer.id,
       sourceText: layer.text,
+      ...(displayText !== layer.text && { displayText }),
       fontFamily: layer.fontFamily,
       fontFamilyStack,
       fontWeight: layer.fontWeight,
+      ...(layer.simulateBold && !richLines && { boldStroke: simulatedBoldStroke(fontSize) }),
       fontSize,
       lineHeight,
       color: layer.color,
@@ -650,12 +658,26 @@ export function layoutStoryPageText(
       lines,
       bounds,
       ...(measuredRegion ? { region: measuredRegion.region, ...(measuredRegion.overflow && { regionOverflow: true }) } : {}),
+      ...(frame && { rotation: { degrees, x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 } }),
       ...(clip && { clip }),
       stroke: readability.stroke,
       shadow: readability.shadow,
       backdrop,
     }];
   });
+}
+
+export function rotateTextBounds(bounds: StoryPageViewport, rotation: StoryTextLayout['rotation']): StoryPageViewport {
+  if (!rotation) return bounds;
+  const radians = rotation.degrees * Math.PI / 180;
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const dx = bounds.x + bounds.width / 2 - rotation.x;
+  const dy = bounds.y + bounds.height / 2 - rotation.y;
+  const width = Math.abs(cosine) * bounds.width + Math.abs(sine) * bounds.height;
+  const height = Math.abs(sine) * bounds.width + Math.abs(cosine) * bounds.height;
+  return { x: rotation.x + cosine * dx - sine * dy - width / 2,
+    y: rotation.y + sine * dx + cosine * dy - height / 2, width, height };
 }
 
 export function drawStoryPageText(
@@ -668,8 +690,19 @@ export function drawStoryPageText(
   if (requireFit && layouts.some(layout => layout.regionOverflow)) throw new Error('PUBLICATION_TEXT_REGION_TOO_SMALL');
   layouts.forEach(layout => {
     ctx.save();
-    if (layout.region) {
-      const clip = layout.clip ?? viewport;
+    let clip = layout.clip;
+    if (layout.rotation) {
+      const { degrees, x, y } = layout.rotation;
+      ctx.beginPath();
+      ctx.rect(viewport.x, viewport.y, viewport.width, viewport.height);
+      ctx.clip();
+      ctx.translate(x, y);
+      ctx.rotate(degrees * Math.PI / 180);
+      ctx.translate(-x, -y);
+    } else if (layout.region) {
+      clip = clip ? intersectStoryViewports(clip, viewport) : viewport;
+    }
+    if (clip) {
       ctx.beginPath();
       ctx.rect(clip.x, clip.y, clip.width, clip.height);
       ctx.clip();
@@ -677,6 +710,21 @@ export function drawStoryPageText(
     ctx.font = `${layout.fontWeight} ${layout.fontSize}px ${layout.fontFamilyStack}`;
     ctx.textAlign = layout.alignment;
     ctx.textBaseline = layout.baseline;
+    const paintText = (paint: (text: string, x: number, y: number, boldStroke: number, color: string) => void) => {
+      for (const line of layout.lines) {
+        if (!line.runs) {
+          paint(line.text, line.x, line.y, layout.boldStroke ?? 0, layout.color);
+          continue;
+        }
+        for (const run of line.runs) {
+          ctx.font = `${run.fontWeight} ${run.fontSize}px ${run.fontFamilyStack}`;
+          ctx.textBaseline = 'alphabetic';
+          ctx.textAlign = 'left';
+          ctx.direction = run.direction;
+          paint(run.text, run.x, run.y, run.boldStroke, run.color ?? layout.color);
+        }
+      }
+    };
 
     if (layout.backdrop?.kind === 'wash' && layout.backdrop.path) {
       const wash = layout.backdrop;
@@ -699,30 +747,32 @@ export function drawStoryPageText(
     if (layout.shadow) {
       ctx.save();
       ctx.strokeStyle = layout.shadow.color;
-      ctx.lineWidth = layout.shadow.spread * 2;
       ctx.lineJoin = 'round';
       ctx.shadowColor = layout.shadow.color;
       ctx.shadowBlur = layout.shadow.blur;
-      for (const line of layout.lines) {
-        ctx.strokeText(line.text, line.x, line.y);
-      }
+      const spread = layout.shadow.spread * 2;
+      paintText((text, x, y, boldStroke) => { ctx.lineWidth = spread + boldStroke; ctx.strokeText(text, x, y); });
       ctx.restore();
     }
 
     if (layout.stroke) {
       ctx.strokeStyle = layout.stroke.color;
-      ctx.lineWidth = layout.stroke.width;
       ctx.lineJoin = layout.stroke.lineJoin;
       ctx.miterLimit = 2;
-      for (const line of layout.lines) {
-        ctx.strokeText(line.text, line.x, line.y);
-      }
+      const outline = layout.stroke.width;
+      paintText((text, x, y, boldStroke) => { ctx.lineWidth = outline + boldStroke; ctx.strokeText(text, x, y); });
     }
 
-    ctx.fillStyle = layout.color;
-    for (const line of layout.lines) {
-      ctx.fillText(line.text, line.x, line.y);
-    }
+    ctx.lineJoin = 'round';
+    paintText((text, x, y, boldStroke, color) => {
+      if (boldStroke) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = boldStroke;
+        ctx.strokeText(text, x, y);
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+    });
     ctx.restore();
   });
 }
@@ -801,8 +851,9 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimensi
   ctx.fillRect(0, 0, width, height);
 
   const viewport = { x: 0, y: 0, width, height };
+  const { layers: decorations, replacesArt } = visiblePageDecorations(page.decorations);
   try {
-    for (const layer of page.imageLayers ?? [page.image]) {
+    for (const layer of replacesArt ? [] : page.imageLayers ?? [page.image]) {
       signal?.throwIfAborted();
       const region = layer.rect ? storyRegionViewport(layer.rect, viewport) : viewport;
       if (layer.rect && layer.backgroundColor !== 'transparent') {
@@ -838,6 +889,7 @@ export async function renderStoryPageArtworkToCanvas(page: StoryPage, maxDimensi
         processed.width = processed.height = 0;
       }
     }
+    if (decorations.length) await drawDecorations(ctx, decorations, width, height, signal);
   } catch (error) {
     canvas.width = canvas.height = 0;
     throw error;

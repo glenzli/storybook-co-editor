@@ -1,3 +1,4 @@
+import { decorationAssetSources, MAX_PAGE_DECORATIONS } from './decorations';
 import type {
   PageComposition, PageImageRegion, PageLayoutPreset, PageRegionEdit, PageRegionKind,
   PageTextOverride, PageTextRegion, ProjectLanguage, ProjectState, RegionRect, RegionTextOverride, TextSettings,
@@ -17,6 +18,7 @@ export type {
 } from './model';
 
 export const MAX_PAGE_REGIONS_PER_KIND = 16;
+export const MIN_PAGE_REGION_SIZE = .01;
 const FULL_PAGE: RegionRect = { x: 0, y: 0, width: 1, height: 1 };
 const CAPTION_RECT: RegionRect = { x: 0.05, y: 0.68, width: 0.9, height: 0.28 };
 const AUTHOR_RECT: RegionRect = { x: 0.05, y: 0.91, width: 0.9, height: 0.07 };
@@ -48,20 +50,27 @@ export function newPageRegionId(kind: PageRegionKind): string {
   return kind + '-' + crypto.randomUUID();
 }
 
+/** A caption can cross a side of the page while retaining a selectable overlap. */
+export function regionHorizontalLimits(width: number, kind: PageRegionKind = 'image') {
+  return kind === 'text' ? { min: MIN_PAGE_REGION_SIZE - width, max: 1 - MIN_PAGE_REGION_SIZE }
+    : { min: 0, max: 1 - width };
+}
+
 /** Reject out-of-bounds geometry instead of quietly replacing a different area. */
-export function getRegionRect(previous: RegionRect, changes?: Partial<RegionRect>): RegionRect {
+export function getRegionRect(previous: RegionRect, changes?: Partial<RegionRect>, kind: PageRegionKind = 'image'): RegionRect {
   if (!changes) return { ...previous };
   if (Object.keys(changes).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
     throw new Error('INVALID_REGION_RECT');
   }
   const { x, y, width, height } = { ...previous, ...changes };
-  if (![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width < 0.01 || height < 0.01
-    || x + width > 1.000000001 || y + height > 1.000000001) {
+  const limits = regionHorizontalLimits(Math.min(width, 1), kind);
+  if (![x, y, width, height].every(Number.isFinite) || y < 0 || width < MIN_PAGE_REGION_SIZE || height < MIN_PAGE_REGION_SIZE
+    || width > 1 + 1e-9 || x < limits.min - (kind === 'text' ? 1e-9 : 0) || x > limits.max + 1e-9 || y + height > 1 + 1e-9) {
     throw new Error('INVALID_REGION_RECT');
   }
   const boundedWidth = Math.min(width, 1);
   const boundedHeight = Math.min(height, 1);
-  return { x: Math.min(x, 1 - boundedWidth), y: Math.min(y, 1 - boundedHeight),
+  return { x: Math.max(limits.min, Math.min(x, limits.max)), y: Math.min(y, 1 - boundedHeight),
     width: boundedWidth, height: boundedHeight };
 }
 
@@ -172,6 +181,7 @@ function cloneComposition(composition: PageComposition): PageComposition {
     image_regions: composition.image_regions.map(region => ({ ...region, rect: { ...region.rect },
       ...(region.adjustments && { adjustments: { ...region.adjustments } }) })),
     text_regions: composition.text_regions.map(region => ({ ...region, rect: { ...region.rect } })),
+    ...(composition.decorations && { decorations: composition.decorations.map(layer => ({ ...layer, rect: { ...layer.rect } })) }),
     ...(composition.retired_region_ids && { retired_region_ids: [...composition.retired_region_ids] }),
   };
 }
@@ -209,7 +219,8 @@ function addScriptRegions(state: ProjectState, index: number, composition: PageC
   }
 }
 
-function basePageComposition(state: ProjectState, pageId: string, language?: string): PageComposition | undefined {
+/** Logical slots and shared geometry, before the edition's individual rectangles are applied. */
+export function getSharedPageComposition(state: ProjectState, pageId: string, language?: string): PageComposition | undefined {
   const index = pageIndex(state, pageId);
   if (index < 0) return undefined;
   const stored = state.page_compositions?.[pageId];
@@ -220,7 +231,7 @@ function basePageComposition(state: ProjectState, pageId: string, language?: str
 
 /** Effective canonical or legacy composition, with geometry resolved for the selected edition. */
 export function getPageComposition(state: ProjectState, pageId: string, language?: string): PageComposition | undefined {
-  const composition = basePageComposition(state, pageId, language);
+  const composition = getSharedPageComposition(state, pageId, language);
   if (!composition) return undefined;
   const overrides = languageContent(state, language).region_text_overrides;
   for (const region of composition.text_regions) {
@@ -280,6 +291,7 @@ export function getActiveArtworkSources(state: ProjectState): Set<string> {
     const composition = state.page_compositions?.[id];
     if (composition) {
       composition.image_regions.forEach(region => { if (isArtworkSource(region.source)) sources.add(region.source); });
+      decorationAssetSources(composition).forEach(source => sources.add(source));
     } else if (isArtworkSource(state.visible_images[index])) {
       sources.add(state.visible_images[index]);
     }
@@ -360,11 +372,13 @@ function validatePageComposition(composition: PageComposition, index: number) {
     if (!isPageRegionId(id) || ids.has(id)) throw new Error('INVALID_PAGE_COMPOSITION');
     ids.add(id);
   }
-  for (const region of [...composition.image_regions, ...composition.text_regions]) {
-    if (!isPageRegionId(region.id) || ids.has(region.id)) throw new Error('INVALID_PAGE_COMPOSITION');
-    ids.add(region.id);
-    checkedName(region.name);
-    getRegionRect(FULL_PAGE, region.rect);
+  for (const [kind, regions] of [['image', composition.image_regions], ['text', composition.text_regions]] as const) {
+    for (const region of regions) {
+      if (!isPageRegionId(region.id) || ids.has(region.id)) throw new Error('INVALID_PAGE_COMPOSITION');
+      ids.add(region.id);
+      checkedName(region.name);
+      getRegionRect(FULL_PAGE, region.rect, kind);
+    }
   }
   for (const region of composition.text_regions) {
     if (!Number.isSafeInteger(region.slot) || region.slot < 0 || slots.has(region.slot)
@@ -373,6 +387,12 @@ function validatePageComposition(composition: PageComposition, index: number) {
       throw new Error('INVALID_PAGE_COMPOSITION');
     }
     slots.add(region.slot);
+  }
+  if ((composition.decorations?.length ?? 0) > MAX_PAGE_DECORATIONS) throw new Error('TOO_MANY_DECORATIONS');
+  for (const layer of composition.decorations ?? []) {
+    if (!isPageRegionId(layer.id) || ids.has(layer.id) || (!layer.shape && !layer.source)) throw new Error('INVALID_PAGE_COMPOSITION');
+    ids.add(layer.id);
+    getRegionRect(FULL_PAGE, layer.rect);
   }
 }
 
@@ -443,7 +463,7 @@ function collapseRegionOverrides(overrides: ProjectLanguage['region_text_overrid
   if (next[key]?.rect) {
     const primary = { ...next[key] };
     delete primary.rect;
-    if (primary.style) next[key] = primary;
+    if (primary.style || primary.formatting) next[key] = primary;
     else delete next[key];
   }
   return next;
@@ -486,7 +506,7 @@ export function setPageLayout(state: ProjectState, pageId: string, preset: PageL
   keepImageRegionId?: string): Partial<ProjectState> {
   if (!isPageLayoutPreset(preset)) throw new Error('INVALID_PAGE_LAYOUT');
   if (keepImageRegionId !== undefined && (preset !== 'single' || !isPageRegionId(keepImageRegionId))) throw new Error('INVALID_PAGE_LAYOUT');
-  const composition = basePageComposition(state, pageId);
+  const composition = getSharedPageComposition(state, pageId);
   if (!composition) throw new Error('PAGE_NOT_FOUND');
   if (keepImageRegionId !== undefined && !composition.image_regions.some(region => region.id === keepImageRegionId)) {
     throw new Error('REGION_NOT_FOUND');
@@ -547,6 +567,12 @@ function validateTextEdit(edit: PageRegionEdit) {
   }
 }
 
+export function normalizeTextRotation(rotation = 0): number {
+  if (!Number.isFinite(rotation)) return 0;
+  const degrees = rotation % 360;
+  return degrees < -180 ? degrees + 360 : degrees >= 180 ? degrees - 360 : degrees || 0;
+}
+
 function cleanRegionOverride(overrides: ProjectLanguage['region_text_overrides'], key: string) {
   if (!overrides || !Object.prototype.hasOwnProperty.call(overrides, key)) return overrides;
   const result = { ...overrides };
@@ -586,11 +612,11 @@ function editTextRegion(
     const override: RegionTextOverride = {
       ...previous,
       ...(edit.style && { style: { ...previous?.style, ...edit.style } }),
-      ...(edit.language_rect && { rect: getRegionRect(previous?.rect || region.rect, edit.language_rect) }),
+      ...(edit.language_rect && { rect: getRegionRect(previous?.rect || region.rect, edit.language_rect, 'text') }),
     };
     if (edit.clear_language_rect) delete override.rect;
     changes.region_text_overrides = { ...content.region_text_overrides };
-    if (override.rect || override.style) changes.region_text_overrides[key] = override;
+    if (override.rect || override.style || override.formatting) changes.region_text_overrides[key] = override;
     else delete changes.region_text_overrides[key];
   }
   if (!Object.keys(changes).length) return state;
@@ -610,7 +636,7 @@ export function applyPageRegionEdits(
   state: ProjectState, pageId: string, language: string, edits: PageRegionEdit[],
 ): Partial<ProjectState> {
   const index = pageIndex(state, pageId);
-  const composition = basePageComposition(state, pageId, language);
+  const composition = getSharedPageComposition(state, pageId, language);
   if (!composition || index < 0) throw new Error('PAGE_NOT_FOUND');
   if (!getProjectLanguageTags(state).includes(language)) throw new Error('LANGUAGE_NOT_FOUND');
   const storedTextIds = new Set(state.page_compositions?.[pageId]?.text_regions.map(region => region.id));
@@ -620,6 +646,8 @@ export function applyPageRegionEdits(
     if (!isPageRegionId(edit.id) || !['image', 'text'].includes(edit.kind)
       || !['create', 'update', 'remove'].includes(edit.action)) throw new Error('INVALID_REGION_EDIT');
     if (edit.auto_height !== undefined && (typeof edit.auto_height !== 'boolean'
+      || edit.kind !== 'text' || edit.action === 'remove')) throw new Error('INVALID_REGION_EDIT');
+    if (edit.rotation !== undefined && (!Number.isFinite(edit.rotation) || Math.abs(edit.rotation) > 180
       || edit.kind !== 'text' || edit.action === 'remove')) throw new Error('INVALID_REGION_EDIT');
     if (Object.prototype.hasOwnProperty.call(edit, 'source') || (edit.clear_artwork !== undefined
       && (edit.clear_artwork !== true || edit.kind !== 'image' || edit.action !== 'update'
@@ -678,7 +706,7 @@ export function applyPageRegionEdits(
       const region = text || (role === 'author' ? defaultAuthorRegion(edit.id) : defaultTextRegion(edit.id, slot));
       if (edit.name !== undefined) region.name = checkedName(edit.name);
       if (edit.rect) {
-        region.rect = getRegionRect(region.rect, edit.rect);
+        region.rect = getRegionRect(region.rect, edit.rect, 'text');
         makeTextGeometryExplicit(region, storedTextIds.has(region.id));
       }
       if (edit.auto_height !== undefined) {
@@ -686,6 +714,11 @@ export function applyPageRegionEdits(
         // Local geometry activates only the selected edition. Other editions
         // without their own rect still render their saved legacy positions.
         if (!edit.language_rect) delete region.legacy_layout;
+      }
+      if (edit.rotation !== undefined) {
+        const rotation = normalizeTextRotation(edit.rotation);
+        if (rotation) region.rotation = rotation;
+        else delete region.rotation;
       }
       if (!text) composition.text_regions.push(region);
       next = editTextRegion(next, pageId, index, language, region, edit);
@@ -715,7 +748,7 @@ export function adoptPageRegionArtwork(
   if (!isArtworkSource(source) || /[\\/\0]/.test(source) || source === '.' || source === '..') {
     throw new Error('INVALID_REGION_ARTWORK');
   }
-  const composition = basePageComposition(state, pageId);
+  const composition = getSharedPageComposition(state, pageId);
   const region = composition?.image_regions.find(item => item.id === regionId);
   if (!composition || !region) throw new Error('REGION_NOT_FOUND');
   region.source = source;

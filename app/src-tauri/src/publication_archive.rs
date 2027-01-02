@@ -15,6 +15,7 @@ const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const COPYRIGHT_PUBLICATION_FORMAT_VERSION: &str = "20260908.02";
 const PUBLICATION_FORMAT_VERSION: &str = "20261222.01";
+const TEXT_IMAGE_PUBLICATION_FORMAT_VERSION: &str = "20270101.01";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +77,19 @@ struct ManifestLanguagePage {
     role: String,
     #[serde(rename = "textLayers")]
     text_layers: Vec<ManifestTextLayer>,
+    #[serde(rename = "textImage", default)]
+    text_image: Option<ManifestTextImage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestTextImage {
+    src: String,
+    width: u64,
+    height: u64,
+    mime_type: String,
+    bytes: usize,
+    sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +253,7 @@ fn validate_manifest(
                 | "20260908.01"
                 | COPYRIGHT_PUBLICATION_FORMAT_VERSION
                 | PUBLICATION_FORMAT_VERSION
+                | TEXT_IMAGE_PUBLICATION_FORMAT_VERSION
         )
     {
         return Err(invalid("unsupported publication format"));
@@ -253,17 +268,20 @@ fn validate_manifest(
         return Err(invalid("publication languages are missing"));
     }
     let mut language_tags = HashSet::new();
-    for language in &manifest.languages {
+    let text_image_format = manifest.format_version == TEXT_IMAGE_PUBLICATION_FORMAT_VERSION;
+    let region_format = text_image_format || manifest.format_version == PUBLICATION_FORMAT_VERSION;
+    let mut text_images = Vec::new();
+    for (edition_index, language) in manifest.languages.iter().enumerate() {
         if language.language.is_empty()
             || !language.publication.is_object()
             || !language_tags.insert(language.language.as_str())
         {
             return Err(invalid("publication language is invalid"));
         }
-        if matches!(
-            manifest.format_version.as_str(),
-            COPYRIGHT_PUBLICATION_FORMAT_VERSION | PUBLICATION_FORMAT_VERSION
-        ) {
+        if !text_image_format && language.pages.iter().any(|page| page.text_image.is_some()) {
+            return Err(invalid("publication format does not support text images"));
+        }
+        if region_format || manifest.format_version == COPYRIGHT_PUBLICATION_FORMAT_VERSION {
             let mut previous = None;
             if language.pages.is_empty() {
                 return Err(invalid("publication language pages are empty"));
@@ -281,11 +299,7 @@ fn validate_manifest(
                 }
                 let max_layers = match language_page.role.as_str() {
                     "copyright" => 128,
-                    "cover" | "title" | "body"
-                        if manifest.format_version == PUBLICATION_FORMAT_VERSION =>
-                    {
-                        16
-                    }
+                    "cover" | "title" | "body" if region_format => 16,
                     "cover" | "title" | "body" => 2,
                     _ => return Err(invalid("publication page role is invalid")),
                 };
@@ -299,15 +313,28 @@ fn validate_manifest(
                                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
                             })
                             || !layer_ids.insert(layer.id.as_str())
-                            || layer.clip.as_ref().is_some_and(|clip| {
-                                manifest.format_version != PUBLICATION_FORMAT_VERSION
-                                    || !clip.fits(&manifest.canvas)
-                            })
+                            || layer
+                                .clip
+                                .as_ref()
+                                .is_some_and(|clip| !region_format || !clip.fits(&manifest.canvas))
                     })
                 {
                     return Err(invalid(
                         "publication text layers exceed the limit or have invalid IDs or clips",
                     ));
+                }
+                if let Some(image) = &language_page.text_image {
+                    let path = format!("pages/text-{}-{}.webp", edition_index + 1, index + 1);
+                    if language_page.role == "copyright"
+                        || language_page.text_layers.is_empty()
+                        || image.src != path
+                        || image.mime_type != "image/webp"
+                        || image.width != manifest.canvas.width
+                        || image.height != manifest.canvas.height
+                    {
+                        return Err(invalid("invalid publication text image"));
+                    }
+                    text_images.push(image);
                 }
                 previous = Some(index);
             }
@@ -360,8 +387,8 @@ fn validate_manifest(
         ));
     }
 
-    if manifest.pages.len() != manifest.resources.len() {
-        return Err(invalid("each page must have one artwork resource"));
+    if manifest.pages.len() + text_images.len() != manifest.resources.len() {
+        return Err(invalid("publication images do not match the resources"));
     }
 
     let mut resources = BTreeMap::new();
@@ -389,6 +416,16 @@ fn validate_manifest(
             return Err(invalid(format!(
                 "page resource {} does not match",
                 page.image.src
+            )));
+        }
+    }
+    for image in text_images {
+        if !resources.get(&image.src).is_some_and(|resource| {
+            image.bytes == resource.bytes && image.sha256 == resource.sha256
+        }) {
+            return Err(invalid(format!(
+                "text image resource {} does not match",
+                image.src
             )));
         }
     }

@@ -3,14 +3,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { confirm as confirmDialog, save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
-import { Image as ImageIcon, BookOpen, LayoutTemplate, Type } from 'lucide-react';
+import { Image as ImageIcon, BookOpen, LayoutTemplate, Shapes, Type } from 'lucide-react';
 import { getPaletteSync } from 'colorthief';
 import { useTranslation } from 'react-i18next';
 import { useProject } from './ProjectContext';
 import { canDispatchAppShortcut, readShortcutDispatchContext, shortcutActionForEvent } from './editor/keyboardShortcuts';
 import { EditorMenuContext, EditorMenuStore, useEditorMenu } from './editor/editorMenus';
 import { useKeyboardShortcuts } from './components/shortcuts/KeyboardShortcutProvider';
-import type { ElectronicPdfSettings, PageLayoutPreset, PageRegionEdit, PageRegionKind, ProjectState, RegionRect } from './project/model';
+import type { CaptionStyle, DecorationShape, ElectronicPdfSettings, PageDecoration, PageLayoutPreset, PageRegionEdit, PageRegionKind, ProjectState, RegionRect } from './project/model';
 import {
   addProjectLanguage,
   DEFAULT_PROJECT_LANGUAGE,
@@ -26,6 +26,7 @@ import {
   updateProjectLanguageScript,
 } from './project/languages';
 import { createLogger } from './utils/logger';
+import { useScrollPan } from './hooks/useScrollPan';
 import PrintScreen from './PrintScreen';
 import { EditorHeader } from './components/EditorHeader';
 import { EditorStatusBar } from './components/EditorStatusBar';
@@ -35,9 +36,13 @@ import { ArtworkTransferDialog } from './components/ArtworkTransferDialog';
 import { RightSidebar } from './components/RightSidebar';
 import { CanvasTools, type CanvasTool } from './components/CanvasTools';
 import { CompositionCanvas } from './components/CompositionCanvas';
-import { canClearRegionSelectionOnEscape, compositionRegions, regionForCanvasTool, regionLabel, sameRegionRect, selectedFullPageArtwork,
-  type CompositionRegion } from './components/canvas-tools/compositionGeometry';
-import { regionGeometryEdit, useStoryRegionRects } from './components/canvas-tools/storyRegionRects';
+import { DecorationInspector } from './components/DecorationInspector';
+import { useDecorationExchange, type ChangeDecorations } from './editor/useDecorationExchange';
+import { newDecoration, restoreDecorationSource } from './project/decorations';
+import { canClearRegionSelectionOnEscape, centerRegionRect, compositionRegions, regionForCanvasTool, regionLabel, sameRegionRect, selectedFullPageArtwork,
+  type CenterAxis, type CompositionRegion } from './components/canvas-tools/compositionGeometry';
+import { measureEditedRegionRect, measureNewCaptionHeight, regionGeometryEdit, useStoryRegionRects } from './components/canvas-tools/storyRegionRects';
+import { editPageTextGroups, formatPageCaption, type CaptionSelection, type PageTextGroupEdit } from './project/pageTextEditing';
 import { ProjectConfigurationDialog } from './components/ProjectConfigurationDialog';
 import { ScriptPanel, type ScriptDraftRequest } from './components/right-sidebar/ScriptPanel';
 import './components/canvasWorkspace.css';
@@ -75,7 +80,8 @@ import { artworkClipboardAction, artworkClipboardFocus, useArtworkClipboard, typ
 import { planAnchoredImageImport, type ImageImportAnchor, type ImageImportResult, type ImportedImage } from './editor/localImageImport';
 import { useLocalImageImport, type ImageDropRoute } from './editor/useLocalImageImport';
 import { getStoryboard } from './project/storyboard';
-import { applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getPageComposition, newPageRegionId, setPageLayout } from './project/pageComposition';
+import { applyPageComposition, applyPageRegionEdits, ARTWORK_TRASH_LIMIT, getPageComposition, getSharedPageComposition,
+  newPageRegionId, normalizeTextRotation, setPageLayout } from './project/pageComposition';
 import { reconcileExternalProject } from './project/reconcile';
 import { canAutoSizeCanvas, DEFAULT_CANVAS_SIZE } from './project/canvasSize';
 import { useStudioBridge } from './storyboard/useStudioBridge';
@@ -300,6 +306,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const [canvasScale, setCanvasScale] = useState(1);
+  const [canvasFitScale, setCanvasFitScale] = useState(1);
   const [extractedColors, setExtractedColors] = useState<string[]>([]);
 
 
@@ -330,6 +337,52 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const globalScript = activeProjectState?.global_script || '';
   const selectedComposition = useMemo(() => activeProjectState && selectedPageId
     ? getPageComposition(activeProjectState, selectedPageId) : undefined, [activeProjectState, selectedPageId]);
+  const [decorationSelection, setDecorationSelection] = useState<{ pageId: string; id: string } | null>(null);
+  const decorations = selectedComposition?.decorations ?? [];
+  const selectedDecoration = decorationSelection?.pageId === selectedPageId
+    ? decorations.find(layer => layer.id === decorationSelection?.id) : undefined;
+  const selectDecoration = (id: string | null) => setDecorationSelection(id && selectedPageId ? { pageId: selectedPageId, id } : null);
+  const changeDecorations: ChangeDecorations = (pageId, change) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return false;
+    const composition = getSharedPageComposition(snapshot.state, pageId, resolvedContentLanguage);
+    if (!composition) throw new Error('PAGE_NOT_FOUND');
+    const previous = composition.decorations ?? [];
+    const next = change(previous, snapshot.state, composition);
+    if (JSON.stringify(next) === JSON.stringify(previous)) return false;
+    return Boolean(updateProjectState(applyPageComposition(snapshot.state, pageId, { ...composition, decorations: next }), {
+      workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
+    }));
+  };
+  const decorationExchange = useDecorationExchange({ assets, project: projectState, language: resolvedContentLanguage,
+    changeDecorations, model: isCodexAvailable && models.codexSelection.model ? models.codexSelection : undefined });
+  const editCurrentDecorations = (change: (layers: PageDecoration[]) => PageDecoration[]) => {
+    if (!selectedPageId) return false;
+    try { return changeDecorations(selectedPageId, change); }
+    catch (error) { alert(localizeAppError(error)); return false; }
+  };
+  const addDecoration = (shape: DecorationShape) => {
+    const layer = newDecoration({ shape });
+    if (editCurrentDecorations(layers => [...layers, layer])) selectDecoration(layer.id);
+  };
+  const changeDecoration = (original: PageDecoration, changes: Partial<PageDecoration>) => {
+    editCurrentDecorations(layers => layers.map(layer => layer.id === original.id && sameRegionRect(layer.rect, original.rect)
+      && layer.rotation === original.rotation ? { ...layer, ...changes } : layer));
+  };
+  const removeDecoration = (id: string) => {
+    if (editCurrentDecorations(layers => layers.filter(layer => layer.id !== id))) selectDecoration(null);
+  };
+  const reorderDecoration = (id: string, direction: number) => {
+    editCurrentDecorations(layers => {
+      const index = layers.findIndex(layer => layer.id === id);
+      const nextIndex = index + direction;
+      if (index < 0 || nextIndex < 0 || nextIndex >= layers.length) return layers;
+      const ordered = [...layers];
+      const [layer] = ordered.splice(index, 1);
+      ordered.splice(nextIndex, 0, layer);
+      return ordered;
+    });
+  };
   const selectedRegionId = regionSelection && regionSelection.workspaceId === activeWorkspaceId && regionSelection.pageId === selectedPageId
     && selectedComposition && compositionRegions(selectedComposition).some(region => region.id === regionSelection.regionId)
     ? regionSelection.regionId : null;
@@ -581,6 +634,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const selectedPlaceholder = selectedIdx === null ? undefined : storyPlaceholders[selectedIdx];
   if (!images.length && rightWorkspace.tool) setRightWorkspace({ tool: null, active: 'conversation' });
   const regionSelectionCanClear = composed || Boolean(activeCanvasTool);
+  const removingRegion = useRef(false);
 
   const editRegions = (edits: PageRegionEdit[]): boolean => {
     const snapshot = getProjectSnapshot();
@@ -591,11 +645,32 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         workspaceId: snapshot.workspace_id, expectedLastModified: state.last_modified,
       });
       if (!updated) return false;
-      if (edits.some(edit => edit.action === 'remove' && edit.id === selectedRegionId)) clearRegionSelection();
+      if (edits.some(edit => edit.action === 'remove' && edit.id === selectedRegionId)) clearCanvasSelection();
       return true;
     } catch (error) {
       alert(localizeAppError(error));
       return false;
+    }
+  };
+  const removeRegion = async ({ id, kind }: CompositionRegion) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || !selectedPageId || removingRegion.current) return;
+    const title = t(kind === 'text' ? 'layout.removeTextRegion' : 'layout.removeRegion');
+    removingRegion.current = true;
+    try {
+      const confirmed = await confirmDialog(t(kind === 'text' ? 'layout.removeTextConfirm' : 'layout.removeImageConfirm'), {
+        title, kind: 'warning', okLabel: title, cancelLabel: t('common.cancel'),
+      });
+      if (!confirmed) return;
+      const live = getProjectSnapshot();
+      if (!live || live.workspace_id !== snapshot.workspace_id || getSelectedPageId(live.state) !== selectedPageId) return;
+      const composition = getPageComposition(live.state, selectedPageId, resolvedContentLanguage);
+      const regions = kind === 'text' ? composition?.text_regions : composition?.image_regions;
+      if (regions?.some(region => region.id === id)) editRegions([{ id, kind, action: 'remove' }]);
+    } catch (error) {
+      alert(localizeAppError(error));
+    } finally {
+      removingRegion.current = false;
     }
   };
   const chooseLayout = (preset: PageLayoutPreset): boolean => {
@@ -662,15 +737,56 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
     });
   };
+  const changePageTextGroups = (pageId: string, operation: PageTextGroupEdit, script: string, expected: string) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || pageId !== selectedPageId
+        || pageId !== getSelectedPageId(snapshot.state)
+        || getProjectLanguage(snapshot.state, resolvedContentLanguage).script !== expected) throw new Error('STALE_PROJECT_STATE');
+    const base = script === expected ? snapshot.state : {
+      ...snapshot.state, ...updateProjectLanguage(snapshot.state, resolvedContentLanguage, { script }),
+    };
+    const result = editPageTextGroups(base, pageId, resolvedContentLanguage, operation, {
+      rects: textRegionRects,
+      measureHeight: (id, text, rect, spans) => measureNewCaptionHeight(selectedPage, id, text, rect, spans),
+    });
+    const updated = updateProjectState({
+      ...(base !== snapshot.state && { languages: base.languages }), ...result.updates,
+    }, { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified });
+    if (!updated) throw new Error('STALE_PROJECT_STATE');
+    selectRegionId(pageId, result.regionId);
+    return result;
+  };
+  const formatCaption = (regionId: string, selection: CaptionSelection, style: CaptionStyle | null): boolean => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || !selectedPageId || snapshot.workspace_id !== activeWorkspaceId
+        || snapshot.state.last_modified !== projectState?.last_modified
+        || getSelectedPageId(snapshot.state) !== selectedPageId || getInspectorRegionId(snapshot.state) !== regionId) return false;
+    try {
+      return Boolean(updateProjectState(formatPageCaption(snapshot.state, selectedPageId, resolvedContentLanguage, regionId, selection, style),
+        { workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified }));
+    } catch (error) {
+      alert(localizeAppError(error));
+      return false;
+    }
+  };
   const addRegion = (kind: PageRegionKind) => {
     if (!selectedPageId || !selectedComposition) return;
+    if (kind === 'text') {
+      try {
+        const { regionId } = changePageTextGroups(selectedPageId, { action: 'add', inheritFrom: selectedRegionId ?? undefined },
+          globalScript, globalScript);
+        if (activeCanvasTool === 'text') openCaptionEditor(selectedPageId, regionId);
+      } catch (error) {
+        alert(localizeAppError(error));
+      }
+      return;
+    }
     const id = newPageRegionId(kind);
-    const count = kind === 'image' ? selectedComposition.image_regions.length : selectedComposition.text_regions.length;
-    const rect = kind === 'image' ? { x: .12 + (count % 4) * .08, y: .12 + (count % 3) * .08, width: .48, height: .46 }
-      : { x: .08 + (count % 3) * .12, y: .48 + (count % 3) * .08, width: .6, height: .25 };
+    const count = selectedComposition.image_regions.length;
+    const rect = { x: .12 + (count % 4) * .08, y: .12 + (count % 3) * .08, width: .48, height: .46 };
     if (editRegions([{ id, kind, action: 'create', rect }])) selectRegionId(selectedPageId, id);
   };
-  const commitRegionRect = (region: CompositionRegion, rect: RegionRect, scope?: 'language' | 'shared') => {
+  const commitRegionRect = (region: CompositionRegion, rect: RegionRect, scope?: 'language' | 'shared', center?: CenterAxis) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || !selectedPageId || snapshot.workspace_id !== activeWorkspaceId || getSelectedPageId(snapshot.state) !== selectedPageId
         || snapshot.state.last_modified !== projectState?.last_modified || getInspectorRegionId(snapshot.state) !== region.id) return;
@@ -679,7 +795,21 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (!current || current.kind !== region.kind || !sameRegionRect(current.rect, region.rect)
         || current.kind === 'text' && region.kind === 'text'
         && (current.auto_height !== region.auto_height || current.legacy_layout !== region.legacy_layout)) return;
-    editRegions([regionGeometryEdit(snapshot.state, selectedPageId, resolvedContentLanguage, selectedPage, current, rect, scope)]);
+    const target = center === 'vertical' && current.kind === 'text'
+      ? centerRegionRect(measureEditedRegionRect(selectedPage, current, { ...rect, y: 0 }), center)
+      : rect;
+    editRegions([regionGeometryEdit(snapshot.state, selectedPageId, resolvedContentLanguage, selectedPage, current, target, scope)]);
+  };
+
+  const commitRegionRotation = (region: CompositionRegion, rotation: number) => {
+    const snapshot = getProjectSnapshot();
+    if (!snapshot || snapshot.workspace_id !== activeWorkspaceId || !selectedPageId
+        || getSelectedPageId(snapshot.state) !== selectedPageId || getInspectorRegionId(snapshot.state) !== region.id
+        || region.kind !== 'text') return;
+    const current = getPageComposition(snapshot.state, selectedPageId, resolvedContentLanguage)?.text_regions.find(item => item.id === region.id);
+    if (!current || !sameRegionRect(current.rect, region.rect) || current.rotation !== region.rotation
+        || normalizeTextRotation(current.rotation) === rotation) return;
+    editRegions([{ id: region.id, kind: 'text', action: 'update', rotation }]);
   };
 
   useEffect(() => {
@@ -708,7 +838,11 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     const padB = parseFloat(style.paddingBottom) || 0;
     const availW = viewport.clientWidth - padL - padR;
     const availH = viewport.clientHeight - padT - padB;
-    if (availW > 0 && availH > 0) setCanvasScale(Math.min(availW / canvasW, availH / canvasH));
+    if (availW > 0 && availH > 0) {
+      const scale = Math.min(availW / canvasW, availH / canvasH);
+      setCanvasFitScale(scale);
+      setCanvasScale(scale);
+    }
   }, [canvasW, canvasH]);
 
   useEffect(() => {
@@ -717,6 +851,17 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     if (viewportRef.current) ro.observe(viewportRef.current);
     return () => ro.disconnect();
   }, [fitCanvas]);
+
+  const canvasCanPan = canvasScale > canvasFitScale;
+  const canvasPan = useScrollPan({ spaceToPan: Boolean(activeCanvasTool), canStart: target => {
+    if (target.closest('[data-composition-region], [data-decoration-target], [data-region-handle]')) return !activeCanvasTool;
+    return !target.closest('button, input, textarea, select, [contenteditable]');
+  } });
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!canvasCanPan || !viewport) return;
+    viewport.scrollTo((viewport.scrollWidth - viewport.clientWidth) / 2, (viewport.scrollHeight - viewport.clientHeight) / 2);
+  }, [activeWorkspaceId, canvasCanPan]);
 
   const performElectronicPdfExport = useCallback(async (
     electronicPdfSettings: ElectronicPdfSettings,
@@ -1269,6 +1414,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 { tool: 'text', label: 'rightSidebar.canvasTextTool', hint: 'rightSidebar.canvasTextToolHint', Icon: Type },
                 { tool: 'image', label: 'rightSidebar.canvasImageTool', hint: 'rightSidebar.canvasImageToolHint', Icon: ImageIcon },
                 { tool: 'layout', label: 'layout.title', hint: 'layout.dragHint', Icon: LayoutTemplate },
+                { tool: 'decoration', label: 'decoration.title', hint: 'decoration.hint', Icon: Shapes },
               ] as const).map(({ tool, label, hint, Icon }) => (
                 <button key={tool} type="button" data-canvas-tool={tool}
                   aria-pressed={activeCanvasTool === tool}
@@ -1283,17 +1429,20 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               ))}
             </div>
             <div className="canvas-workspace-body min-h-0 min-w-0 flex-1 overflow-hidden bg-muted">
-              <div ref={viewportRef} data-canvas-viewport onClick={event => {
+              <div ref={viewportRef} data-canvas-viewport data-canvas-pan-ready={canvasCanPan || undefined}
+                {...canvasPan.handlers} onClick={event => {
                 if (event.button !== 0 || !(event.target instanceof Element)) return;
-                const region = event.target.closest<HTMLElement>('[data-composition-region], [data-region-handle]');
+                const region = event.target.closest<HTMLElement>('[data-composition-region], [data-decoration-target], [data-region-handle]');
                 if (region) region.focus({ preventScroll: true });
                 else if (!event.target.closest('button, input, textarea, select, [contenteditable]') && window.getSelection()?.isCollapsed !== false) {
                   event.currentTarget.closest<HTMLElement>('[data-canvas-workspace]')?.focus({ preventScroll: true });
                 }
                 if (regionSelectionCanClear && !event.target.closest('[data-storybook-page-canvas]')) clearCanvasSelection();
-              }} className="canvas-viewport relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden p-4 lg:p-8">
+              }} className={`canvas-viewport relative min-h-0 min-w-0 overflow-auto p-4 lg:p-8 ${canvasPan.panning
+                ? 'cursor-grabbing select-none [&_*]:!cursor-grabbing' : canvasCanPan ? 'cursor-grab' : ''}`}>
+                <div className="grid min-h-full min-w-full w-max place-items-center">
                 {selectedIdx !== null && images[selectedIdx] ? (
-                  <div style={{
+                  <div className="canvas-page-frame" style={{
                     width: `${canvasW * canvasScale}px`,
                     height: `${canvasH * canvasScale}px`,
                   }}>
@@ -1308,7 +1457,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                         transformOrigin: 'top left',
                       }}
                     >
-                      {selectedPlaceholder && !composed && activeCanvasTool !== 'text' && activeCanvasTool !== 'layout' && selectedComposition ? (
+                      {selectedPlaceholder && !composed && activeCanvasTool !== 'text' && activeCanvasTool !== 'layout'
+                        && activeCanvasTool !== 'decoration' && selectedComposition ? (
                         <div className="absolute inset-0" onContextMenu={event => openCanvasArtworkMenu(event)}>
                           <StudioBlankPage {...selectedPlaceholder}
                             onEditImage={() => {
@@ -1321,11 +1471,14 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                         </div>
                       ) : selectedPage && selectedComposition && selectedPageId && (
                         <CompositionCanvas key={`${selectedPageId}/${resolvedContentLanguage}`} page={selectedPage} composition={selectedComposition}
-                          scale={canvasScale} tool={activeCanvasTool} selectedRegionId={activeCanvasTool ? inspectorRegionId : selectedRegionId}
+                          scale={canvasScale} tool={activeCanvasTool === 'decoration' ? null : activeCanvasTool}
+                          selectedRegionId={activeCanvasTool ? inspectorRegionId : selectedRegionId}
+                          decorationSelection={activeCanvasTool === 'decoration' ? { id: selectedDecoration?.id ?? null,
+                            select: selectDecoration, commit: changeDecoration, remove: removeDecoration } : undefined}
                           editingPlaceholder={Boolean(selectedPlaceholder && !composed && activeCanvasTool === 'text')}
                           textRegionRects={textRegionRects}
                           onSelect={selectCanvasRegion} onClearSelection={regionSelectionCanClear ? clearCanvasSelection : undefined}
-                          onOpenTool={openRegionTool} onRectCommit={commitRegionRect}
+                          onOpenTool={openRegionTool} onRemoveRegion={removeRegion} onRectCommit={commitRegionRect} onRotationCommit={commitRegionRotation}
                           onContextMenu={event => {
                             const element = event.target instanceof Element ? event.target : null;
                             const regionId = element?.closest<HTMLElement>('[data-composition-region]')?.dataset.compositionRegion
@@ -1360,6 +1513,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                     <p className="text-lg">{t('editor.waitingForArtwork')}</p>
                   </div>
                 )}
+                </div>
               </div>
             </div>
           </main>
@@ -1395,11 +1549,29 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               ...previous, active: tab === 'tool' && previous.tool ? 'tool' : 'conversation',
             }))}
             onCloseTool={closeCanvasTool}
-            toolPanel={<CanvasTools key={activeWorkspaceId}
+            toolPanel={canvasTool === 'decoration' && selectedPageId && selectedPage && selectedComposition
+              ? <DecorationInspector key={selectedPageId} pageId={selectedPageId} layers={decorations} selected={selectedDecoration}
+                onSelect={selectDecoration} onAdd={addDecoration} onChange={changeDecoration} onRemove={removeDecoration} onReorder={reorderDecoration}
+                onRestore={id => editCurrentDecorations(layers => layers.map(layer => layer.id === id ? restoreDecorationSource(layer) : layer))}
+                onSendToPaint={layer => { void decorationExchange.startPaint(selectedPageId, selectedPage, selectedComposition, layer); }}
+                exchange={decorationExchange} canGenerate={isCodexAvailable} candidateUrl={assets.generated} />
+              : <CanvasTools key={activeWorkspaceId}
               tool={canvasTool}
               projectState={activeProjectState}
               updateProjectState={updateActiveProjectState}
               setGlobalScript={setGlobalScript}
+              onFormatCaption={formatCaption}
+              onEditTextGroups={operation => {
+                if (!selectedPageId) return false;
+                try {
+                  const { regionId } = changePageTextGroups(selectedPageId, operation, globalScript, globalScript);
+                  openCaptionEditor(selectedPageId, regionId);
+                  return true;
+                } catch (error) {
+                  alert(localizeAppError(error));
+                  return false;
+                }
+              }}
               contentLanguage={resolvedContentLanguage}
               selectedIdx={selectedIdx}
               selectedRegionId={inspectorRegionId}
@@ -1424,6 +1596,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               onClearSelection={clearCanvasSelection}
               onTextVisibilityChange={setCurrentPageTextVisible}
               onOpenRegionTool={openRegionTool}
+                onRemoveRegion={removeRegion}
               onEditRegions={editRegions}
               onRectCommit={commitRegionRect}
               onSetLayout={chooseLayout}
@@ -1461,6 +1634,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 onRevealConversation={showConversation}
                 scriptPanel={<ScriptPanel key={activeWorkspaceId} project={projectState} value={globalScript} apply={applyScriptDraft}
                   applyPageText={setGlobalScript} changeStructure={changeScriptStructure} selectedPageId={selectedPageId} onSelectPage={selectPageId}
+                  changeTextGroups={(pageId, operation, script, expected) => changePageTextGroups(pageId, operation, script, expected).slot}
                   request={conversationRequests.scriptDraft} onCursorChange={setSelectedIdx} onSwitchLanguage={setActiveContentLanguage}
                   contentLanguage={resolvedContentLanguage} />}
                 onActivityChange={setStudioActivity}

@@ -1,9 +1,9 @@
 import type { WorkspaceAssets } from '../project/instance';
 import type { ArtworkTransfer } from '../project/artworkTransfer';
 import type { ScriptPageOperation } from '../editor/scriptStructure';
-import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageTextOverride, ProjectInfo,
+import type { ImageAdjustments, PageLayoutPreset, PageRegionEdit, PageRegionKind, PageTextOverride, ProjectInfo,
   ProjectState, RegionRect, StoryCharacter, TextAlignment, TextReadabilityMode } from '../project/model';
-import { isPageLayoutPreset, isPageRegionId } from '../project/pageComposition';
+import { isPageLayoutPreset, isPageRegionId, regionHorizontalLimits } from '../project/pageComposition';
 import { isIllustrationContinuityRequirements, isIllustrationLockedRequirements, isStoryboardPageId, isStoryboardReferenceFilename, isStoryCharacter,
   MAX_CHARACTER_DESCRIPTION_LENGTH, MAX_CHARACTER_NAME_LENGTH, MAX_STORY_CHARACTERS } from '../project/storyboard';
 import { getStoryTags } from '../story/script';
@@ -101,7 +101,7 @@ export type StudioImageRegionContext = {
 };
 export type StudioTextRegionContext = {
   kind: 'text'; id: string; name: string; rect: RegionRect; slot: number; role?: 'author';
-  text: string; style?: PageTextOverride; auto_height?: boolean; legacy_layout?: true;
+  text: string; style?: PageTextOverride; auto_height?: boolean; legacy_layout?: true; rotation?: number;
 };
 export type StudioRegionContext = StudioImageRegionContext | StudioTextRegionContext;
 
@@ -448,15 +448,16 @@ export function parseStudioCharacterExtraction(value: unknown, context: StudioCo
 }
 
 const rectFields: Record<string, FieldRule> = {
-  x: optional(boundedNumber(0, 1)), y: optional(boundedNumber(0, 1)),
+  x: optional(boundedNumber(-1, 1)), y: optional(boundedNumber(0, 1)),
   width: optional(boundedNumber(0.01, 1)), height: optional(boundedNumber(0.01, 1)),
 };
 export const isStudioRegionId = isPageRegionId;
-function regionRectPatch(value: unknown, complete = false): boolean {
+function regionRectPatch(value: unknown, kind: PageRegionKind, complete = false): boolean {
   if (!readFields(value, rectFields) || !Object.keys(value as object).length) return false;
   const rect = value as Partial<RegionRect>;
   if (complete && Object.keys(rect).length !== 4) return false;
-  return (rect.x === undefined || rect.width === undefined || rect.x + rect.width <= 1 + 1e-9)
+  const limits = regionHorizontalLimits(rect.width ?? (kind === 'text' ? 1 : 0), kind);
+  return (rect.x === undefined || rect.x >= limits.min - (kind === 'text' ? 1e-9 : 0) && rect.x <= limits.max + 1e-9)
     && (rect.y === undefined || rect.height === undefined || rect.y + rect.height <= 1 + 1e-9);
 }
 const signed = boundedNumber(-100, 100);
@@ -471,7 +472,11 @@ const adjustmentsFields: Record<string, FieldRule> = {
 const regionStyleFields: Record<string, FieldRule> = {
   font_family: optional(isStudioFontFamilyName), font_size: optional(boundedNumber(8, 100)),
   font_weight: optional(value => value === 300 || value === 400 || value === 700),
+  simulate_bold: optional(value => typeof value === 'boolean'),
   line_height: optional(boundedNumber(1, 2.2)), text_color: optional(hexColor),
+  compact_apostrophes: optional(value => typeof value === 'boolean'),
+  punctuation_spacing: optional(value => value === 'font' || value === 'apostrophes' || value === 'compact'),
+  optical_quote_alignment: optional(value => typeof value === 'boolean'),
   text_align: optional(value => ['left', 'center', 'right'].includes(value as string)),
   readability_mode: optional(value => ['none', 'outline', 'halo', 'wash', 'panel'].includes(value as string)),
   readability_strength: optional(boundedNumber(0, 100)),
@@ -479,13 +484,15 @@ const regionStyleFields: Record<string, FieldRule> = {
 };
 const regionName = (value: unknown) => boundedText(120)(value) && Boolean((value as string).trim());
 export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
+  const kind = value && typeof value === 'object' && 'kind' in value && value.kind === 'text' ? 'text' : 'image';
   if (!readFields(value, {
     id: required(isStudioRegionId),
     kind: required(kind => kind === 'image' || kind === 'text'),
     action: required(action => ['create', 'update', 'remove'].includes(action as string)),
-    name: optional(regionName), rect: optional(value => regionRectPatch(value)), language_rect: optional(value => regionRectPatch(value)),
+    name: optional(regionName), rect: optional(value => regionRectPatch(value, kind)), language_rect: optional(value => regionRectPatch(value, 'text')),
     clear_language_rect: optional(value => value === true),
     auto_height: optional(value => typeof value === 'boolean'),
+    rotation: optional(boundedNumber(-180, 180)),
     clear_artwork: optional(value => value === true),
     scene: optional(isStudioSceneText), fit: optional(value => value === 'cover' || value === 'contain'),
     adjustments: optional(value => readFields(value, adjustmentsFields) && Object.keys(value as object).length > 0),
@@ -496,10 +503,10 @@ export function isStudioRegionEdit(value: unknown): value is PageRegionEdit {
   const keys = Object.keys(edit);
   if (edit.clear_artwork) return edit.kind === 'image' && edit.action === 'update' && keys.length === 4;
   if (edit.action === 'remove') return keys.length === 3;
-  if (edit.action === 'create' && (!edit.name || !regionRectPatch(edit.rect, true))) return false;
+  if (edit.action === 'create' && (!edit.name || !regionRectPatch(edit.rect, kind, true))) return false;
   if (edit.action === 'update' && (keys.length === 3 || edit.role !== undefined || edit.slot !== undefined)) return false;
   if (edit.language_rect !== undefined && edit.clear_language_rect) return false;
-  if (edit.kind === 'image') return !keys.some(key => ['language_rect', 'clear_language_rect', 'auto_height', 'text', 'style', 'role', 'slot'].includes(key));
+  if (edit.kind === 'image') return !keys.some(key => ['language_rect', 'clear_language_rect', 'auto_height', 'rotation', 'text', 'style', 'role', 'slot'].includes(key));
   return !keys.some(key => ['scene', 'fit', 'adjustments'].includes(key))
     && (edit.role === 'author' ? edit.slot === undefined || edit.slot === 0 : edit.slot !== 0)
     && (edit.style?.font_size === undefined || edit.role === 'author' || edit.action === 'update' || edit.style.font_size >= 12);

@@ -292,7 +292,10 @@ pub(crate) fn prepare_clipboard(
     })
 }
 
-fn persist_image(workspace: &Path, image: PreparedImage) -> Result<ImportedImage, String> {
+pub(crate) fn persist_image(
+    workspace: &Path,
+    image: PreparedImage,
+) -> Result<ImportedImage, String> {
     persist_prepared(workspace, image, false)
 }
 

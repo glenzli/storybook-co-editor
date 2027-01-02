@@ -8,6 +8,7 @@ mod codex_image_edit;
 mod codex_mcp_config;
 mod codex_polish;
 mod conversation_store;
+mod decoration_raster;
 mod editor_context;
 mod editor_tools;
 mod illustration_notification;
@@ -17,6 +18,7 @@ mod local_image_import;
 mod local_server;
 mod mcp_broker;
 mod mcp_server;
+mod paint_exchange;
 mod pdf_security;
 mod project_archive;
 mod project_manager;
@@ -72,6 +74,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.manage(illustration_notification::IllustrationNotificationJobs::default());
             app.manage(local_image_import::ArtworkClipboard::default());
+            app.manage(paint_exchange::PaintExchanges::default());
             app.manage(storyboard_chat::StoryboardChats::default());
             app.manage(studio_dictation::StudioDictation::default());
             app.manage(storyboard_jobs::StoryboardJobs::default());
@@ -156,6 +159,11 @@ pub fn run() {
             codex_image_edit::storyboard_draw_restyle,
             codex_image_edit::storyboard_generate_character_reference,
             codex_image_edit::storyboard_generate_style_reference,
+            codex_image_edit::storyboard_generate_decoration,
+            paint_exchange::open_paint_exchange,
+            paint_exchange::paint_exchange_status,
+            paint_exchange::close_paint_exchange,
+            paint_exchange::import_paint_exchange,
             codex_image_edit::storyboard_promote_character_reference,
             codex_image_edit::storyboard_refine_page,
             storyboard_illustration_review::storyboard_check_illustration,

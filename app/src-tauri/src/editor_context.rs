@@ -181,7 +181,7 @@ fn region_projection(
         copy_fields(region, &mut fields, &["scene"]);
     }
     if request.includes(Layout) {
-        copy_fields(region, &mut fields, &["rect", "fit"]);
+        copy_fields(region, &mut fields, &["rect", "fit", "rotation"]);
     }
     if request.includes(Format) {
         copy_fields(region, &mut fields, &["style"]);
@@ -459,7 +459,7 @@ mod tests {
         let regions = vec![
             json!({"id":"image-a","kind":"image","name":"Top","scene":"Forest","source":"a.png","hasImage":true,"fit":"cover","rect":{"x":0.0,"y":0.0,"width":0.5,"height":0.5},"adjustments":{"brightness":2}}),
             json!({"id":"image-b","kind":"image","name":"Bottom","scene":"Moon","source":"b.png","hasImage":true,"fit":"contain","rect":{"x":0.5,"y":0.5,"width":0.5,"height":0.5},"adjustments":{"contrast":8}}),
-            json!({"id":"text-a","kind":"text","name":"Caption one","slot":1,"text":"Reader caption","rect":{"x":0.5,"y":0.0,"width":0.5,"height":0.5},"style":{"font_family":"Font 03","font_size":24}}),
+            json!({"id":"text-a","kind":"text","name":"Caption one","slot":1,"text":"Reader caption","rotation":42.5,"rect":{"x":0.5,"y":0.0,"width":0.5,"height":0.5},"style":{"font_family":"Font 03","font_size":24}}),
             json!({"id":"text-b","kind":"text","name":"Caption two","slot":2,"text":"Second independent caption","rect":{"x":0.0,"y":0.5,"width":0.5,"height":0.5},"style":{"font_family":"Font 02","font_size":18}}),
         ];
         let legacy_regions = vec![
@@ -598,6 +598,7 @@ mod tests {
         assert_eq!(page["regions"][1]["source"], "b.png");
         assert_eq!(page["regions"][1]["rect"]["x"], 0.5);
         assert_eq!(page["regions"][1]["adjustments"]["contrast"], 8);
+        assert_eq!(page["regions"][2]["rotation"], 42.5);
         assert_eq!(page["regions"][3]["style"]["font_size"], 18);
         assert_eq!(result["bodyDefaultTypography"]["fontFamily"], "Font 01");
         assert!(page.get("text").is_none());

@@ -3,6 +3,7 @@
 use crate::editor_context::{
     EditorContextPart, EditorContextRequest, EditorContextScope, DEFAULT_FONT_LIMIT, MAX_FONT_LIMIT,
 };
+use crate::project_model::{region_horizontal_limits, PageRegionKind};
 use crate::storyboard_assets::{is_reference_filename, MAX_SOURCE_UNITS};
 use crate::storyboard_chat::{valid_editor_page_edit, valid_script_page_text};
 use crate::storyboard_jobs::valid_id;
@@ -181,7 +182,7 @@ fn target_schema() -> Value {
 
 fn region_rect_schema() -> Value {
     object(
-        json!({"x":number(0.0,1.0),"y":number(0.0,1.0),
+        json!({"x":number(-1.0,1.0),"y":number(0.0,1.0),
         "width":number(0.01,1.0),"height":number(0.01,1.0)}),
         &[],
     )
@@ -204,6 +205,10 @@ fn region_edit_schema() -> Value {
         json!({
             "font_family":text(128,true),"font_size":number(8.0,100.0),
             "font_weight":{"type":"integer","enum":[300,400,700]},"line_height":number(1.0,2.2),
+            "simulate_bold":{"type":"boolean"},
+            "compact_apostrophes":{"type":"boolean"},
+            "punctuation_spacing":choice(&["font","apostrophes","compact"]),
+            "optical_quote_alignment":{"type":"boolean"},
             "text_color":color,"text_align":choice(&["left","center","right"]),
             "readability_mode":choice(&["none","outline","halo","wash","panel"]),
             "readability_strength":number(0.0,100.0),"max_width_percent":number(30.0,96.0)
@@ -214,7 +219,7 @@ fn region_edit_schema() -> Value {
         json!({
             "id":region_id(),"kind":choice(&["image","text"]),"action":choice(&["create","update","remove"]),
             "name":text(120,true),"rect":region_rect_schema(),"language_rect":region_rect_schema(),
-            "clear_language_rect":{"type":"boolean","enum":[true]},"auto_height":{"type":"boolean"},"scene":text(4000,false),
+            "clear_language_rect":{"type":"boolean","enum":[true]},"auto_height":{"type":"boolean"},"rotation":number(-180.0,180.0),"scene":text(4000,false),
             "fit":choice(&["cover","contain"]),"adjustments":adjustments,"clear_artwork":{"type":"boolean","enum":[true]},"text":text(8000,false),
             "style":style,"role":choice(&["author"]),"slot":integer(0,9_007_199_254_740_991)
         }),
@@ -226,17 +231,20 @@ pub(crate) fn valid_region_id(value: &str) -> bool {
     crate::project_model::valid_page_region_id(value)
 }
 
-fn valid_rect_patch(rect: &Value, complete: bool) -> bool {
+fn valid_rect_patch(rect: &Value, complete: bool, kind: PageRegionKind) -> bool {
+    let default_width = if kind == PageRegionKind::Text { 1.0 } else { 0.0 };
+    let width = rect["width"].as_f64().unwrap_or(default_width);
+    let (min_x, max_x) = region_horizontal_limits(width, kind);
+    let tolerance = if kind == PageRegionKind::Text { 1e-9 } else { 0.0 };
     rect.as_object()
         .is_some_and(|fields| !fields.is_empty() && (!complete || fields.len() == 4))
-        && [("x", "width"), ("y", "height")]
-            .iter()
-            .all(|(start, length)| {
-                rect[*start]
-                    .as_f64()
-                    .zip(rect[*length].as_f64())
-                    .is_none_or(|(start, length)| start + length <= 1.0 + 1e-9)
-            })
+        && rect["x"]
+            .as_f64()
+            .is_none_or(|x| x >= min_x - tolerance && x <= max_x + 1e-9)
+        && rect["y"]
+            .as_f64()
+            .zip(rect["height"].as_f64())
+            .is_none_or(|(y, height)| y + height <= 1.0 + 1e-9)
 }
 
 pub(crate) fn valid_region_edit(edit: &Value) -> bool {
@@ -255,16 +263,22 @@ pub(crate) fn valid_region_edit(edit: &Value) -> bool {
     if edit["action"] == "remove" {
         return fields.len() == 3;
     }
+    let kind = if edit["kind"] == "text" {
+        PageRegionKind::Text
+    } else {
+        PageRegionKind::Image
+    };
     let create = edit["action"] == "create";
-    if create && (!edit["name"].is_string() || !valid_rect_patch(&edit["rect"], true))
+    if create && (!edit["name"].is_string() || !valid_rect_patch(&edit["rect"], true, kind))
         || !create
             && (fields.len() == 3 || fields.contains_key("slot") || fields.contains_key("role"))
         || (fields.contains_key("language_rect") && fields.contains_key("clear_language_rect"))
-        || ["rect", "language_rect"].iter().any(|key| {
-            fields
-                .get(*key)
-                .is_some_and(|value| !valid_rect_patch(value, false))
-        })
+        || fields
+            .get("rect")
+            .is_some_and(|value| !valid_rect_patch(value, false, kind))
+        || fields
+            .get("language_rect")
+            .is_some_and(|value| !valid_rect_patch(value, false, PageRegionKind::Text))
         || ["adjustments", "style"].iter().any(|key| {
             fields
                 .get(*key)
@@ -278,6 +292,7 @@ pub(crate) fn valid_region_edit(edit: &Value) -> bool {
             "language_rect",
             "clear_language_rect",
             "auto_height",
+            "rotation",
             "text",
             "style",
             "role",
@@ -401,7 +416,7 @@ fn build_full_tool_specs() -> Vec<Value> {
         spec("edit_script_structure", "Insert, move, or delete body pages of the existing book in one undoable batch, in the supplied operation order. Use exact existing page IDs from get_editor_context. An insertion with no at appends before the back cover, and can supply initial caption text in the current language and a standalone illustration scene. For a move or positioned insert, at is {pageId,side} with side before or after. Move preserves artwork, scenes, composition, translated captions, and identity. Page numbers update automatically. Cover, title page, and back cover stay fixed. Delete removes the whole indicated body page in all editions. Only use delete for explicit page removal. Submit this batch by itself, then read fresh IDs before drawing a newly inserted page.", script_structure_schema()),
         spec("paginate", "Propose ordered body pages for review, with separate reader text and complete independent illustration scene. Include cover title and author. Omit title to preserve the existing title page and its text, or leave a book without one unchanged. Supply a string (including empty) to explicitly retain or create a title page. Supply null only when explicitly requested to remove or omit it. The editor assigns actual body page IDs when the proposal is adopted.", object(json!({"cover":text(8000,false),"author":text(8000,false),"title":nullable(text(8000,false)),"pages":array(page,1,120,false)}), &["cover","author","pages"])),
         spec("set_page_layout", "Set the composition preset on an actual page. single collapses to one full-page image and one primary caption, keeping a separate cover author region. Optional keepImageRegionId is only valid for single and must identify an existing image region; otherwise the first region with artwork is kept, then the first empty region or a new one. The other image regions are retired; all caption slots are combined in reading order within each edition, retaining the primary caption and retiring extras. single preserves the surviving IDs; removed IDs are never reused. Other presets retain existing content: columns/rows provide two panels, grid four, diagonal-down starts upper-left and diagonal-up mirrors it with opposing captions, and free retains custom geometry. Receipts include the projected regions for subsequent calls. Use edit_page_regions for individual changes.", object(json!({"pageId":id(),"preset":choice(&["single","columns","rows","grid","diagonal-down","diagonal-up","free"]),"keepImageRegionId":region_id()}), &["pageId","preset"])),
-        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Rectangles must fit within the page. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height is shared between editions. Other image fields: scene (standalone direction for drawing from a blank canvas), fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
+        spec("edit_page_regions", "Create, update, or remove explicit image/text regions on one actual page. Geometry in rect uses page-relative fractions x,y,width,height, top-left origin; create requires name and all four coordinates, update is sparse. Image rectangles fit within the page. Text rectangles can extend past either side while keeping at least 1% of the page width inside. To clear a region's picture alone use kind=image, action=update, clear_artwork=true; omit all other change fields. Remove deletes the exact region and retires its ID, including its caption in every edition for text; omit other fields. Text create/update only: auto_height=true measures content using the region width and text style; false uses the stored rectangular height. A new explicit text region defaults to auto; absent on an existing explicit region means fixed. Switching legacy placement to auto or fixed uses explicit rect geometry; supply a rect to retain desired placement. language_rect or clear_language_rect=true changes geometry only in the active edition; mutually exclusive. auto_height and rotation are shared between editions. rotation sets clockwise degrees about the text frame center; 0 resets. Other image fields: scene (standalone direction for drawing from a blank canvas), fit, adjustments. Text fields: text, style with snake_case font_size/font_family/text_align etc; optional slot on creation, otherwise assigned; role=author uses cover byline slot zero. Updates omit role and slot. Projected regions can be referenced by generate_region in the same turn.", object(json!({"pageId":id(),"edits":array(region_edit_schema(),1,64,false)}), &["pageId","edits"])),
         spec("generate_page", "Request an illustration for one actual legacy single-picture page, including blank cover, title or print-only back cover. Use generate_region for composed pages. Write scene as a complete final visual description for drawing from a blank canvas. Put image references, requested changes and preservation directions in instructions. candidateId refines the exact pending candidate. review=false is only for missing art with explicit immediate adoption. Existing artwork revisions default to two total attempts with visual checks. Blank slots draw once by default, or use three total attempts when the user requests automatic review without a count. Use autoRefine.maxAttempts for an explicit attempt budget, 1–5 total images including the first, single reviewed target. Adoption saves the image and, when confirmed by visual review, its standalone scene. A first draw without automatic visual review can save the explicitly supplied scene.", illustration_schema(false)),
         spec("generate_region", "Request an illustration for one exact pageId and image regionId, including a region created earlier this turn. Ordinary requests for distinct regions on the same page may use separate calls. Write scene as a complete final visual description for drawing this region from a blank canvas. Put image references, requested changes and preservation directions in instructions. candidateId picks the same region's pending candidate. review=false only for missing art with explicit immediate adoption. Existing artwork revisions default to two total attempts with visual checks. Blank slots draw once by default, or use three total attempts when the user requests automatic review without a count. For an explicit attempt budget use autoRefine.maxAttempts, 1–5 total images including the first, one reviewed target. Adoption saves the image and, when confirmed by visual review, its standalone scene. A first draw without automatic visual review can save the explicitly supplied scene.", illustration_schema(true)),
         spec("restyle_illustration", "Change the visual style of one existing illustration while preserving the composition, subjects, framing and actions (e.g. '这页换成这个画风，构图和动作保留'). Use the actual pageId for a single-picture page, or its exact existing image regionId on a composed page. Resolve the user's target from the pin, request or selection; ask only if the page, image frame or intended style remains ambiguous. styleSource=project uses the current book's art direction and stored style references; omit styleAttachmentFilenames. styleSource=attachments uses one to six exact current request image filenames listed in styleAttachmentFilenames, without changing the book style. The existing picture supplies the composition, and the app reads it with the current or captured draft scene to plan the rendering. Optional instructions convey the user's preservation priorities. maxAttempts counts all attempts, 1–5, default 2. Stage this operation alone. Adoption saves the reviewed image together with any standalone storyboard scene confirmed for that exact image.", restyle_tool_schema()),
@@ -479,7 +494,7 @@ fn concise_description(name: &str) -> &'static str {
         "edit_script_structure" => "One batch of insert/move/delete body-page operations by stable ID, with before/after anchors. Insert without an anchor appends. Captions, artwork, layout and translations follow each page. Delete only on explicit request. Use this for edits to an existing script's page order.",
         "paginate" => "Draft ordered body pages for review with text and scene. title omitted preserves, null removes, string retains/creates. Editor assigns actual IDs.",
         "set_page_layout" => "Set a page preset. single keeps one full-page image (optional exact keepImageRegionId; default first with art) and merges captions in each edition, retiring extras. Other presets retain content; diagonal-down starts upper-left, diagonal-up mirrors it. Receipts give projected IDs.",
-        "edit_page_regions" => "Create/update/remove exact regions. Text auto_height true sizes to content, false uses stored height; new defaults auto. Image/update clear_artwork=true alone detaches art. Create needs name+rect; remove retires exact ID and omits other fields.",
+        "edit_page_regions" => "Create/update/remove exact regions. Text auto_height true sizes to content, false uses stored height; new defaults auto. Text rotation is clockwise degrees about the frame center (0 resets). Image/update clear_artwork=true alone detaches art. Create needs name+rect; remove retires exact ID and omits other fields.",
         "generate_page" => "Request one legacy illustration; candidateId refines. scene is a standalone visual description; instructions carry references and requested changes. review=false only for immediate adoption of missing art. Revisions default to 2 total; blank art draws once, or 3 with requested auto review. Explicit autoRefine: one reviewed target, 1–5 total.",
         "generate_region" => "Draw one exact pageId/regionId; candidateId refines. scene is a standalone visual description; instructions carry references and requested changes. Revisions default to 2 total; blank art draws once, or 3 with requested auto review. Explicit autoRefine: one reviewed target, 1–5 total.",
         "restyle_illustration" => "Restyle one existing page or exact image region, preserving composition and action. Use project style or exact current attachments. Stage alone for review.",
@@ -1378,6 +1393,23 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_text_placement_uses_the_same_tool_contract() {
+        for x in [-0.12, 0.17] {
+            let text = json!({
+                "id":"text-1", "kind":"text","action":"update","rect":{"x":x,"width":0.9}
+            });
+            assert!(valid_region_edit(&text));
+            let image = json!({
+                "id":"image-1", "kind":"image","action":"update","rect":{"x":x,"width":0.9}
+            });
+            assert!(!valid_region_edit(&image));
+        }
+        assert!(!valid_region_edit(&json!({
+            "id":"text-1", "kind":"text", "action":"update", "language_rect":{"x":-0.15,"width":0.1}
+        })));
+    }
+
+    #[test]
     fn visibility_and_auto_height_have_shared_strict_boolean_tool_fields() {
         for hidden in [true, false] {
             let raw = json!({"edits":[{"pageId":"p1","changes":{"hideText":hidden}}]});
@@ -1387,7 +1419,7 @@ mod tests {
                 parse_legacy_batch(expected["actions"].as_array().unwrap()).unwrap(),
                 expected
             );
-            let edit = json!({"id":"text-1","kind":"text","action":"update","auto_height":hidden,"language_rect":{"height":0.2}});
+            let edit = json!({"id":"text-1","kind":"text","action":"update","auto_height":hidden,"language_rect":{"height":0.2},"rotation":-32.5});
             assert_eq!(
                 plan("edit_page_regions", json!({"pageId":"p1","edits":[edit]}))["actions"][0]
                     ["edits"][0],
@@ -1415,6 +1447,9 @@ mod tests {
             json!({"id":"text-1","kind":"text","action":"remove","auto_height":true}),
             json!({"id":"text-1","kind":"text","action":"update","auto_height":"auto"}),
             json!({"id":"text-1","kind":"text","action":"update","auto_height":null}),
+            json!({"id":"image-1","kind":"image","action":"update","rotation":30}),
+            json!({"id":"text-1","kind":"text","action":"update","rotation":181}),
+            json!({"id":"text-1","kind":"text","action":"remove","rotation":0}),
         ] {
             assert!(
                 parse_tool_call("edit_page_regions", &json!({"pageId":"p1","edits":[edit]}))

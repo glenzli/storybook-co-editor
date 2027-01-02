@@ -1,8 +1,12 @@
 import { useId, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { Copy, Scissors } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { PageTextOverride, ProjectState, TextSettings } from '../../project/model';
+import type { CaptionStyle, PageTextOverride, ProjectState, TextSettings } from '../../project/model';
+import { PUNCTUATION_SPACING_OPTIONS } from '../../project/model';
 import { getPageComposition, getPageRegionText, getPageRegionTextStyle, regionTextKey } from '../../project/pageComposition';
 import { getStoryboard } from '../../project/storyboard';
+import { splitCaptionSelection, type CaptionSelection, type PageTextGroupEdit } from '../../project/pageTextEditing';
+import { resolveCaptionSpans, validCaptionSelection } from '../../story/captionFormatting';
 import { getStoryTags, hasStoryTitle, replaceStoryAuthorText, replaceStoryRegionText, validateStoryScript, type StoryPageRole } from '../../story/script';
 import { normalizeTextAlignment, STORY_TEXT_LINE_HEIGHT, STORY_TEXT_MIN_LINE_HEIGHT, STORY_TEXT_MAX_LINE_HEIGHT } from '../../story/textLayout';
 import { normalizeTextReadabilityStrength, resolveTextReadabilityMode } from '../../utils/storyPageRenderer';
@@ -14,6 +18,7 @@ import { type CompositionRegion } from './compositionGeometry';
 import type { StoryRegionRects } from './storyRegionRects';
 import { ColorPickerPanel, FontControls, InspectorGroup, SliderControl, TextAlignmentControl } from './InspectorControls';
 import { clearPageTypography, hasPageTypographyOverride, resolveInspectorTypography, type TypographyFields } from './inspectorSettings';
+import { CaptionRangeControls } from './CaptionRangeControls';
 
 type TextRegion = Extract<CompositionRegion, { kind: 'text' }>;
 type TypographyScope = 'page' | 'bodyDefault';
@@ -29,6 +34,9 @@ interface CanvasTextInspectorProps {
   composed: boolean;
   updateProjectState: (updates: Partial<ProjectState>) => void;
   setGlobalScript: (script: string, expectedScript: string) => boolean;
+  onFormatCaption: (regionId: string, selection: CaptionSelection, style: CaptionStyle | null) => boolean;
+  onEditTextGroups: (operation: PageTextGroupEdit) => boolean;
+  availableTextRegions: number;
   drafts: RegionTextDrafts;
   setDrafts: Dispatch<SetStateAction<RegionTextDrafts>>;
   textRegionRects: StoryRegionRects;
@@ -42,7 +50,7 @@ interface CanvasTextInspectorProps {
 
 export function CanvasTextInspector(props: CanvasTextInspectorProps) {
   const { t } = useTranslation();
-  const { project, index, pageId, language, pageRole, region, setGlobalScript, drafts, setDrafts, isCurrent,
+  const { project, index, pageId, language, pageRole, region, setGlobalScript, drafts, setDrafts, isCurrent, onFormatCaption, onEditTextGroups, availableTextRegions,
     textRegionRects, onEdit, onRectCommit } = props;
   const script = project.global_script || '';
   const text = getPageRegionText(project, pageId, region);
@@ -50,9 +58,30 @@ export function CanvasTextInspector(props: CanvasTextInspectorProps) {
   const draft = drafts[draftKey]?.value !== text ? drafts[draftKey] : undefined;
   const conflict = Boolean(draft && (draft.base !== text || draft.failed));
   const invalid = Boolean(draft && (getStoryTags(draft.value).length || validateStoryScript(draft.value).length || draft.value.includes('\0')));
+  const value = draft?.value ?? text;
+  const [selection, setSelection] = useState<CaptionSelection | null>(null);
+  const activeSelection = !invalid && !conflict && selection?.text === value && validCaptionSelection(selection)
+    && value.slice(selection.start, selection.end).trim() ? selection : null;
+  const split = region.role !== 'author' && selection?.text === value ? splitCaptionSelection(selection) : undefined;
   const input = useRef<HTMLTextAreaElement>(null);
   const statusId = useId();
   const coverLayer = pageRole === 'cover' && (region.role === 'author' ? 'author' : region.slot === 1 ? 'title' : undefined);
+  const format = (style: CaptionStyle | null) => {
+    if (!activeSelection || !isCurrent() || !onFormatCaption(region.id, activeSelection, style)) return;
+    if (draft) {
+      clearDraft();
+      const trimStart = value.length - value.trimStart().length;
+      const text = value.trim();
+      setSelection({ text, start: Math.max(0, activeSelection.start - trimStart), end: Math.min(text.length, activeSelection.end - trimStart) });
+    }
+  };
+  const selectedTypography = () => {
+    const { settings, overrides } = getPageRegionTextStyle(project, pageId, region);
+    return {
+      ...resolveInspectorTypography(settings, overrides, region.role === 'author' ? 16 : pageRole === 'cover' ? 40 : pageRole === 'title' ? 32 : 20),
+      color: (overrides?.text_color ?? settings?.text_color) || '#ffffff',
+    };
+  };
 
   const clearDraft = () => setDrafts(current => {
     const next = { ...current };
@@ -74,24 +103,54 @@ export function CanvasTextInspector(props: CanvasTextInspectorProps) {
 
   return <>
     <section className="grid min-w-0 gap-2" data-region-text-content>
-      <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">{t('rightSidebar.textContent')}
-        <textarea ref={input} rows={3} data-region-textarea={region.id} data-cover-text-content={coverLayer || undefined}
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={`${statusId}-input`} className="text-xs text-muted-foreground">{t('rightSidebar.textContent')}</label>
+        <button type="button" title={t('rightSidebar.duplicateTextBox')} aria-label={t('rightSidebar.duplicateTextBox')}
+          disabled={Boolean(draft) || availableTextRegions < 1}
+          onClick={() => { if (isCurrent()) onEditTextGroups({ action: 'duplicate', regionId: region.id }); }}
+          className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40">
+          <Copy size={13} aria-hidden="true" />
+        </button>
+      </div>
+      <textarea id={`${statusId}-input`} ref={input} rows={3} data-region-textarea={region.id} data-cover-text-content={coverLayer || undefined}
           aria-invalid={invalid} aria-describedby={invalid || conflict ? statusId : undefined}
-          value={draft?.value ?? text} onChange={event => {
+          value={value} onSelect={event => {
+            const { value: text, selectionStart: start, selectionEnd: end } = event.currentTarget;
+            setSelection(start < end ? { text, start, end } : null);
+          }} onChange={event => {
             const value = event.currentTarget.value;
+            setSelection(null);
             if (value === text) clearDraft();
             else setDrafts(current => ({ ...current, [draftKey]: { base: draft?.base ?? text, value } }));
           }} className="min-w-0 resize-y rounded border border-border bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:ring-1 focus:ring-primary" />
-      </label>
+      {activeSelection && (() => {
+        const typography = selectedTypography();
+        return <CaptionRangeControls selection={activeSelection} systemFonts={props.systemFonts}
+          spans={resolveCaptionSpans(project.region_text_overrides?.[regionTextKey(pageId, region.id)]?.formatting, value)}
+          family={typography.font_family} weight={typography.font_weight} size={typography.font_size}
+          color={typography.color} simulateBold={typography.simulate_bold} onChange={format} />;
+      })()}
       {invalid && <p id={statusId} role="alert" className="text-[11px] text-destructive">{t('rightSidebar.coverTextInvalid')}</p>}
       {!invalid && conflict && <p id={statusId} role="status" className="text-[11px] text-muted-foreground">{t('layout.textConflict')}</p>}
-      {draft && <div className="flex flex-wrap justify-end gap-1.5">
+      {(split || draft) && <div className="flex flex-wrap justify-end gap-1.5">
+        {split && selection && <button type="button" data-split-caption
+          disabled={invalid || conflict || split.parts.length - 1 > availableTextRegions}
+          onClick={() => {
+            if (isCurrent() && onEditTextGroups({ action: 'split', slot: region.slot, selection })) {
+              clearDraft();
+              setSelection(null);
+              input.current?.focus({ preventScroll: true });
+            }
+          }}
+          className="me-auto inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-muted disabled:opacity-40">
+          <Scissors size={13} aria-hidden="true" />{t('rightSidebar.splitCaptionSelection')}
+        </button>}
         {conflict && <button type="button" onClick={() => { clearDraft(); input.current?.focus({ preventScroll: true }); }}
           className="rounded border border-border px-2 py-1 text-xs hover:bg-muted">{t('studio.reload')}</button>}
-        <button type="button" data-region-save-text={region.id} data-cover-text-save={coverLayer || undefined} disabled={invalid} onClick={save}
+        {draft && <button type="button" data-region-save-text={region.id} data-cover-text-save={coverLayer || undefined} disabled={invalid} onClick={save}
           className="rounded bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-40">
           {t(conflict ? 'rightSidebar.applyScriptDraft' : 'rightSidebar.saveText')}
-        </button>
+        </button>}
       </div>}
     </section>
     <InspectorGroup id="region-geometry" title={t('rightSidebar.textBoxPosition')}>
@@ -142,7 +201,7 @@ function TextFormatting({ project, index, pageId, pageRole, region, composed, up
     const next = { ...regionOverrides };
     if (local?.style) {
       const remaining = clearPageTypography({ [regionKey]: local.style }, regionKey)[regionKey];
-      if (remaining || local.rect) next[regionKey] = { ...local, style: remaining };
+      if (remaining || local.rect || local.formatting) next[regionKey] = { ...local, style: remaining };
       else delete next[regionKey];
     }
     updateProjectState({ page_text_overrides: clearPageTypography(pageOverrides, key), region_text_overrides: next });
@@ -195,13 +254,34 @@ function TextFormatting({ project, index, pageId, pageRole, region, composed, up
         </button>)}
       </div>}
       <FontControls fontFamily={typography.font_family} fontWeight={typography.font_weight} systemFonts={systemFonts} onChange={updateTypography} />
+      <label className="flex w-fit items-center gap-1.5 text-xs text-muted-foreground" title={t('rightSidebar.simulateTextBoxBoldHint')}>
+        <input type="checkbox" data-simulate-text-box-bold className="size-3.5 accent-primary" checked={typography.simulate_bold}
+          onChange={event => updateTypography({ simulate_bold: event.currentTarget.checked })} />
+        {t('rightSidebar.simulateTextBoxBold')}
+      </label>
       <div className="grid min-w-0 grid-cols-2 gap-2">
         <SliderControl field="font-size" label={t('rightSidebar.fontSize')} value={typography.font_size} min={author || composed ? 8 : 12}
           max={Math.max(100, typography.font_size)} step={author || composed ? 1 : 2} defaultValue={sizeDefault} unit="px" stacked onChange={font_size => updateTypography({ font_size })} />
         <SliderControl field="line-height" label={t('rightSidebar.lineHeight')} value={typography.line_height} min={STORY_TEXT_MIN_LINE_HEIGHT} max={STORY_TEXT_MAX_LINE_HEIGHT} step={0.05}
           defaultValue={STORY_TEXT_LINE_HEIGHT} stacked valueFormat={value => value.toFixed(2)} onChange={line_height => updateTypography({ line_height })} />
       </div>
+      <label className="grid gap-1 text-xs text-muted-foreground" title={t('rightSidebar.punctuationSpacingHint')}>
+        {t('rightSidebar.punctuationSpacing')}
+        <select data-punctuation-spacing value={typography.punctuation_spacing}
+          onChange={event => {
+            const punctuation_spacing = PUNCTUATION_SPACING_OPTIONS.find(option => option === event.currentTarget.value);
+            if (punctuation_spacing) updateTypography({ punctuation_spacing });
+          }} className="w-full min-w-0 rounded border border-border bg-background px-2 py-1.5 text-foreground focus-visible:ring-1 focus-visible:ring-primary">
+          {PUNCTUATION_SPACING_OPTIONS.map(option => <option key={option} value={option}>{t(`rightSidebar.punctuationSpacingOptions.${option}`)}</option>)}
+        </select>
+      </label>
       <TextAlignmentControl value={alignment} onChange={text_align => updatePage({ text_align })} />
+      {alignment === 'left' && <label className="flex w-fit items-center gap-1.5 text-xs text-muted-foreground" title={t('rightSidebar.opticalQuoteAlignmentHint')}>
+        <input type="checkbox" className="size-3.5 accent-primary" data-optical-quote-alignment
+          checked={override?.optical_quote_alignment ?? shared?.optical_quote_alignment ?? false}
+          onChange={event => updatePage({ optical_quote_alignment: event.currentTarget.checked })} />
+        {t('rightSidebar.opticalQuoteAlignment')}
+      </label>}
       <ColorPickerPanel colors={colors} value={color} isCurrent={isCurrent} onChange={text_color => updatePage({ text_color })} />
     </InspectorGroup>
     <TextReadabilityControls effects={effects} textColor={color} mode={mode} strength={strength} pageSpecific={primaryBody || composed}

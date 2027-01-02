@@ -6,6 +6,7 @@ import { retainScriptBodySlots, scriptStructureRawReviewEdition, type ScriptPage
 import { localizeAppError } from '../../i18n';
 import { getDefaultProjectLanguage } from '../../project/languages';
 import type { ProjectState } from '../../project/model';
+import type { PageTextGroupEdit } from '../../project/pageTextEditing';
 import { clearStoryPageText, getStoryPageIndexAtOffset, getStoryTags, replaceStoryAuthorText, replaceStoryRegionText,
   validateStoryScript } from '../../story/script';
 import { MAX_STUDIO_SOURCE_LENGTH } from '../../storyboard/contract';
@@ -23,6 +24,7 @@ interface ScriptPanelProps {
   apply: (value: string, expectedScript: string) => boolean;
   applyPageText: (value: string, expectedScript: string) => boolean;
   changeStructure: (operation: ScriptPageOperation, value: string, expectedScript: string) => boolean;
+  changeTextGroups: (pageId: string, operation: PageTextGroupEdit, value: string, expectedScript: string) => number;
   selectedPageId: string | null;
   onSelectPage: (pageId: string) => void;
   request?: ScriptDraftRequest;
@@ -39,7 +41,7 @@ interface ScriptDraft {
 
 const validCaption = (value: string) => !value.includes('\0') && !getStoryTags(value).length && !validateStoryScript(value).length;
 
-export function ScriptPanel({ project, value, apply, applyPageText, changeStructure, selectedPageId, onSelectPage,
+export function ScriptPanel({ project, value, apply, applyPageText, changeStructure, changeTextGroups, selectedPageId, onSelectPage,
   request, onCursorChange, onSwitchLanguage, contentLanguage }: ScriptPanelProps) {
   const { t } = useTranslation();
   const initialRequest = request?.language === contentLanguage ? request : undefined;
@@ -124,6 +126,17 @@ export function ScriptPanel({ project, value, apply, applyPageText, changeStruct
     }
   };
 
+  const applyTextGroups = (pageId: string, operation: PageTextGroupEdit) => {
+    setStructureError(null);
+    try {
+      const slot = changeTextGroups(pageId, operation, localValue, value);
+      clearDraft();
+      return slot;
+    } catch (error) {
+      setStructureError(localizeAppError(error));
+    }
+  };
+
   const goToLine = (line: number) => {
     const field = textareaRef.current;
     if (!field) return;
@@ -166,10 +179,10 @@ export function ScriptPanel({ project, value, apply, applyPageText, changeStruct
             {t('rightSidebar.openScriptEdition', { language: needsRawReview })}
           </button>}
         </p>}
-        <ScriptPageList project={project} script={rawDraftPending ? value : localValue} selectedPageId={selectedPageId} fieldValues={fields}
+        <ScriptPageList project={project} language={contentLanguage} script={rawDraftPending ? value : localValue} selectedPageId={selectedPageId} fieldValues={fields}
           textDisabled={draftConflict || rawDraftPending || needsRawReview === contentLanguage}
           structureDisabled={draftConflict || rawDraftPending || Boolean(needsRawReview) || invalidFields || scriptTooLong}
-          onSelect={onSelectPage} onText={writeCaption} onClear={clearCaption} onStructure={applyStructure} />
+          onSelect={onSelectPage} onText={writeCaption} onClear={clearCaption} onStructure={applyStructure} onTextGroups={applyTextGroups} />
       </> : <>
       <p className="shrink-0 text-xs leading-relaxed text-muted-foreground">
         {t(isPrimary ? 'rightSidebar.scriptHelp' : 'rightSidebar.secondaryScriptHelp')}

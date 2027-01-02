@@ -25,7 +25,7 @@ async function markupFor(project: ProjectState, language: string, value: string,
   const apply = vi.fn();
   const markup = renderToStaticMarkup(<I18nextProvider i18n={i18n}>
     <ScriptPanel project={project} value={value} request={request} contentLanguage={language} apply={apply}
-      applyPageText={vi.fn()} changeStructure={vi.fn()} selectedPageId={getStoryboard(project).page_ids[1] ?? null}
+      applyPageText={vi.fn()} changeStructure={vi.fn()} changeTextGroups={vi.fn()} selectedPageId={getStoryboard(project).page_ids[1] ?? null}
       onSelectPage={vi.fn()} onCursorChange={vi.fn()} onSwitchLanguage={vi.fn()} />
   </I18nextProvider>);
   expect(apply).not.toHaveBeenCalled();
@@ -39,6 +39,7 @@ describe('script editor views', () => {
     expect(markup).toContain('data-script-view="raw"');
     expect(markup).toContain('data-script-page-list');
     expect(markup).toContain('data-script-caption');
+    expect(markup).toContain('data-script-add-caption');
     expect(markup).toContain('data-script-insert-after');
     expect(markup).toContain('data-script-delete-page');
     expect(markup).not.toContain('data-script-draft');

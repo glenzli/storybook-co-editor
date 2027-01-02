@@ -10,7 +10,7 @@ import { getStoryboard, isStoryPlaceholder } from '../project/storyboard';
 import { buildManualPagination, canPaginateStudio } from '../components/studio/studioRequests';
 import { parseStoryScript } from '../story/script';
 import { effectsFromLegacyMode, getStoryTextReadabilityPaint } from '../text-design/effects';
-import { parseLocalStudioActions, parseStudioActions, requireStudioLanguage, type StudioAction } from './contract';
+import { isStudioRegionEdit, parseLocalStudioActions, parseStudioActions, requireStudioLanguage, type StudioAction } from './contract';
 import { applyStudioBatch } from './operations';
 import { buildStudioContext } from './preview';
 
@@ -32,6 +32,12 @@ const initial = (patch: Partial<ProjectState> = {}): ProjectState => ({
 });
 
 describe('story studio action admission', () => {
+  it('admits horizontal text overlap through shared and language-specific rectangles', () => {
+    expect(isStudioRegionEdit({ id: 'text-1', kind: 'text', action: 'update', rect: { x: .16, width: .9 } })).toBe(true);
+    expect(isStudioRegionEdit({ id: 'text-1', kind: 'text', action: 'update', language_rect: { x: -.11, width: .9 } })).toBe(true);
+    expect(isStudioRegionEdit({ id: 'text-1', kind: 'text', action: 'update', language_rect: { x: -.11, width: .1 } })).toBe(false);
+    expect(isStudioRegionEdit({ id: 'image-1', kind: 'image', action: 'update', rect: { x: .16, width: .9 } })).toBe(false);
+  });
   it('admits reference changes locally and atomically rejects adoption against a replaced reference', () => {
     const start = applyStudioBatch(initial(), 'en-US', [plan]).state;
     const pageId = start.storyboard!.page_ids[2];
@@ -158,13 +164,15 @@ describe('story studio action admission', () => {
       expect(() => parseStudioActions([{ type: 'edit', pageId, ...fields }])).toThrow('STUDIO_INVALID_ACTION');
     }
     for (const edit of [{ id: 'image-1', kind: 'image', action: 'update', auto_height: false },
-      { id: 'text-1', kind: 'text', action: 'remove', auto_height: true }]) {
+      { id: 'text-1', kind: 'text', action: 'remove', auto_height: true },
+      { id: 'image-1', kind: 'image', action: 'update', rotation: 30 },
+      { id: 'text-1', kind: 'text', action: 'update', rotation: 181 }]) {
       expect(() => parseStudioActions([{ type: 'regions', pageId, edits: [edit] }])).toThrow('STUDIO_INVALID_ACTION');
     }
     const hidden = applyStudioBatch(state, 'en-US', parseStudioActions([
       { type: 'layout', pageId, preset: 'columns' },
       { type: 'edit', pageId, hideText: true },
-      { type: 'regions', pageId, edits: [{ id: 'text-1', kind: 'text', action: 'update', auto_height: false }] },
+      { type: 'regions', pageId, edits: [{ id: 'text-1', kind: 'text', action: 'update', auto_height: false, rotation: 17.5 }] },
     ])).state;
     expect(hidden.page_settings).toEqual({ '2': { print_only: true, hide_text: true } });
     expect(hidden.languages).toEqual(state.languages);
@@ -175,6 +183,7 @@ describe('story studio action admission', () => {
     expect(zh).toMatchObject({ hideText: true, text: '河流' });
     expect(en.textStyle).toBeDefined();
     expect(en.regions?.find(region => region.id === 'text-1')).toMatchObject({ auto_height: false, text: 'Mica crossed the river.' });
+    expect(zh.regions?.find(region => region.id === 'text-1')).toMatchObject({ rotation: 17.5 });
     const visible = applyStudioBatch(hidden, 'zh-CN', [{ type: 'edit', pageId, hideText: false }]).state;
     expect(visible.page_settings).toEqual(state.page_settings);
     expect(visible.languages).toEqual(state.languages);

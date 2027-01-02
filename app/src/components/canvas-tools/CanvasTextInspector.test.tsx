@@ -23,6 +23,7 @@ function inspect(index: number, regionId: string) {
   const pageRole = index === 0 ? 'cover' : index === 1 ? 'title' : 'body';
   return renderToStaticMarkup(<CanvasTextInspector project={project} pageId={pageId} index={index} language="en" pageRole={pageRole}
     region={region} composed={false} updateProjectState={vi.fn()} setGlobalScript={() => true} drafts={{}} setDrafts={vi.fn()}
+    onFormatCaption={vi.fn()} onEditTextGroups={vi.fn()} availableTextRegions={15}
     textRegionRects={{ [regionId]: { x: .2, y: .15, width: .6, height: .1 } }} onEdit={() => true} onRectCommit={vi.fn()}
     systemFonts={[]} colors={[]} isCurrent={() => true} />);
 }
@@ -32,12 +33,17 @@ describe('text box inspector', () => {
     const markup = inspect(2, 'text-1');
     expect(markup).toContain('The story begins.');
     expect(markup).toContain('rightSidebar.textBoxPosition');
+    expect(markup).toContain('aria-label="rightSidebar.duplicateTextBox"');
     expect(markup).toMatch(/data-region-geometry="x"[^>]*value="20"/);
     expect(markup).toMatch(/data-region-geometry="y"[^>]*value="15"/);
     expect(markup).toMatch(/data-region-geometry="width"[^>]*value="60"/);
     expect(markup.indexOf('data-region-text-content')).toBeLessThan(markup.indexOf('rightSidebar.textBoxPosition'));
     expect(markup.indexOf('rightSidebar.textBoxPosition')).toBeLessThan(markup.indexOf('rightSidebar.typography'));
     expect(markup).toContain('data-typography-scope="bodyDefault"');
+    expect(markup).toContain('data-punctuation-spacing');
+    expect(markup).toContain('data-simulate-text-box-bold');
+    expect(markup).toMatch(/<option value="apostrophes" selected="">rightSidebar.punctuationSpacingOptions.apostrophes<\/option>/);
+    expect(markup).toContain('rightSidebar.punctuationSpacingOptions.compact');
     expect(markup).not.toContain('data-inspector-field="text-width"');
     expect(markup).not.toContain('data-inspector-field="text-offset-x"');
   });
@@ -51,9 +57,11 @@ describe('text box inspector', () => {
     expect(inspect(1, 'text-1')).toContain('Opening title text');
     const composition = getPageComposition(project, getStoryboard(project).page_ids[0])!;
     const picker = renderToStaticMarkup(<RegionPicker regions={compositionRegions(composition)} selectedId="author"
-      kind="text" pageRole="cover" onSelect={vi.fn()} onAdd={vi.fn()} />);
+      kind="text" pageRole="cover" onSelect={vi.fn()} onAdd={vi.fn()} onRemove={vi.fn()} />);
     expect(picker).toMatch(/<option value="text-1">rightSidebar.coverTitle<\/option>/);
     expect(picker).toMatch(/<option value="author" selected="">rightSidebar.author<\/option>/);
     expect(picker).toContain('data-add-region="text"');
+    expect(picker).toContain('data-remove-region="author"');
+    expect(picker).toContain('aria-keyshortcuts="Backspace Delete"');
   });
 });

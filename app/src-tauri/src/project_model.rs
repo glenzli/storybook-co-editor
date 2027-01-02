@@ -44,6 +44,14 @@ pub enum TextAlignment {
     Right,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PunctuationSpacing {
+    Font,
+    Apostrophes,
+    Compact,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct TextSettings {
@@ -54,7 +62,15 @@ pub struct TextSettings {
     pub font_weight: Option<u16>,
     pub font_size: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulate_bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_apostrophes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punctuation_spacing: Option<PunctuationSpacing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_quote_alignment: Option<bool>,
     pub text_color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_align: Option<TextAlignment>,
@@ -79,7 +95,11 @@ impl Default for TextSettings {
             font_family: "serif".to_string(),
             font_weight: None,
             font_size: 20.0,
+            simulate_bold: None,
             line_height: None,
+            compact_apostrophes: None,
+            punctuation_spacing: None,
+            optical_quote_alignment: None,
             text_color: "#ffffff".to_string(),
             text_align: None,
             has_shadow: true,
@@ -110,7 +130,15 @@ pub struct PageTextOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulate_bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_apostrophes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punctuation_spacing: Option<PunctuationSpacing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_quote_alignment: Option<bool>,
     #[serde(default)]
     pub text_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1265,12 +1293,23 @@ mod tests {
         let mut state = ProjectState::default();
         let language = state.languages.get_mut("zh-CN").unwrap();
         language.inner_text_settings.line_height = Some(1.8);
+        language.inner_text_settings.simulate_bold = Some(true);
+        language.inner_text_settings.compact_apostrophes = Some(false);
+        language.inner_text_settings.punctuation_spacing = Some(super::PunctuationSpacing::Compact);
         language.inner_text_settings.offset_y = -12.0;
         language.author_text_settings.line_height = Some(1.2);
         language.page_text_overrides.insert(
             "2".into(),
             serde_json::from_value(json!({
-                "font_family": "Yozai", "font_size": 24, "font_weight": 300, "line_height": 2.0
+                "font_family": "Yozai", "font_size": 24, "font_weight": 300, "line_height": 2.0,
+                "compact_apostrophes": true, "punctuation_spacing": "apostrophes", "simulate_bold": false
+            }))
+            .unwrap(),
+        );
+        language.region_text_overrides.insert(
+            "body/text-1".into(),
+            serde_json::from_value(json!({
+                "formatting": {"source": "Hello", "spans": [{"start": 0, "end": 2, "text_color": "#b23456"}]}
             }))
             .unwrap(),
         );
@@ -1284,15 +1323,32 @@ mod tests {
         let decoded: ProjectState = serde_json::from_value(serialized.clone()).unwrap();
         let language = &decoded.languages["zh-CN"];
         assert_eq!(language.inner_text_settings.line_height, Some(1.8));
+        assert_eq!(language.inner_text_settings.simulate_bold, Some(true));
+        assert_eq!(
+            language.inner_text_settings.compact_apostrophes,
+            Some(false)
+        );
         assert_eq!(language.inner_text_settings.offset_y, -12.0);
+        assert_eq!(
+            language.inner_text_settings.punctuation_spacing,
+            Some(super::PunctuationSpacing::Compact)
+        );
         assert_eq!(language.author_text_settings.line_height, Some(1.2));
         let page = &language.page_text_overrides["2"];
         assert_eq!(page.font_family.as_deref(), Some("Yozai"));
         assert_eq!(page.font_size, Some(24.0));
         assert_eq!(page.font_weight, Some(300));
+        assert_eq!(page.simulate_bold, Some(false));
         assert_eq!(page.line_height, Some(2.0));
+        assert_eq!(page.compact_apostrophes, Some(true));
+        assert_eq!(
+            page.punctuation_spacing,
+            Some(super::PunctuationSpacing::Apostrophes)
+        );
         assert_eq!(page.offset_x, None);
         assert_eq!(page.offset_y, None);
+        let formatting = language.region_text_overrides["body/text-1"].formatting.as_ref().unwrap();
+        assert_eq!(formatting.spans[0].text_color.as_deref(), Some("#b23456"));
         assert_eq!(serde_json::to_value(decoded).unwrap(), serialized);
     }
     #[test]

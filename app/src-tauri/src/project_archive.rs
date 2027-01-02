@@ -242,6 +242,7 @@ fn write_archive(
             .image_regions
             .iter()
             .filter_map(|region| region.source.as_deref())
+            .chain(composition.decoration_sources())
         {
             if !std::fs::symlink_metadata(workspace_dir.join(filename))
                 .is_ok_and(|metadata| metadata.file_type().is_file())

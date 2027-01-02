@@ -175,6 +175,11 @@ export function isCompositionShortcutEvent(event: ShortcutKeyEvent) {
     || event.getModifierState?.('AltGraph'));
 }
 
+export function isUnmodifiedDeleteKey(event: ShortcutKeyEvent): boolean {
+  return (event.key === 'Backspace' || event.key === 'Delete') && !event.defaultPrevented
+    && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && !isCompositionShortcutEvent(event);
+}
+
 export function isModifierKey(key: string) {
   return ['Meta', 'Control', 'Alt', 'Shift', 'AltGraph', 'OS', 'CapsLock', 'Fn'].includes(key);
 }

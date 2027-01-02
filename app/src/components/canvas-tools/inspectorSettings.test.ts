@@ -5,17 +5,23 @@ vi.mock('../../i18n', () => ({ default: { t: (key: string) => key } }));
 
 describe('page inspector settings', () => {
   it('resolves partial page typography independently and normalizes inherited defaults', () => {
-    const defaults = { font_family: 'LXGW WenKai', font_weight: 300, font_size: 24, line_height: 1.65 };
+    const defaults = { font_family: 'LXGW WenKai', font_weight: 300, font_size: 24, simulate_bold: true,
+      line_height: 1.65, punctuation_spacing: 'apostrophes' as const };
     expect(resolveInspectorTypography(defaults, { font_size: 30 }, 20)).toEqual({ ...defaults, font_size: 30 });
-    expect(resolveInspectorTypography(defaults, { font_family: 'Noto Serif SC', line_height: 3 }, 20)).toEqual({
-      font_family: 'Noto Serif SC', font_weight: 400, font_size: 24, line_height: 2.2,
+    expect(resolveInspectorTypography(defaults, { font_family: 'Noto Serif SC', line_height: 3, compact_apostrophes: false }, 20)).toEqual({
+      font_family: 'Noto Serif SC', font_weight: 400, font_size: 24, simulate_bold: true, line_height: 2.2, punctuation_spacing: 'font',
     });
     expect(resolveInspectorTypography(undefined, undefined, 20).line_height).toBe(1.5);
     expect(resolveInspectorTypography(defaults, { font_family: '', font_size: 0 }, 20)).toEqual(defaults);
+    expect(resolveInspectorTypography(defaults, { simulate_bold: false }, 20).simulate_bold).toBe(false);
+    expect(resolveInspectorTypography(defaults, { punctuation_spacing: 'compact', compact_apostrophes: false }, 20).punctuation_spacing)
+      .toBe('compact');
   });
 
   it('restores only typography inheritance and leaves page-specific placement and effects intact', () => {
-    const overrides = { '2': { font_family: 'sans', font_size: 27, line_height: 1.8, font_weight: 700, offset_x: 10, text_align: 'left' as const }, '3': { font_size: 50 } };
+    const overrides = { '2': { font_family: 'sans', font_size: 27, line_height: 1.8, font_weight: 700, compact_apostrophes: false,
+      punctuation_spacing: 'compact' as const, simulate_bold: true,
+      offset_x: 10, text_align: 'left' as const }, '3': { font_size: 50 } };
     expect(hasPageTypographyOverride(overrides['2'])).toBe(true);
     expect(clearPageTypography(overrides, '2')).toEqual({ '2': { offset_x: 10, text_align: 'left' }, '3': { font_size: 50 } });
     expect(clearPageTypography(overrides, '3')).toEqual({ '2': overrides['2'] });

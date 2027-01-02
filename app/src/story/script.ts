@@ -140,6 +140,17 @@ export function replaceStoryRegionText(script: string, index: number, slot: numb
   return replaceStoryTagText(script, tags, matchIndex, content);
 }
 
+/** Open slots after a caption, retaining the rendered order and every other block verbatim. */
+export function shiftStoryRegionSlots(script: string, pageIndex: number, afterSlot: number, count: number): string {
+  const hasTitle = hasStoryTitle(script);
+  return getStoryTags(script).reduceRight((result, tag) => {
+    const { slot } = storyTagParts(tag.key);
+    if (slot <= afterSlot || storyPageIndex(tag.key, hasTitle) !== pageIndex) return result;
+    const label = tag.key.split('.')[0];
+    return result.slice(0, tag.index) + `[${label}.${slot + count}]` + result.slice(tag.index + tag.key.length + 2);
+  }, script);
+}
+
 /** Replace the effective author byline independently of the cover title and body pages. */
 export function replaceStoryAuthorText(script: string, text: string): string {
   const content = text.trim();

@@ -88,7 +88,7 @@ describe('layout selection and automatic height', () => {
 
     const inspect = (selectedRegionId: string | null) => renderToStaticMarkup(<LayoutInspector composition={composition} project={project} pageId="page"
       pageRole="body" selectedRegionId={selectedRegionId} onSelect={() => {}} onClearSelection={() => {}}
-      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onRectCommit={() => {}} onOpenTool={() => {}} />);
+      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onRectCommit={() => {}} onOpenTool={() => {}} onRemoveRegion={() => {}} />);
     const markup = inspect(null);
     expect(markup).toContain('data-layout-region-id="image-1"');
     expect(markup).toContain('data-layout-region-id="text-1"');
@@ -149,7 +149,8 @@ describe('layout selection and automatic height', () => {
         readabilityMode: 'none', readabilityStrength: 100, maxWidthPercent: 60, offsetX: 0, offsetY: 0 }],
     };
     const markup = renderToStaticMarkup(<CompositionCanvas page={page} composition={legacy} scale={0.5} tool={null} selectedRegionId="text-1"
-      textRegionRects={{ 'text-1': { ...measuredRect, y: .1 } }} onSelect={() => {}} onOpenTool={() => {}} onRectCommit={() => {}} />);
+      textRegionRects={{ 'text-1': { ...measuredRect, y: .1 } }} onSelect={() => {}} onOpenTool={() => {}}
+      onRemoveRegion={() => {}} onRectCommit={() => {}} onRotationCommit={() => {}} />);
     const caption = /<button[^>]*data-composition-region="text-1"[^>]*>/.exec(markup)?.[0];
     expect(caption).toContain('top:10%');
     expect(caption).toContain('aria-label="layout.openRegionInspector"');

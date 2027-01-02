@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  canDispatchAppShortcut, DEFAULT_SHORTCUTS, matchesShortcut, readShortcutSettings, shortcutActionForEvent,
+  canDispatchAppShortcut, DEFAULT_SHORTCUTS, isUnmodifiedDeleteKey, matchesShortcut, readShortcutSettings, shortcutActionForEvent,
   shortcutAria, shortcutBindings, shortcutFromEvent, shortcutAliasesLabel, shortcutKeycapSlots, shortcutLabel, shortcutSettingsValid,
   shortcutTitle, validateShortcutBindings, withShortcutBindings, type ShortcutDispatchContext, type ShortcutKeyEvent,
 } from './keyboardShortcuts';
@@ -137,6 +137,15 @@ describe('keyboard shortcut bindings', () => {
 });
 
 describe('application shortcut contexts', () => {
+  it('matches either delete key without treating a modified or composed keystroke as a deletion', () => {
+    expect(isUnmodifiedDeleteKey(key('Backspace'))).toBe(true);
+    expect(isUnmodifiedDeleteKey(key('Delete'))).toBe(true);
+    expect(isUnmodifiedDeleteKey(key('Backspace', { metaKey: true }))).toBe(false);
+    expect(isUnmodifiedDeleteKey(key('Delete', { shiftKey: true }))).toBe(false);
+    expect(isUnmodifiedDeleteKey(key('Backspace', { isComposing: true }))).toBe(false);
+    expect(isUnmodifiedDeleteKey(key('Backspace', { defaultPrevented: true }))).toBe(false);
+  });
+
   it('keeps modal, composition, text editing and sidebar navigation separate from application commands', () => {
     const text = { ...plainContext, editingText: true };
     const composer = { ...text, composer: true, studio: true };

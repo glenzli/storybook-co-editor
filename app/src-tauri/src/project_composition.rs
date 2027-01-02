@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_REGIONS: usize = 16;
+const MIN_REGION_SIZE: f64 = 0.01;
 const MAX_SLOT: u64 = 9_007_199_254_740_991;
 pub const ARTWORK_TRASH_LIMIT: usize = 30;
 const FULL_PAGE: RegionRect = RegionRect {
@@ -55,30 +56,44 @@ pub struct PartialRegionRect {
     pub height: Option<f64>,
 }
 
+pub(crate) fn region_horizontal_limits(width: f64, kind: PageRegionKind) -> (f64, f64) {
+    match kind {
+        PageRegionKind::Image => (0.0, 1.0 - width),
+        PageRegionKind::Text => (MIN_REGION_SIZE - width, 1.0 - MIN_REGION_SIZE),
+    }
+}
+
 impl RegionRect {
-    fn edited(self, changes: PartialRegionRect) -> Result<Self, String> {
+    fn edited(self, changes: PartialRegionRect, kind: PageRegionKind) -> Result<Self, String> {
         let rect = Self {
             x: changes.x.unwrap_or(self.x),
             y: changes.y.unwrap_or(self.y),
             width: changes.width.unwrap_or(self.width),
             height: changes.height.unwrap_or(self.height),
         };
+        let width = rect.width.min(1.0);
+        let (min_x, max_x) = region_horizontal_limits(width, kind);
+        let low_tolerance = if kind == PageRegionKind::Text {
+            1e-9
+        } else {
+            0.0
+        };
         if ![rect.x, rect.y, rect.width, rect.height]
             .into_iter()
             .all(f64::is_finite)
-            || rect.x < 0.0
+            || rect.x < min_x - low_tolerance
+            || rect.x > max_x + 1e-9
             || rect.y < 0.0
-            || rect.width < 0.01
-            || rect.height < 0.01
-            || rect.x + rect.width > 1.000000001
+            || rect.width < MIN_REGION_SIZE
+            || rect.width > 1.000000001
+            || rect.height < MIN_REGION_SIZE
             || rect.y + rect.height > 1.000000001
         {
             return Err("INVALID_REGION_RECT".into());
         }
-        let width = rect.width.min(1.0);
         let height = rect.height.min(1.0);
         Ok(Self {
-            x: rect.x.min(1.0 - width),
+            x: rect.x.clamp(min_x, max_x),
             y: rect.y.min(1.0 - height),
             width,
             height,
@@ -163,6 +178,9 @@ pub struct PageTextRegion {
     pub legacy_layout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_height: Option<bool>,
+    /// Clockwise degrees about the effective text frame's center.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
 }
 
 impl PageTextRegion {
@@ -178,11 +196,69 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecorationShape {
+    Line,
+    Motion,
+    Rays,
+    Sparkle,
+    SpeedLines,
+    Swoosh,
+    Vibration,
+    Impact,
+    Dust,
+    SparkleCluster,
+    Heart,
+    Surprise,
+    Sweat,
+    Dizzy,
+    Anger,
+    Breeze,
+    Steam,
+    Raindrops,
+    Ripples,
+    Leaves,
+    Cloud,
+    Snowflake,
+    SpeechBubble,
+    ThoughtBubble,
+    ShoutBubble,
+    WhisperBubble,
+    MusicNote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageDecoration {
+    pub id: String,
+    pub rect: RegionRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<DecorationShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaces_page: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PageComposition {
     pub image_regions: Vec<PageImageRegion>,
     pub text_regions: Vec<PageTextRegion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decorations: Vec<PageDecoration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +274,30 @@ pub struct RegionTextOverride {
     pub style: Option<PageTextOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rect: Option<RegionRect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatting: Option<CaptionFormatting>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptionFormatting {
+    pub source: String,
+    pub spans: Vec<CaptionStyleSpan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptionStyleSpan {
+    pub start: usize,
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_shift: Option<f64>,
 }
 
 /// The planner uses sparse edits. Only artwork adoption accepts an image source.
@@ -217,6 +317,8 @@ pub struct PageRegionEdit {
     pub clear_language_rect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_height: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +397,7 @@ fn new_text(id: String, slot: u64, rect: RegionRect) -> PageTextRegion {
         role: None,
         legacy_layout: false,
         auto_height: Some(true),
+        rotation: None,
     }
 }
 
@@ -307,10 +410,21 @@ fn author_region(id: String, legacy_layout: bool) -> PageTextRegion {
         role: Some(PageTextRole::Author),
         legacy_layout,
         auto_height: (!legacy_layout).then_some(true),
+        rotation: None,
     }
 }
 
 impl PageComposition {
+    pub(crate) fn decoration_sources(&self) -> impl Iterator<Item = &str> {
+        self.decorations.iter().flat_map(|layer| {
+            layer
+                .source
+                .as_deref()
+                .into_iter()
+                .chain(layer.original_source.as_deref())
+        })
+    }
+
     fn id_used(&self, id: &str) -> bool {
         self.retired_region_ids.iter().any(|region| region == id)
             || self.image_regions.iter().any(|region| region.id == id)
@@ -696,7 +810,8 @@ fn collapse_region_overrides(
     }
     let key = region_text_key(page_id, primary_id);
     if let Some(primary) = overrides.get_mut(&key) {
-        if primary.rect.take().is_some() && primary.style.is_none() {
+        if primary.rect.take().is_some() && primary.style.is_none() && primary.formatting.is_none()
+        {
             overrides.remove(&key);
         }
     }
@@ -776,7 +891,11 @@ fn merge_style(previous: Option<&PageTextOverride>, next: &PageTextOverride) -> 
         font_family,
         font_size,
         font_weight,
+        simulate_bold,
         line_height,
+        compact_apostrophes,
+        punctuation_spacing,
+        optical_quote_alignment,
         text_color,
         text_align,
         readability_mode,
@@ -1019,6 +1138,7 @@ impl ProjectState {
                         .filter(|source| is_artwork(source))
                         .map(str::to_owned),
                 );
+                sources.extend(composition.decoration_sources().map(str::to_owned));
             } else if is_artwork(source) {
                 sources.push(source.clone());
             }
@@ -1102,7 +1222,7 @@ impl ProjectState {
                     return Err("INVALID_PAGE_COMPOSITION".into());
                 }
                 checked_name(&image.name)?;
-                image.rect.edited(PartialRegionRect::default())?;
+                image.rect.edited(PartialRegionRect::default(), PageRegionKind::Image)?;
             }
             for text in &composition.text_regions {
                 if !valid_page_region_id(&text.id)
@@ -1115,7 +1235,41 @@ impl ProjectState {
                     return Err("INVALID_PAGE_COMPOSITION".into());
                 }
                 checked_name(&text.name)?;
-                text.rect.edited(PartialRegionRect::default())?;
+                text.rect.edited(PartialRegionRect::default(), PageRegionKind::Text)?;
+            }
+            if composition.decorations.len() > 64
+                || composition
+                    .decoration_sources()
+                    .any(|source| !valid_adopted_artwork(source))
+            {
+                return Err("INVALID_PAGE_COMPOSITION".into());
+            }
+            for layer in &composition.decorations {
+                if !valid_page_region_id(&layer.id)
+                    || !ids.insert(&layer.id)
+                    || layer.shape.is_none() && layer.source.is_none()
+                    || layer
+                        .rotation
+                        .is_some_and(|degrees| !(-180.0..=180.0).contains(&degrees))
+                    || layer
+                        .opacity
+                        .is_some_and(|opacity| !(0.0..=1.0).contains(&opacity))
+                    || layer
+                        .stroke_width
+                        .is_some_and(|width| !(0.5..=24.0).contains(&width))
+                    || layer.color.as_ref().is_some_and(|color| {
+                        color.len() != 7
+                            || !color.starts_with('#')
+                            || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                    })
+                    || layer.replaces_page
+                        && (layer.source.is_none()
+                            || layer.rect != FULL_PAGE
+                            || layer.rotation.unwrap_or(0.0) != 0.0)
+                {
+                    return Err("INVALID_PAGE_COMPOSITION".into());
+                }
+                layer.rect.edited(PartialRegionRect::default(), PageRegionKind::Image)?;
             }
         }
         for overrides in self
@@ -1126,7 +1280,7 @@ impl ProjectState {
         {
             for value in overrides.values() {
                 if let Some(rect) = value.rect {
-                    rect.edited(PartialRegionRect::default())?;
+                    rect.edited(PartialRegionRect::default(), PageRegionKind::Text)?;
                 }
             }
         }
@@ -1238,6 +1392,7 @@ impl ProjectState {
             || composition.as_ref().is_some_and(|page| {
                 !page.image_regions.is_empty()
                     || !page.text_regions.is_empty()
+                    || !page.decorations.is_empty()
                     || page.background_color.is_some()
                     || page
                         .preset
@@ -1271,6 +1426,7 @@ impl ProjectState {
             composition
                 .retired_region_ids
                 .extend(composition.text_regions.drain(..).map(|region| region.id));
+            composition.decorations.clear();
             composition.background_color = None;
             composition.preset = None;
             self.page_compositions.insert(page_id.into(), composition);
@@ -1587,12 +1743,12 @@ impl ProjectState {
             value.style = Some(merge_style(value.style.as_ref(), style));
         }
         if let Some(rect) = edit.language_rect {
-            value.rect = Some(value.rect.unwrap_or(region.rect).edited(rect)?);
+            value.rect = Some(value.rect.unwrap_or(region.rect).edited(rect, PageRegionKind::Text)?);
         }
         if edit.clear_language_rect {
             value.rect = None;
         }
-        if value.rect.is_none() && value.style.is_none() {
+        if value.rect.is_none() && value.style.is_none() && value.formatting.is_none() {
             overrides.remove(&key);
         }
         Ok(())
@@ -1627,6 +1783,13 @@ impl ProjectState {
             if edit.auto_height.is_some()
                 && (edit.kind != PageRegionKind::Text || edit.action == PageRegionAction::Remove)
             {
+                return Err("INVALID_REGION_EDIT".into());
+            }
+            if edit.rotation.is_some_and(|degrees| {
+                !(-180.0..=180.0).contains(&degrees)
+                    || edit.kind != PageRegionKind::Text
+                    || edit.action == PageRegionAction::Remove
+            }) {
                 return Err("INVALID_REGION_EDIT".into());
             }
             if edit.clear_artwork
@@ -1719,7 +1882,7 @@ impl ProjectState {
                         region.name = checked_name(name)?;
                     }
                     if let Some(rect) = edit.rect {
-                        region.rect = region.rect.edited(rect)?;
+                        region.rect = region.rect.edited(rect, PageRegionKind::Image)?;
                     }
                     if let Some(scene) = &edit.scene {
                         region.scene = scene.clone();
@@ -1775,7 +1938,7 @@ impl ProjectState {
                         region.name = checked_name(name)?;
                     }
                     if let Some(rect) = edit.rect {
-                        region.rect = region.rect.edited(rect)?;
+                        region.rect = region.rect.edited(rect, PageRegionKind::Text)?;
                         region.make_geometry_explicit(stored_text_ids.contains(region.id.as_str()));
                     }
                     if let Some(auto_height) = edit.auto_height {
@@ -1784,6 +1947,13 @@ impl ProjectState {
                         if edit.language_rect.is_none() {
                             region.legacy_layout = false;
                         }
+                    }
+                    if let Some(degrees) = edit.rotation {
+                        region.rotation = (degrees != 0.0).then_some(if degrees == 180.0 {
+                            -180.0
+                        } else {
+                            degrees
+                        });
                     }
                     next.edit_text_region(page_id, language, region, edit)?;
                 }
@@ -2373,6 +2543,7 @@ mod tests {
             role: None,
             legacy_layout: false,
             auto_height: Some(false),
+            rotation: None,
         }];
         state.page_compositions.insert(title.clone(), composition);
         state.language_mut(None).unwrap().script =
@@ -2431,6 +2602,96 @@ mod tests {
         let sibling = state.page_composition("body", Some("zh-CN")).unwrap();
         assert!(sibling.text_regions[0].legacy_layout);
         assert_eq!(sibling.text_regions[0].rect, fallback.rect);
+    }
+
+    #[test]
+    fn decoration_assets_remain_reachable_after_paint_replacement_and_save() {
+        let mut state = book();
+        let mut composition = state.page_composition("body", None).unwrap();
+        composition.decorations = serde_json::from_value(json!([{
+            "id":"decoration-one", "shape":"rays", "rotation":30.5,
+            "rect":{"x":0.4,"y":0.3,"width":0.2,"height":0.18},
+            "source":"painted.png", "original_source":"first.png", "color":"#263078", "stroke_width":4
+        }])).unwrap();
+        state.apply_page_composition("body", composition).unwrap();
+        state.validate_page_compositions().unwrap();
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        crate::project_storage::save_state(directory.path(), &state).unwrap();
+        let restored = crate::project_storage::load_state(directory.path()).unwrap();
+        let assets = restored.project_asset_sources();
+        assert!(assets.contains("painted.png") && assets.contains("first.png"));
+        assert!(matches!(
+            restored.page_compositions["body"].decorations[0].shape,
+            Some(DecorationShape::Rays)
+        ));
+        assert_eq!(restored.visible_images, state.visible_images);
+    }
+
+    #[test]
+    fn horizontal_text_placement_survives_a_workspace_round_trip() {
+        let mut state = book();
+        let text = state.story_script(None).unwrap().to_owned();
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(json!({
+                    "id":"text-1", "kind":"text", "action":"update",
+                    "rect":{"x":0.17,"width":0.9}, "language_rect":{"x":-0.12}
+                }))],
+            )
+            .unwrap();
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        crate::project_storage::save_state(directory.path(), &state).unwrap();
+        let restored = crate::project_storage::load_state(directory.path()).unwrap();
+        assert_eq!(restored.page_compositions["body"].text_regions[0].rect.x, 0.17);
+        let text_rect = restored.page_composition("body", None).unwrap().text_regions[0].rect;
+        assert_eq!((text_rect.x, text_rect.width), (-0.12, 0.9));
+        assert_eq!(restored.story_script(None).unwrap(), text);
+    }
+
+    #[test]
+    fn text_rotation_survives_reopening_without_switching_legacy_placement() {
+        let mut state = book();
+        let before = state.page_composition("body", None).unwrap();
+        let pictures = state.visible_images.clone();
+        let script = state.story_script(None).unwrap().to_owned();
+        assert_eq!(before.text_regions[0].rotation, None);
+        state
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(json!({
+                    "id":"text-1", "kind":"text", "action":"update", "rotation":-42.5
+                }))],
+            )
+            .unwrap();
+        let directory = crate::storyboard_jobs::TaskDirectory::create().unwrap();
+        crate::project_storage::save_state(directory.path(), &state).unwrap();
+        let mut restored = crate::project_storage::load_state(directory.path()).unwrap();
+        let frame = restored
+            .page_composition("body", None)
+            .unwrap()
+            .text_regions
+            .remove(0);
+        assert!(frame.legacy_layout);
+        assert_eq!(frame.rect, before.text_regions[0].rect);
+        assert_eq!(frame.rotation, Some(-42.5));
+        assert_eq!(restored.visible_images, pictures);
+        assert_eq!(restored.story_script(None).unwrap(), script);
+        restored
+            .apply_page_region_edits(
+                "body",
+                None,
+                &[edit(json!({
+                    "id":"text-1", "kind":"text", "action":"update", "rotation":0
+                }))],
+            )
+            .unwrap();
+        assert_eq!(
+            restored.page_compositions["body"].text_regions[0].rotation,
+            None
+        );
     }
 
     #[test]

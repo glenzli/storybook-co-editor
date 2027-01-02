@@ -164,7 +164,10 @@ function effectiveRegionStyles(historical: ProjectState, tag: string, index: num
     if (!layer) continue;
     const style: PageTextOverride = {
       font_family: layer.fontFamily, font_weight: layer.fontWeight, font_size: layer.fontSize,
+      simulate_bold: layer.simulateBold ?? false,
       line_height: layer.lineHeightFactor, text_color: layer.color, text_align: layer.alignment,
+      punctuation_spacing: layer.punctuationSpacing,
+      optical_quote_alignment: layer.opticalQuoteAlignment,
       max_width_percent: layer.maxWidthPercent, offset_x: layer.offsetX, offset_y: layer.offsetY,
       readability_mode: layer.readabilityMode, readability_strength: layer.readabilityStrength,
       text_effects: layer.effects ?? effectsFromLegacyMode(layer.readabilityMode, layer.readabilityStrength),

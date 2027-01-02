@@ -146,20 +146,13 @@ export function FontControls({ fontFamily, fontWeight, systemFonts, onChange }: 
   const fontId = useId();
   const weightId = useId();
   const availableWeights = getAvailableFontWeights(fontFamily);
-  const knownFont = BUILT_IN_FONT_OPTIONS.some(font => font.value === fontFamily) || systemFonts.includes(fontFamily);
   return <div className="grid min-w-0 grid-cols-[minmax(0,1.6fr)_minmax(4rem,1fr)] gap-2">
     <div className="grid min-w-0 gap-1">
       <label htmlFor={fontId} className="text-[11px] text-muted-foreground">{t('rightSidebar.font')}</label>
       <select id={fontId} data-text-font-family value={fontFamily}
         className="h-7 w-full min-w-0 rounded border border-border bg-background px-1 text-xs outline-none focus:ring-1 focus:ring-primary"
         onChange={event => onChange({ font_family: event.target.value, font_weight: normalizeFontWeight(event.target.value, fontWeight) })}>
-        {!knownFont && <option value={fontFamily}>{fontFamily}</option>}
-        <optgroup label={t('rightSidebar.bundledFonts')}>
-          {BUILT_IN_FONT_OPTIONS.map(font => <option key={font.value} value={font.value}>{t(`rightSidebar.fonts.${font.translationKey}`)}</option>)}
-        </optgroup>
-        {systemFonts.length > 0 && <optgroup label={t('rightSidebar.systemFonts')}>
-          {systemFonts.map(font => <option key={font} value={font}>{font}</option>)}
-        </optgroup>}
+        <FontFamilyOptions current={fontFamily} systemFonts={systemFonts} />
       </select>
     </div>
     <div className="grid min-w-0 gap-1">
@@ -171,6 +164,20 @@ export function FontControls({ fontFamily, fontWeight, systemFonts, onChange }: 
       </select>
     </div>
   </div>;
+}
+
+export function FontFamilyOptions({ current, systemFonts }: { current?: string; systemFonts: string[] }) {
+  const { t } = useTranslation();
+  const saved = current && !BUILT_IN_FONT_OPTIONS.some(font => font.value === current) && !systemFonts.includes(current);
+  return <>
+    {saved && <option value={current}>{current}</option>}
+    <optgroup label={t('rightSidebar.bundledFonts')}>
+      {BUILT_IN_FONT_OPTIONS.map(font => <option key={font.value} value={font.value}>{t(`rightSidebar.fonts.${font.translationKey}`)}</option>)}
+    </optgroup>
+    {systemFonts.length > 0 && <optgroup label={t('rightSidebar.systemFonts')}>
+      {systemFonts.map(font => <option key={font} value={font}>{font}</option>)}
+    </optgroup>}
+  </>;
 }
 
 const TEXT_ALIGNMENT_OPTIONS = [
