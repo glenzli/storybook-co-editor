@@ -153,10 +153,13 @@ export function CanvasTextInspector(props: CanvasTextInspectorProps) {
         </button>}
       </div>}
     </section>
-    <InspectorGroup id="region-geometry" title={t('rightSidebar.textBoxPosition')}>
-      <RegionGeometryControls region={region} project={project} pageId={pageId} textRegionRects={textRegionRects}
-        onEdit={onEdit} onRectCommit={onRectCommit} />
-    </InspectorGroup>
+    <details data-canvas-inspector-section="region-geometry" className="border-t border-border pt-2.5 text-xs">
+      <summary className="cursor-pointer font-semibold">{t('rightSidebar.textBoxPosition')}</summary>
+      <div className="mt-2">
+        <RegionGeometryControls region={region} project={project} pageId={pageId} textRegionRects={textRegionRects}
+          onEdit={onEdit} onRectCommit={onRectCommit} />
+      </div>
+    </details>
     <TextFormatting {...props} />
   </>;
 }

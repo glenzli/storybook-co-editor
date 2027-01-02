@@ -4,7 +4,7 @@ export type ArtworkClipboardFocus = { kind: 'canvas' } | { kind: 'thumbnail'; pa
 
 export function artworkClipboardFocus(target: EventTarget | null): ArtworkClipboardFocus | undefined {
   if (!(target instanceof Element) || target.closest(
-    'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="menu"], [role="dialog"], [data-storybook-studio], [data-canvas-tools]',
+    'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="menu"], [role="dialog"], [data-storybook-studio], [data-canvas-tools], [data-region-kind="text"], [data-region-kind="decoration"]',
   )) return;
   const thumbnail = target.closest<HTMLElement>('[data-page-thumbnail-id]');
   if (thumbnail?.dataset.pageThumbnailId) return { kind: 'thumbnail', pageId: thumbnail.dataset.pageThumbnailId };

@@ -146,20 +146,22 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const pageIds = useMemo(() => projectState ? getStoryboard(projectState).page_ids : [], [projectState]);
   const [selection, setSelection] = useState<{ workspaceId: string; pageId: string | null } | null>(null);
   const selectionRef = useRef<typeof selection>(null);
-  const [regionSelection, setRegionSelection] = useState<{ workspaceId: string; pageId: string; regionId: string } | null>(null);
-  const regionSelectionRef = useRef<typeof regionSelection>(null);
-  const clearRegionSelection = useCallback(() => {
-    regionSelectionRef.current = null;
-    setRegionSelection(null);
+  const [canvasSelection, setCanvasSelection] = useState<{
+    workspaceId: string; pageId: string; kind: 'region' | 'decoration'; id: string;
+  } | null>(null);
+  const canvasSelectionRef = useRef<typeof canvasSelection>(null);
+  const setSelectedObject = useCallback((next: typeof canvasSelection) => {
+    canvasSelectionRef.current = next;
+    setCanvasSelection(next);
   }, []);
   const clearCanvasSelection = useCallback(() => {
-    if (!regionSelectionRef.current) return;
+    if (!canvasSelectionRef.current) return;
     const focused = document.activeElement;
-    if (focused instanceof HTMLElement && focused.closest('[data-composition-region], [data-region-handle]')) {
+    if (focused instanceof HTMLElement && focused.closest('[data-composition-region], [data-region-handle], [data-decoration-target]')) {
       focused.closest<HTMLElement>('[data-canvas-workspace]')?.focus({ preventScroll: true });
     }
-    clearRegionSelection();
-  }, [clearRegionSelection]);
+    setSelectedObject(null);
+  }, [setSelectedObject]);
   const selectedPageId = selection?.workspaceId === activeWorkspaceId && (selection.pageId === null || pageIds.includes(selection.pageId))
     ? selection.pageId : pageIds[0] ?? null;
   const selectedIdx = selectedPageId === null ? null : pageIds.indexOf(selectedPageId);
@@ -183,25 +185,33 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     const next = { workspaceId: snapshot.workspace_id, pageId };
     selectionRef.current = next;
     setSelection(next);
-    if (regionSelectionRef.current && (regionSelectionRef.current.pageId !== pageId
-        || regionSelectionRef.current.workspaceId !== snapshot.workspace_id)) clearRegionSelection();
-  }, [getProjectSnapshot, clearRegionSelection]);
-  const getSelectedRegionId = useCallback((state: ProjectState) => {
-    const current = regionSelectionRef.current;
+    const current = canvasSelectionRef.current;
+    if (current && (current.pageId !== pageId || current.workspaceId !== snapshot.workspace_id)) setSelectedObject(null);
+  }, [getProjectSnapshot, setSelectedObject]);
+  const getSelectedObject = useCallback((state: ProjectState) => {
+    const current = canvasSelectionRef.current;
     if (!current || current.workspaceId !== getProjectSnapshot()?.workspace_id || getSelectedPageId(state) !== current.pageId) return null;
     const composition = getPageComposition(state, current.pageId);
-    return composition && compositionRegions(composition).some(region => region.id === current.regionId) ? current.regionId : null;
+    if (!composition) return null;
+    const objects = current.kind === 'decoration' ? composition.decorations ?? [] : compositionRegions(composition);
+    return objects.some(object => object.id === current.id) ? current : null;
   }, [getProjectSnapshot, getSelectedPageId]);
-  const selectRegionId = useCallback((pageId: string, regionId: string) => {
+  const getSelectedRegionId = useCallback((state: ProjectState) => {
+    const current = getSelectedObject(state);
+    return current?.kind === 'region' ? current.id : null;
+  }, [getSelectedObject]);
+  const selectObject = useCallback((pageId: string, id: string, kind: NonNullable<typeof canvasSelection>['kind']) => {
     const snapshot = getProjectSnapshot();
-    if (!snapshot) return;
+    if (!snapshot) return false;
     const composition = getPageComposition(snapshot.state, pageId);
-    if (!composition || !compositionRegions(composition).some(region => region.id === regionId)) return;
+    if (!composition) return false;
+    const objects = kind === 'decoration' ? composition.decorations ?? [] : compositionRegions(composition);
+    if (!objects.some(object => object.id === id)) return false;
     selectPageId(pageId);
-    const next = { workspaceId: snapshot.workspace_id, pageId, regionId };
-    regionSelectionRef.current = next;
-    setRegionSelection(next);
-  }, [getProjectSnapshot, selectPageId]);
+    setSelectedObject({ workspaceId: snapshot.workspace_id, pageId, id, kind });
+    return true;
+  }, [getProjectSnapshot, selectPageId, setSelectedObject]);
+  const selectRegionId = useCallback((pageId: string, id: string) => { selectObject(pageId, id, 'region'); }, [selectObject]);
   const setSelectedIdx = useCallback((update: SetStateAction<number | null>) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot) return;
@@ -274,7 +284,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       const snapshot = getProjectSnapshot();
       if (!snapshot || snapshot.workspace_id !== payload.workspaceId) return;
       if (getProjectLanguageTags(snapshot.state).includes(payload.language)) setActiveContentLanguage(payload.language);
-      clearRegionSelection();
+      setSelectedObject(null);
       showConversation();
       setConversationRequests(previous => previous.workspaceId === payload.workspaceId ? {
         ...previous, illustrationNotification: { ...payload, request: (previous.illustrationNotification?.request ?? 0) + 1 },
@@ -282,7 +292,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     });
     const stop = unsubscribe.catch(() => undefined);
     return () => { disposed = true; void stop.then(unlisten => unlisten?.()); };
-  }, [clearRegionSelection, getProjectSnapshot, showConversation]);
+  }, [getProjectSnapshot, setSelectedObject, showConversation]);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
   const [webPublicationProgress, setWebPublicationProgress] = useState<PublicationExportProgress | null>(null);
   const [isElectronicPdfExportOpen, setIsElectronicPdfExportOpen] = useState(false);
@@ -337,11 +347,16 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const globalScript = activeProjectState?.global_script || '';
   const selectedComposition = useMemo(() => activeProjectState && selectedPageId
     ? getPageComposition(activeProjectState, selectedPageId) : undefined, [activeProjectState, selectedPageId]);
-  const [decorationSelection, setDecorationSelection] = useState<{ pageId: string; id: string } | null>(null);
+  const currentSelection = canvasSelection && canvasSelection.workspaceId === activeWorkspaceId && canvasSelection.pageId === selectedPageId
+    ? canvasSelection : null;
   const decorations = selectedComposition?.decorations ?? [];
-  const selectedDecoration = decorationSelection?.pageId === selectedPageId
-    ? decorations.find(layer => layer.id === decorationSelection?.id) : undefined;
-  const selectDecoration = (id: string | null) => setDecorationSelection(id && selectedPageId ? { pageId: selectedPageId, id } : null);
+  const selectedDecoration = currentSelection?.kind === 'decoration'
+    ? decorations.find(layer => layer.id === currentSelection.id) : undefined;
+  const selectDecoration = (id: string) => {
+    if (!selectedPageId || !selectObject(selectedPageId, id, 'decoration')) return;
+    setIsRightOpen(true);
+    setRightWorkspace({ tool: 'decoration', active: 'tool' });
+  };
   const changeDecorations: ChangeDecorations = (pageId, change) => {
     const snapshot = getProjectSnapshot();
     if (!snapshot || snapshot.workspace_id !== activeWorkspaceId) return false;
@@ -363,14 +378,16 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   };
   const addDecoration = (shape: DecorationShape) => {
     const layer = newDecoration({ shape });
-    if (editCurrentDecorations(layers => [...layers, layer])) selectDecoration(layer.id);
+    if (!editCurrentDecorations(layers => [...layers, layer])) return false;
+    selectDecoration(layer.id);
+    return true;
   };
   const changeDecoration = (original: PageDecoration, changes: Partial<PageDecoration>) => {
     editCurrentDecorations(layers => layers.map(layer => layer.id === original.id && sameRegionRect(layer.rect, original.rect)
       && layer.rotation === original.rotation ? { ...layer, ...changes } : layer));
   };
   const removeDecoration = (id: string) => {
-    if (editCurrentDecorations(layers => layers.filter(layer => layer.id !== id))) selectDecoration(null);
+    if (editCurrentDecorations(layers => layers.filter(layer => layer.id !== id)) && selectedDecoration?.id === id) clearCanvasSelection();
   };
   const reorderDecoration = (id: string, direction: number) => {
     editCurrentDecorations(layers => {
@@ -383,9 +400,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       return ordered;
     });
   };
-  const selectedRegionId = regionSelection && regionSelection.workspaceId === activeWorkspaceId && regionSelection.pageId === selectedPageId
-    && selectedComposition && compositionRegions(selectedComposition).some(region => region.id === regionSelection.regionId)
-    ? regionSelection.regionId : null;
+  const selectedRegionId = currentSelection?.kind === 'region' && selectedComposition
+    && compositionRegions(selectedComposition).some(region => region.id === currentSelection.id) ? currentSelection.id : null;
   const canvasTool = images.length ? rightWorkspace.tool : null;
   const canvasToolActive = canvasTool !== null && rightWorkspace.active === 'tool';
   const activeCanvasTool = isRightOpen && canvasToolActive ? canvasTool : null;
@@ -683,7 +699,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       const updated = updateProjectState(setPageLayout(snapshot.state, selectedPageId, preset, keepImageRegionId), {
         workspaceId: snapshot.workspace_id, expectedLastModified: snapshot.state.last_modified,
       });
-      if (updated && regionSelectionRef.current && !getSelectedRegionId(updated)) clearCanvasSelection();
+      if (updated && canvasSelectionRef.current && !getSelectedObject(updated)) clearCanvasSelection();
       return Boolean(updated);
     } catch (error) {
       alert(localizeAppError(error));
@@ -713,7 +729,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   };
   const closeCanvasTool = () => {
     setRightWorkspace({ tool: null, active: 'conversation' });
-    if (canvasTool === 'layout' || !composed) clearCanvasSelection();
+    if (canvasTool === 'layout' || canvasTool === 'decoration' || !composed) clearCanvasSelection();
   };
   const openCanvasTool = (tool: CanvasTool) => {
     if (!selectedPageId) return;
@@ -722,9 +738,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       return;
     }
     const regions = selectedComposition ? compositionRegions(selectedComposition) : [];
-    const nextRegionId = regionForCanvasTool(tool, regions, selectedRegionId);
-    if (nextRegionId === null) clearRegionSelection();
-    else if (nextRegionId !== selectedRegionId) selectRegionId(selectedPageId, nextRegionId);
+    const nextRegionId = regionForCanvasTool(tool, regions, selectedRegionId, true);
+    if (nextRegionId === null && !(tool === 'decoration' && selectedDecoration)) setSelectedObject(null);
+    else if (nextRegionId && nextRegionId !== selectedRegionId) selectRegionId(selectedPageId, nextRegionId);
     setIsRightOpen(true);
     setRightWorkspace({ tool, active: 'tool' });
   };
@@ -815,7 +831,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   useEffect(() => {
     if (activeTab !== 'edit' || !regionSelectionCanClear) return;
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !regionSelectionRef.current || appSettingsOpen || showVersionHistory
+      if (event.key !== 'Escape' || !canvasSelectionRef.current || appSettingsOpen || showVersionHistory
           || !canClearRegionSelectionOnEscape(event, readShortcutDispatchContext(event), Boolean(menus?.hasActive()))) return;
       event.preventDefault();
       clearCanvasSelection();
@@ -1171,7 +1187,13 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       if (action === 'paste' && activeCanvasTool === 'image' && target instanceof Element
           && target.closest('[data-canvas-inspector="image"], [data-canvas-tool="image"]')
           && !target.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="menu"]')) return { kind: 'canvas' };
-      return artworkClipboardFocus(target);
+      const focus = artworkClipboardFocus(target);
+      if (focus?.kind !== 'canvas' || target instanceof Element && target.closest('[data-region-kind="image"]')) return focus;
+      const snapshot = getProjectSnapshot();
+      const current = snapshot && getSelectedObject(snapshot.state);
+      if (!snapshot || !current) return focus;
+      return current.kind === 'region'
+        && getPageComposition(snapshot.state, current.pageId)?.image_regions.some(region => region.id === current.id) ? focus : undefined;
     };
     let recentKeyboard: { action: 'copy' | 'paste'; time: number } | undefined;
     const keyDown = (event: KeyboardEvent) => {
@@ -1199,7 +1221,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
       window.removeEventListener('copy', clipboardEvent);
       window.removeEventListener('paste', clipboardEvent);
     };
-  }, [activeCanvasTool, localImportEnabled, menus, performArtworkClipboard]);
+  }, [activeCanvasTool, getProjectSnapshot, getSelectedObject, localImportEnabled, menus, performArtworkClipboard]);
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -1321,7 +1343,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   const handleRedrawArtwork = (target: ArtworkTarget) => {
     if (!isCodexAvailable || !resolveArtworkTarget(getProjectSnapshot(), target)) return;
     if (target.regionId) selectRegionId(target.pageId, target.regionId);
-    else { selectPageId(target.pageId); clearRegionSelection(); }
+    else { selectPageId(target.pageId); setSelectedObject(null); }
     openIllustrationConversation(target.pageId, target.regionId);
   };
 
@@ -1435,6 +1457,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                 const region = event.target.closest<HTMLElement>('[data-composition-region], [data-decoration-target], [data-region-handle]');
                 if (region) region.focus({ preventScroll: true });
                 else if (!event.target.closest('button, input, textarea, select, [contenteditable]') && window.getSelection()?.isCollapsed !== false) {
+                  if (regionSelectionCanClear && !event.target.closest('[data-composition-canvas]')) clearCanvasSelection();
                   event.currentTarget.closest<HTMLElement>('[data-canvas-workspace]')?.focus({ preventScroll: true });
                 }
                 if (regionSelectionCanClear && !event.target.closest('[data-storybook-page-canvas]')) clearCanvasSelection();
@@ -1471,9 +1494,9 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                         </div>
                       ) : selectedPage && selectedComposition && selectedPageId && (
                         <CompositionCanvas key={`${selectedPageId}/${resolvedContentLanguage}`} page={selectedPage} composition={selectedComposition}
-                          scale={canvasScale} tool={activeCanvasTool === 'decoration' ? null : activeCanvasTool}
+                          scale={canvasScale} tool={activeCanvasTool}
                           selectedRegionId={activeCanvasTool ? inspectorRegionId : selectedRegionId}
-                          decorationSelection={activeCanvasTool === 'decoration' ? { id: selectedDecoration?.id ?? null,
+                          decorationSelection={activeCanvasTool && decorations.length > 0 ? { id: selectedDecoration?.id ?? null,
                             select: selectDecoration, commit: changeDecoration, remove: removeDecoration } : undefined}
                           editingPlaceholder={Boolean(selectedPlaceholder && !composed && activeCanvasTool === 'text')}
                           textRegionRects={textRegionRects}
@@ -1481,6 +1504,12 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
                           onOpenTool={openRegionTool} onRemoveRegion={removeRegion} onRectCommit={commitRegionRect} onRotationCommit={commitRegionRotation}
                           onContextMenu={event => {
                             const element = event.target instanceof Element ? event.target : null;
+                            if (element?.closest('[data-region-kind="decoration"]')) {
+                              event.preventDefault();
+                              const id = element.closest<HTMLElement>('[data-decoration-target]')?.dataset.decorationTarget;
+                              if (id) selectDecoration(id);
+                              return;
+                            }
                             const regionId = element?.closest<HTMLElement>('[data-composition-region]')?.dataset.compositionRegion
                               ?? element?.closest<HTMLElement>('[data-resize-region]')?.dataset.resizeRegion
                               ?? element?.closest<HTMLElement>('[data-image-region]')?.dataset.imageRegion;
@@ -1549,14 +1578,15 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               ...previous, active: tab === 'tool' && previous.tool ? 'tool' : 'conversation',
             }))}
             onCloseTool={closeCanvasTool}
-            toolPanel={canvasTool === 'decoration' && selectedPageId && selectedPage && selectedComposition
-              ? <DecorationInspector key={selectedPageId} pageId={selectedPageId} layers={decorations} selected={selectedDecoration}
-                onSelect={selectDecoration} onAdd={addDecoration} onChange={changeDecoration} onRemove={removeDecoration} onReorder={reorderDecoration}
-                onRestore={id => editCurrentDecorations(layers => layers.map(layer => layer.id === id ? restoreDecorationSource(layer) : layer))}
-                onSendToPaint={layer => { void decorationExchange.startPaint(selectedPageId, selectedPage, selectedComposition, layer); }}
-                exchange={decorationExchange} canGenerate={isCodexAvailable} candidateUrl={assets.generated} />
-              : <CanvasTools key={activeWorkspaceId}
+            toolPanel={<CanvasTools key={activeWorkspaceId}
               tool={canvasTool}
+              decorationPanel={canvasTool === 'decoration' && selectedPageId && selectedPage && selectedComposition
+                ? <DecorationInspector key={selectedPageId} pageId={selectedPageId} layers={decorations} selected={selectedDecoration}
+                  onSelect={selectDecoration} onClearSelection={clearCanvasSelection} onAdd={addDecoration} onChange={changeDecoration}
+                  onRemove={removeDecoration} onReorder={reorderDecoration}
+                  onRestore={id => editCurrentDecorations(layers => layers.map(layer => layer.id === id ? restoreDecorationSource(layer) : layer))}
+                  onSendToPaint={layer => { void decorationExchange.startPaint(selectedPageId, selectedPage, selectedComposition, layer); }}
+                  exchange={decorationExchange} canGenerate={isCodexAvailable} candidateUrl={assets.generated} /> : undefined}
               projectState={activeProjectState}
               updateProjectState={updateActiveProjectState}
               setGlobalScript={setGlobalScript}
@@ -1596,7 +1626,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
               onClearSelection={clearCanvasSelection}
               onTextVisibilityChange={setCurrentPageTextVisible}
               onOpenRegionTool={openRegionTool}
-                onRemoveRegion={removeRegion}
+              onRemoveRegion={removeRegion}
               onEditRegions={editRegions}
               onRectCommit={commitRegionRect}
               onSetLayout={chooseLayout}

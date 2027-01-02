@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react';
+import { useId, useState } from 'react';
 import { AlignCenterHorizontal, AlignCenterVertical, ImageIcon, ImagePlus, Plus, RotateCcw, Trash2, Type } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { isUnmodifiedDeleteKey } from '../../editor/keyboardShortcuts';
@@ -158,20 +158,17 @@ function RemoveRegionButton({ region, onRemove, compact = false }: {
     onClick={() => onRemove(region)}><Trash2 size={14} aria-hidden="true" /></button>;
 }
 
-export function RegionPicker({ regions, selectedId, onSelect, onAdd, onRemove, kind, pageRole, action }: {
+export function RegionPicker({ regions, selectedId, onSelect, onAdd, onRemove, kind, pageRole }: {
   regions: CompositionRegion[]; selectedId: string | null; onSelect: (region: CompositionRegion) => void;
   onAdd: (kind: 'image' | 'text') => void; onRemove?: (region: CompositionRegion) => void;
-  kind: 'image' | 'text'; pageRole: StoryPageRole; action?: ReactNode;
+  kind: 'image' | 'text'; pageRole: StoryPageRole;
 }) {
   const { t } = useTranslation();
   const id = useId();
   const choices = regions.filter(region => region.kind === kind);
   const selected = choices.find(region => region.id === selectedId);
   return <div className="grid min-w-0 gap-1">
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
-      <label htmlFor={id} className="text-[11px] text-muted-foreground">{t(kind === 'image' ? 'layout.imageRegion' : 'layout.textRegion')}</label>
-      {action}
-    </div>
+    <label htmlFor={id} className="text-[11px] text-muted-foreground">{t(kind === 'image' ? 'layout.imageRegion' : 'layout.textRegion')}</label>
     <div className="flex min-w-0 items-center gap-1.5">
       <select id={id} data-region-picker={kind} value={selected?.id ?? ''}
         className="h-8 min-w-0 flex-1 rounded border border-border bg-background px-1.5 text-xs outline-none focus:ring-1 focus:ring-primary"
@@ -194,15 +191,15 @@ export function RegionPicker({ regions, selectedId, onSelect, onAdd, onRemove, k
 }
 
 interface LayoutInspectorProps {
-  composition: PageComposition; project: ProjectState; pageId: string; pageRole: StoryPageRole;
+  composition: PageComposition; pageRole: StoryPageRole;
   selectedRegionId: string | null;
   onSelect: (region: CompositionRegion) => void; onClearSelection: () => void; onPreset: (preset: PageLayoutPreset) => void;
-  onAdd: (kind: 'image' | 'text') => void; onEdit: RegionEditHandler; onOpenTool: (region: CompositionRegion) => void; onRectCommit: RegionRectCommit;
+  onAdd: (kind: 'image' | 'text') => void; onEdit: RegionEditHandler; onOpenTool: (region: CompositionRegion) => void;
   onRemoveRegion: (region: CompositionRegion) => void;
 }
 
-export function LayoutInspector({ composition, project, pageId, pageRole, selectedRegionId, onSelect, onClearSelection,
-  onPreset, onAdd, onEdit, onOpenTool, onRectCommit, onRemoveRegion }: LayoutInspectorProps) {
+export function LayoutInspector({ composition, pageRole, selectedRegionId, onSelect, onClearSelection,
+  onPreset, onAdd, onEdit, onOpenTool, onRemoveRegion }: LayoutInspectorProps) {
   const { t } = useTranslation();
   const regions = compositionRegions(composition);
   const selection = regions.find(region => region.id === selectedRegionId);
@@ -254,8 +251,6 @@ export function LayoutInspector({ composition, project, pageId, pageRole, select
             if (!name) event.target.value = regionLabel(selection, t, pageRole);
           }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
       </label>
-      {selection.kind === 'image' && <RegionGeometryControls key={selection.id} region={selection} project={project} pageId={pageId}
-        onEdit={onEdit} onRectCommit={onRectCommit} />}
       <button type="button" className={buttonStyle} data-edit-region={selection.kind} onClick={() => onOpenTool(selection)}>
         {t(selection.kind === 'image' ? 'layout.editImage' : 'layout.editTextAndPosition')}
       </button>

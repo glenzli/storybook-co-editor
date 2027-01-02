@@ -78,17 +78,19 @@ describe('layout selection and automatic height', () => {
     expect(selectedFullPageArtwork(split, null)).toBeUndefined();
   });
 
-  it('leaves layout unselected until explicitly selected and retains other tools’ default targeting', () => {
+  it('keeps a cleared selection empty and chooses a first region only on explicit tool activation', () => {
     const regions = compositionRegions(composition);
     expect(regionForCanvasTool('layout', regions, null)).toBeNull();
     expect(regionForCanvasTool('layout', regions, 'text-1')).toBe('text-1');
     expect(regionForCanvasTool('layout', regions, 'deleted')).toBeNull();
-    expect(regionForCanvasTool('image', regions, null)).toBe('image-1');
-    expect(regionForCanvasTool('text', regions, 'image-1')).toBe('text-1');
+    expect(regionForCanvasTool('image', regions, null)).toBeNull();
+    expect(regionForCanvasTool('text', regions, 'image-1')).toBeNull();
+    expect(regionForCanvasTool('image', regions, null, true)).toBe('image-1');
+    expect(regionForCanvasTool('text', regions, 'image-1', true)).toBe('text-1');
 
-    const inspect = (selectedRegionId: string | null) => renderToStaticMarkup(<LayoutInspector composition={composition} project={project} pageId="page"
+    const inspect = (selectedRegionId: string | null) => renderToStaticMarkup(<LayoutInspector composition={composition}
       pageRole="body" selectedRegionId={selectedRegionId} onSelect={() => {}} onClearSelection={() => {}}
-      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onRectCommit={() => {}} onOpenTool={() => {}} onRemoveRegion={() => {}} />);
+      onPreset={() => {}} onAdd={() => {}} onEdit={() => true} onOpenTool={() => {}} onRemoveRegion={() => {}} />);
     const markup = inspect(null);
     expect(markup).toContain('data-layout-region-id="image-1"');
     expect(markup).toContain('data-layout-region-id="text-1"');
@@ -96,7 +98,8 @@ describe('layout selection and automatic height', () => {
     expect(markup).not.toContain('data-region-geometry');
     expect(inspect('text-1')).toContain('layout.editTextAndPosition');
     expect(inspect('text-1')).not.toContain('data-region-geometry');
-    expect(inspect('image-1')).toContain('data-region-geometry');
+    expect(inspect('image-1')).toContain('data-edit-region="image"');
+    expect(inspect('image-1')).not.toContain('data-region-geometry');
   });
 
   it('gives an open menu, prevented Escape, edits and modals priority over region cancellation', () => {

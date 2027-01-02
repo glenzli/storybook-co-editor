@@ -15,11 +15,10 @@ export function compositionRegions(composition: PageComposition): CompositionReg
   ];
 }
 
-export function regionForCanvasTool(tool: 'layout' | 'image' | 'text' | 'decoration', regions: CompositionRegion[], selectedId: string | null): string | null {
-  if (tool === 'decoration') return null;
-  if (tool === 'layout') return regions.some(region => region.id === selectedId) ? selectedId : null;
-  const eligible = regions.filter(region => region.kind === tool);
-  return eligible.some(region => region.id === selectedId) ? selectedId : eligible[0]?.id ?? null;
+export function regionForCanvasTool(tool: 'layout' | 'image' | 'text' | 'decoration', regions: CompositionRegion[],
+  selectedId: string | null, selectFirst = false): string | null {
+  const selected = regions.find(region => region.id === selectedId && (tool === 'layout' || region.kind === tool));
+  return selected?.id ?? (selectFirst ? regions.find(region => region.kind === tool)?.id : undefined) ?? null;
 }
 
 /** The domain chooses its first valid illustration when no populated image region is pinned. */

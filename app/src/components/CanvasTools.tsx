@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { ClipboardPaste, Copy, Eraser, ImagePlus, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useProject } from '../ProjectContext';
@@ -21,6 +21,7 @@ export type CanvasTool = 'text' | 'image' | 'layout' | 'decoration';
 
 interface CanvasToolsProps {
   tool: CanvasTool | null;
+  decorationPanel?: ReactNode;
   projectState: ProjectState | null;
   updateProjectState: (updates: Partial<ProjectState>) => void;
   setGlobalScript: (script: string, expectedScript: string) => boolean;
@@ -62,7 +63,7 @@ interface CanvasToolsProps {
 
 const actionClass = 'flex min-w-0 items-center justify-center gap-1.5 rounded border border-border px-1.5 py-1.5 text-[11px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40';
 
-export function CanvasTools({ tool, projectState, updateProjectState, setGlobalScript, onFormatCaption, onEditTextGroups, contentLanguage, selectedIdx,
+export function CanvasTools({ tool, decorationPanel, projectState, updateProjectState, setGlobalScript, onFormatCaption, onEditTextGroups, contentLanguage, selectedIdx,
   getSelectedPageId, imageMeta, isAiAvailable, isCodexAvailable, onAskAiText, systemFonts, extractedColors,
   composition, storyPage, textRegionRects, composed, selectedRegionId, getSelectedRegionId, onSelectRegion,
   onClearSelection, onTextVisibilityChange, onOpenRegionTool, onRemoveRegion, onEditRegions, onRectCommit, onSetLayout, onAddRegion, onAskAiLayout,
@@ -75,6 +76,7 @@ export function CanvasTools({ tool, projectState, updateProjectState, setGlobalS
   if (selectedIdx === null || selectedIdx < 0 || !projectState.visible_images[selectedIdx]) {
     return <p className="p-3 text-xs text-muted-foreground">{t('rightSidebar.selectPage')}</p>;
   }
+  if (tool === 'decoration') return decorationPanel ?? null;
 
   const index = selectedIdx;
   const pageId = getStoryboard(projectState).page_ids[index];
@@ -128,13 +130,13 @@ export function CanvasTools({ tool, projectState, updateProjectState, setGlobalS
         </div>
         {tool === 'layout' && composition && <>
           {textVisibleControl}
-          <LayoutInspector composition={composition} project={projectState} pageId={pageId} pageRole={role}
+          <LayoutInspector composition={composition} pageRole={role}
             selectedRegionId={selectedRegionId} onSelect={onSelectRegion} onClearSelection={onClearSelection} onPreset={onSetLayout}
-            onEdit={onEditRegions} onRectCommit={onRectCommit} onAdd={onAddRegion} onOpenTool={onOpenRegionTool} onRemoveRegion={onRemoveRegion} />
+            onEdit={onEditRegions} onAdd={onAddRegion} onOpenTool={onOpenRegionTool} onRemoveRegion={onRemoveRegion} />
         </>}
         {tool === 'text' && <>
           <RegionPicker regions={regions} selectedId={selectedRegionId} onSelect={onSelectRegion} onAdd={onAddRegion} kind="text" pageRole={role}
-            onRemove={onRemoveRegion} action={textVisibleControl} />
+            onRemove={onRemoveRegion} />
           {toolRegion?.kind === 'text' && <CanvasTextInspector key={`${pageId}/${contentLanguage}/${toolRegion.id}`}
             project={projectState} index={index} pageId={pageId} language={contentLanguage} pageRole={role} region={toolRegion} composed={composed}
             updateProjectState={updateProjectState} setGlobalScript={setGlobalScript} drafts={drafts} setDrafts={setDrafts}
@@ -144,7 +146,7 @@ export function CanvasTools({ tool, projectState, updateProjectState, setGlobalS
             textRegionRects={textRegionRects} onEdit={onEditRegions} onRectCommit={onRectCommit} />}
         </>}
         {tool === 'image' && <>
-          {composed && <RegionPicker regions={regions} selectedId={selectedRegionId} onSelect={onSelectRegion} onAdd={onAddRegion} kind="image" pageRole={role} />}
+          {(composed || !toolRegion) && <RegionPicker regions={regions} selectedId={selectedRegionId} onSelect={onSelectRegion} onAdd={onAddRegion} kind="image" pageRole={role} />}
           {artworkTarget ? <div className="grid grid-cols-2 gap-1.5" data-inspector-artwork-actions>
             <button type="button" data-inspector-import-artwork data-region-import disabled={isImporting}
               onClick={() => onImportArtwork(artworkTarget)} className={actionClass}>

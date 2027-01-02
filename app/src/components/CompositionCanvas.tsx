@@ -8,6 +8,7 @@ import type { StoryImageLayer, StoryPage } from '../utils/storyPageRenderer';
 import { useThumbnail } from '../hooks/useThumbnail';
 import { ProImage } from './ProImage';
 import { StoryTextOverlay } from './StoryTextOverlay';
+import type { CanvasTool } from './CanvasTools';
 import { DecorationArtwork, DecorationCanvas, type DecorationSelection } from './DecorationCanvas';
 import { visiblePageDecorations } from '../project/decorations';
 import { compositionRegions, dragRegionRect, dragRegionRotation, rectStyle, regionLabel, resizeRotatedRegion,
@@ -74,7 +75,7 @@ interface CompositionCanvasProps {
   page: StoryPage;
   composition: PageComposition;
   scale: number;
-  tool: 'layout' | 'image' | 'text' | null;
+  tool: CanvasTool | null;
   selectedRegionId: string | null;
   textRegionRects: StoryRegionRects;
   onSelect: (region: CompositionRegion) => void;
@@ -95,7 +96,9 @@ export function CompositionCanvas({ page, composition, scale, tool, selectedRegi
   const gesture = useRef<CanvasGesture | null>(null);
   const [draft, setDraft] = useState<CanvasDraft | null>(null);
   const legacyPage = !page.imageLayers;
-  const regions = compositionRegions(composition).filter(region => tool || region.kind === 'image' || page.textLayers.some(layer => layer.text
+  const editingRegions = tool !== null && tool !== 'decoration';
+  const regions = compositionRegions(composition).filter(region => tool === 'layout' || tool === 'text'
+    || region.kind === 'image' || region.id === selectedRegionId || page.textLayers.some(layer => layer.text
     && (layer.id === region.id || layer.id === 'main' && region.slot === 1)));
   const selected = regions.find(region => region.id === selectedRegionId);
   const draftRegion = draft && regions.find(region => region.id === draft.id);
@@ -183,7 +186,7 @@ export function CompositionCanvas({ page, composition, scale, tool, selectedRegi
 
   return <div ref={canvas} data-composition-canvas className="absolute inset-0" style={guides} onContextMenu={onContextMenu}>
     <CompositionArtwork page={{ ...page, imageLayers: previewImages, backgroundColor: editingPlaceholder ? '#7b7b7b' : composition.background_color }}
-      emptyRegions={Boolean(tool) && (!legacyPage || tool === 'layout')} checkerboard={legacyPage} editingDecorations={Boolean(decorationSelection)} />
+      emptyRegions={editingRegions && (!legacyPage || tool === 'layout')} checkerboard={legacyPage} editingDecorations={Boolean(decorationSelection)} />
     {decorationSelection && <DecorationCanvas layers={page.decorations ?? []} size={page} scale={scale} selection={decorationSelection} />}
     <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
       {previewPage.textLayers.map(layer => <StoryTextOverlay key={layer.id} layer={layer} pageWidth={page.width} pageHeight={page.height}
@@ -195,13 +198,13 @@ export function CompositionCanvas({ page, composition, scale, tool, selectedRegi
     {draft?.guides?.y !== undefined && <div aria-hidden="true" data-canvas-snap-guide="y"
       className="pointer-events-none absolute inset-x-0 z-20 h-px bg-sky-500"
       style={{ top: `${100 * draft.guides.y}%` }} />}
-    {!decorationSelection && <div className="absolute inset-0" data-composition-hit-area onClick={event => {
+    <div className="absolute inset-0" data-composition-hit-area onClick={event => {
       if (event.button === 0 && event.target === event.currentTarget) onClearSelection?.();
     }}>
       {regions.map(region => <button key={region.id} type="button" data-composition-region={region.id} data-region-kind={region.kind}
         className="composition-region-target" style={styleFor(region)}
         title={t('layout.doubleClickToEdit', { name: regionLabel(region, t, page.role) })}
-        data-guides={Boolean(tool)} data-selected={Boolean(tool) && selectedRegionId === region.id}
+        data-guides={editingRegions} data-selected={Boolean(tool) && selectedRegionId === region.id}
         aria-label={t('layout.openRegionInspector', { name: regionLabel(region, t, page.role) })}
         data-region-height-mode={region.kind === 'text' ? automaticTextHeight(region) ? 'auto' : 'fixed' : undefined}
         aria-pressed={selectedRegionId === region.id} aria-keyshortcuts={tool && selectedRegionId === region.id ? 'Backspace Delete' : undefined}
@@ -230,13 +233,14 @@ export function CompositionCanvas({ page, composition, scale, tool, selectedRegi
           {regionLabel(region, t, page.role)}
         </span>}
       </button>)}
-      {selected && tool && <div className="composition-resize-geometry" data-resize-region={selected.id} style={styleFor(selected)}>
+      {selected && tool && <div className="composition-resize-geometry z-[4]" data-region-kind={selected.kind}
+        data-resize-region={selected.id} style={styleFor(selected)}>
         {(automaticTextHeight(selected) ? ['w', 'e'] as const : ['nw', 'ne', 'sw', 'se'] as const).map(handle => <button key={handle} type="button" data-region-handle={handle}
           className={`composition-resize-handle composition-resize-${handle}`} aria-label={t('layout.resizeRegion', { name: regionLabel(selected, t, page.role) })}
           tabIndex={-1} onPointerDown={event => start(event, selected, handle)} {...pointerEvents} />)}
         {selected.kind === 'text' && <span className="composition-rotation-center" data-rotation-center aria-hidden="true" />}
       </div>}
-      {rotationPoint && selected && <button type="button" data-region-handle="rotate" className="composition-rotation-handle"
+      {rotationPoint && selected && <button type="button" data-region-handle="rotate" data-region-kind="text" className="composition-rotation-handle"
         style={{ left: `${rotationPoint.x * 100}%`, top: `${rotationPoint.y * 100}%` }}
         aria-label={t('layout.rotateRegion', { name: regionLabel(selected, t, page.role) })}
         title={t('layout.rotateHint')} aria-keyshortcuts="ArrowLeft ArrowRight Home"
@@ -251,6 +255,6 @@ export function CompositionCanvas({ page, composition, scale, tool, selectedRegi
         <RotateCw aria-hidden="true" />
         {draft?.rotation !== undefined && <span className="composition-rotation-angle" aria-hidden="true">{draft.rotation}°</span>}
       </button>}
-    </div>}
+    </div>
   </div>;
 }

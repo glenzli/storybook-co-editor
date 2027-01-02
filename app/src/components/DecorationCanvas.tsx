@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { RotateCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { isUnmodifiedDeleteKey } from '../editor/keyboardShortcuts';
@@ -27,13 +27,14 @@ export function DecorationArtwork({ layers }: { layers: readonly PageDecoration[
 
 export interface DecorationSelection {
   id: string | null;
-  select: (id: string | null) => void;
+  select: (id: string) => void;
   commit: (layer: PageDecoration, changes: Pick<Partial<PageDecoration>, 'rect' | 'rotation'>) => void;
   remove: (id: string) => void;
 }
 
 interface Gesture {
   pointer: number;
+  element: HTMLButtonElement;
   layer: PageDecoration;
   handle: RegionHandle | 'rotate';
   x: number;
@@ -64,7 +65,7 @@ export function DecorationCanvas({ layers, selection, size, scale }: {
     selection.select(layer.id);
     const bounds = canvas.current?.getBoundingClientRect();
     if (!bounds?.width || !bounds.height || layer.replaces_page) return;
-    gesture.current = { pointer: event.pointerId, layer, handle, x: event.clientX, y: event.clientY,
+    gesture.current = { pointer: event.pointerId, element: event.currentTarget, layer, handle, x: event.clientX, y: event.clientY,
       width: bounds.width, height: bounds.height, center: {
         x: bounds.left + (layer.rect.x + layer.rect.width / 2) * bounds.width,
         y: bounds.top + (layer.rect.y + layer.rect.height / 2) * bounds.height,
@@ -83,7 +84,15 @@ export function DecorationCanvas({ layers, selection, size, scale }: {
     return { rect: event.altKey ? rect : snapRegionToGuides(rect, visible.filter(layer => layer.id !== current.layer.id).map(layer => layer.rect), current).rect };
   };
 
-  const cancel = () => { gesture.current = null; setDraft(null); };
+  const cancel = useCallback(() => {
+    const current = gesture.current;
+    gesture.current = null;
+    setDraft(null);
+    if (current?.element.hasPointerCapture(current.pointer)) current.element.releasePointerCapture(current.pointer);
+  }, []);
+  useLayoutEffect(() => {
+    if (gesture.current && gesture.current.layer.id !== selection.id) cancel();
+  }, [cancel, selection.id]);
   const events = {
     onPointerMove: (event: ReactPointerEvent<HTMLButtonElement>) => {
       const current = gesture.current;
@@ -105,32 +114,38 @@ export function DecorationCanvas({ layers, selection, size, scale }: {
     onPointerCancel: cancel, onLostPointerCapture: cancel,
   };
   const point = selected && !selected.replaces_page ? rotationHandlePoint(selected.rect, rotation, size, Math.max(.05, scale)) : undefined;
-  const hitLayers = selected && !visible.some(layer => layer.id === selected.id) ? [...visible, selected] : visible;
-  return <div ref={canvas} className="absolute inset-0" data-decoration-canvas onClick={event => {
-    if (event.target === event.currentTarget) selection.select(null);
-  }}>
+  const hitLayers = visible.filter(layer => !layer.replaces_page && layer.opacity !== 0);
+  return <div ref={canvas} className="pointer-events-none absolute inset-0" data-decoration-canvas>
     <div className="pointer-events-none absolute inset-0 overflow-hidden">
       <DecorationArtwork layers={visible} />
     </div>
-    {hitLayers.map(layer => <button key={layer.id} type="button" data-decoration-target={layer.id}
-      className="composition-region-target decoration-target" style={rectStyle(layer.rect, normalizeTextRotation(layer.rotation))}
-      aria-pressed={selection.id === layer.id} data-selected={selection.id === layer.id} data-guides="true"
-      aria-label={t(layer.shape && !layer.source ? `decoration.${layer.shape}` : layer.replaces_page ? 'decoration.paintedPage' : 'decoration.bitmap')}
-      onClick={() => selection.select(layer.id)} onPointerDown={event => start(event, layer, 'move')} {...events}
+    {hitLayers.map(layer => <button key={layer.id} type="button" data-decoration-target={layer.id} data-region-kind="decoration"
+      className={`composition-region-target decoration-target z-[2]${layer.source ? ' pointer-events-auto' : ''}`}
+      style={rectStyle(layer.rect, normalizeTextRotation(layer.rotation))}
+      aria-pressed={selection.id === layer.id} data-selected={selection.id === layer.id} data-guides={selection.id === layer.id}
+      aria-label={t(layer.shape && !layer.source ? `decoration.${layer.shape}` : 'decoration.bitmap')}
+      onClick={event => { if (event.detail === 0) selection.select(layer.id); }}
+      onPointerDown={event => start(event, layer, 'move')} {...events}
       onKeyDown={event => {
         if (selection.id !== layer.id || !isUnmodifiedDeleteKey(event.nativeEvent)) return;
         event.preventDefault();
         if (!event.repeat) selection.remove(layer.id);
-      }} />)}
+      }}>
+      {layer.shape && !layer.source && <svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <path d={DECORATION_PATHS[layer.shape]} fill="none" stroke="transparent" pointerEvents="stroke"
+          strokeWidth={Math.max(12, layer.stroke_width ?? 5)} strokeLinecap="round" strokeLinejoin="round" />
+      </svg>}
+    </button>)}
     {selected && point && <>
-      <div className="composition-resize-geometry" style={rectStyle(selected.rect, rotation)}>
+      <div className="composition-resize-geometry z-[4]" data-region-kind="decoration" style={rectStyle(selected.rect, rotation)}>
         <span className="composition-rotation-center" aria-hidden="true" />
         {(['nw', 'ne', 'sw', 'se'] as const).map(handle => <button key={handle} type="button" data-region-handle={handle}
           className={`composition-resize-handle composition-resize-${handle}`}
           aria-label={t('layout.resizeRegion', { name: t('decoration.title') })} tabIndex={-1}
           onPointerDown={event => start(event, selected, handle)} {...events} />)}
       </div>
-      <button type="button" data-region-handle="rotate-decoration" className="composition-rotation-handle"
+      <button type="button" data-region-handle="rotate-decoration" data-region-kind="decoration"
+        className="composition-rotation-handle pointer-events-auto"
         style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }} title={t('layout.rotateHint')}
         aria-label={t('layout.rotateRegion', { name: t('decoration.title') })} onDoubleClick={() => selection.commit(selected, { rotation: 0 })}
         onPointerDown={event => start(event, selected, 'rotate')} {...events}><RotateCw aria-hidden="true" /></button>
