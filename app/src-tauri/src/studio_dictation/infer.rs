@@ -1,4 +1,4 @@
-use crate::infer_local::{read_json, LocalConnection, LocalError, CORE};
+use crate::infer_local::{read_json, CredentialScope, LocalConnection, LocalError, CORE};
 use reqwest::{multipart, Method};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -15,7 +15,7 @@ pub(super) async fn transcribe(wav: Vec<u8>) -> Result<String, &'static str> {
 }
 
 async fn transcribe_local(wav: Vec<u8>) -> Result<String, LocalError> {
-    let connection = LocalConnection::connect(Duration::from_secs(38))?;
+    let connection = LocalConnection::connect(Duration::from_secs(38), CredentialScope::Dictation)?;
     let inspect = |route| {
         let request = connection.request(Method::GET, route);
         async move {

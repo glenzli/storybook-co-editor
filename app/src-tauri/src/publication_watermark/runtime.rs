@@ -1,4 +1,4 @@
-use crate::infer_local::{check_access, read_json, LocalConnection, LocalError};
+use crate::infer_local::{check_access, read_json, CredentialScope, LocalConnection, LocalError};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbImage};
 use reqwest::{multipart, Method};
@@ -72,7 +72,9 @@ fn access(error: LocalError) -> String {
 
 impl Runtime {
     pub(super) async fn checked() -> Result<Self, String> {
-        let connection = LocalConnection::connect(Duration::from_secs(50)).map_err(access)?;
+        let connection =
+            LocalConnection::connect(Duration::from_secs(50), CredentialScope::PixelSeal)
+                .map_err(access)?;
         let response = connection
             .request(Method::GET, ROUTE)
             .header("Infer-Capability-Contract", CAPABILITY)

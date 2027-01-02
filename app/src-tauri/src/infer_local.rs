@@ -2,6 +2,7 @@ use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Read,
     net::SocketAddr,
@@ -17,6 +18,12 @@ pub(crate) enum LocalError {
     Credential,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialScope {
+    Dictation,
+    PixelSeal,
+}
+
 pub(crate) struct LocalConnection {
     client: Client,
     endpoint: String,
@@ -24,9 +31,9 @@ pub(crate) struct LocalConnection {
 }
 
 impl LocalConnection {
-    pub(crate) fn connect(timeout: Duration) -> Result<Self, LocalError> {
+    pub(crate) fn connect(timeout: Duration, scope: CredentialScope) -> Result<Self, LocalError> {
         let endpoint = discover()?;
-        let credential = read_credential()?;
+        let credential = read_credential(scope)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -135,14 +142,39 @@ fn read_endpoint(registration: &Value) -> Result<String, LocalError> {
     Ok(endpoint.to_owned())
 }
 
-fn read_credential() -> Result<String, LocalError> {
-    let path = std::env::var_os("STORYBOOK_INFER_CREDENTIAL_FILE")
+fn credential_file(
+    scope: CredentialScope,
+    directory: Option<&Path>,
+    shared_override: Option<OsString>,
+    watermark_override: Option<OsString>,
+) -> Option<PathBuf> {
+    if matches!(scope, CredentialScope::PixelSeal) {
+        if let Some(path) = watermark_override {
+            return Some(path.into());
+        }
+        if let Some(path) = directory.map(|dir| dir.join("pixelseal-credential")) {
+            // A configured but unusable credential should report its own
+            // error. Only an absent file uses the shared Storybook grant.
+            if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Some(path);
+            }
+        }
+    }
+    shared_override
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::home_dir()
-                .map(|home| home.join(".config/storybook-co-editor/infer-credential"))
-        })
-        .ok_or(LocalError::Credential)?;
+        .or_else(|| directory.map(|dir| dir.join("infer-credential")))
+}
+
+fn read_credential(scope: CredentialScope) -> Result<String, LocalError> {
+    let directory = std::env::home_dir().map(|home| home.join(".config/storybook-co-editor"));
+    let path = credential_file(
+        scope,
+        directory.as_deref(),
+        std::env::var_os("STORYBOOK_INFER_CREDENTIAL_FILE"),
+        std::env::var_os("STORYBOOK_PIXELSEAL_CREDENTIAL_FILE"),
+    )
+    .ok_or(LocalError::Credential)?;
     let bytes = private_file(&path, 4096).map_err(|_| LocalError::Credential)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| LocalError::Credential)?
@@ -190,6 +222,42 @@ fn owner_only(metadata: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watermark_and_dictation_keep_their_own_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let fallback = root.join("infer-credential");
+        let watermark = root.join("pixelseal-credential");
+        assert_eq!(
+            credential_file(CredentialScope::PixelSeal, Some(root), None, None),
+            Some(fallback.clone())
+        );
+        File::create(&watermark).unwrap();
+        assert_eq!(
+            credential_file(CredentialScope::PixelSeal, Some(root), None, None),
+            Some(watermark)
+        );
+        assert_eq!(
+            credential_file(
+                CredentialScope::Dictation,
+                Some(root),
+                None,
+                Some("dedicated.token".into())
+            ),
+            Some(fallback),
+        );
+        let configured = OsString::from("configured-watermark.token");
+        assert_eq!(
+            credential_file(
+                CredentialScope::PixelSeal,
+                Some(root),
+                Some("shared.token".into()),
+                Some(configured.clone())
+            ),
+            Some(configured.into()),
+        );
+    }
 
     #[test]
     fn accepts_only_the_exact_loopback_offer() {
