@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { BookMarked, BookOpen, BookUp, ChevronDown, Download, FileBox, FolderOpen, Loader2, Redo2, Save, SaveAll, Settings, SquarePlus, Undo2, X } from 'lucide-react';
+import { BookMarked, BookOpen, BookUp, ChevronDown, Download, FileBox, FolderOpen, Loader2, Redo2, Save, SaveAll, ScanLine, Settings, SquarePlus, Stamp, Undo2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ProjectState } from '../project/model';
 import { shortcutAria, shortcutTitle } from '../editor/keyboardShortcuts';
@@ -8,7 +8,8 @@ import { isMacOSDesktop } from './titlebar/platform';
 import { useKeyboardShortcuts } from './shortcuts/KeyboardShortcutProvider';
 
 const MENU_ITEM_CLASS = 'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary disabled:cursor-not-allowed disabled:text-muted-foreground/40 disabled:hover:bg-transparent';
-const TOOLBAR_SQUARE_CLASS = 'inline-flex size-7 shrink-0 items-center justify-center rounded-md text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent';
+const TOOLBAR_BUTTON_CLASS = 'inline-flex h-7 shrink-0 items-center justify-center rounded-md text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent';
+const TOOLBAR_SQUARE_CLASS = `${TOOLBAR_BUTTON_CLASS} w-7`;
 
 interface EditorHeaderProps {
   projectState: ProjectState | null;
@@ -30,8 +31,12 @@ interface EditorHeaderProps {
   exportElectronicPdf: () => void;
   electronicPdfProgress?: { current: number, total: number } | null;
   exportWebPublication: () => void;
+  openImagePublication: () => void;
   webPublicationProgress?: { current: number, total: number } | null;
   isPublicationExportBusy: boolean;
+  markPublications: boolean;
+  openWatermarkSettings: () => void;
+  openWatermarkVerification: () => void;
   openPublicationMetadata: () => void;
   hasPublicationMetadata: boolean;
   openProjectConfiguration: () => void;
@@ -58,8 +63,12 @@ export function EditorHeader({
   exportElectronicPdf,
   electronicPdfProgress,
   exportWebPublication,
+  openImagePublication,
   webPublicationProgress,
   isPublicationExportBusy,
+  markPublications,
+  openWatermarkSettings,
+  openWatermarkVerification,
   openPublicationMetadata,
   hasPublicationMetadata,
   openProjectConfiguration,
@@ -188,19 +197,18 @@ export function EditorHeader({
               type="button"
               ref={publicationButtonRef} data-editor-menu-trigger="publication"
               onClick={() => setPublicationOpen(open => !open)}
-              className={`${TOOLBAR_SQUARE_CLASS} relative ${publicationOpen || exportProgress ? 'bg-muted !text-primary' : ''}`}
+              className={`${TOOLBAR_BUTTON_CLASS} w-10 gap-1.5 ${publicationOpen || exportProgress ? 'bg-muted !text-primary' : ''}`}
               title={exportProgress
                 ? webPublicationProgress
                   ? t('header.exportingWebPublication', webPublicationProgress)
                   : t('header.exportingElectronicPdf', electronicPdfProgress!)
                 : t('header.publish')}
               aria-label={t('header.publish')}
-              aria-haspopup="true"
               aria-expanded={publicationOpen}
             >
               {exportProgress ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <BookUp size={16} aria-hidden="true" />}
-              <ChevronDown size={8} strokeWidth={2.5} aria-hidden="true"
-                className={`pointer-events-none absolute right-0 top-2.5 transition-transform ${publicationOpen ? 'rotate-180' : ''}`} />
+              <ChevronDown size={10} strokeWidth={2.5} aria-hidden="true" data-publication-indicator
+                className={`pointer-events-none shrink-0 transition-transform ${publicationOpen ? 'rotate-180' : ''}`} />
             </button>
             {publicationOpen && (
               <div data-editor-menu="publication" className="absolute right-0 top-full z-50 mt-2 w-64 overflow-hidden rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-lg">
@@ -232,6 +240,23 @@ export function EditorHeader({
                   {webPublicationProgress ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <Download size={16} className="text-muted-foreground" aria-hidden="true" />}
                   <span>{t('header.exportWebPublication')}</span>
                   {webPublicationProgress && <span className="ml-auto text-[11px]">{webPublicationProgress.current}/{webPublicationProgress.total}</span>}
+                </button>
+                <button type="button" data-publication-images-trigger className={MENU_ITEM_CLASS}
+                  disabled={isPublicationExportBusy} aria-haspopup="dialog" onClick={() => runMenuAction(openImagePublication)}>
+                  <Download size={16} className="text-muted-foreground" aria-hidden="true" />
+                  <span>{t('imageExport.menu')}</span>
+                </button>
+                <div className="my-1 border-t border-border" />
+                <button type="button" data-publication-watermark-settings className={MENU_ITEM_CLASS}
+                  aria-haspopup="dialog" disabled={isPublicationExportBusy} onClick={() => runMenuAction(openWatermarkSettings)}>
+                  <Stamp size={16} className={markPublications ? 'text-primary' : 'text-muted-foreground'} aria-hidden="true" />
+                  <span>{t('watermark.settingsMenu')}</span>
+                  <span className="ml-auto text-[11px] text-muted-foreground">{t(markPublications ? 'watermark.enabled' : 'watermark.disabled')}</span>
+                </button>
+                <button type="button" data-publication-watermark-verify className={MENU_ITEM_CLASS}
+                  onClick={() => runMenuAction(openWatermarkVerification)}>
+                  <ScanLine size={16} className="text-muted-foreground" aria-hidden="true" />
+                  {t('watermark.verifyMenu')}
                 </button>
               </div>
             )}

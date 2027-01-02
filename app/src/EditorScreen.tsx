@@ -68,6 +68,11 @@ import {
 } from './components/PublicationMetadataDialog';
 import { hasPublicationMetadata } from './utils/publicationMetadata';
 import { ElectronicPdfExportDialog } from './components/ElectronicPdfExportDialog';
+import { PublicationWatermarkDialog } from './components/PublicationWatermarkDialog';
+import { PublicationWatermarkSettingsDialog } from './components/PublicationWatermarkSettingsDialog';
+import { getPublicationWatermarkCode, rememberPublicationWatermark, type PublicationWatermarkFormat, type PublicationWatermarkOptions } from './publication/watermark';
+import { PublicationImagesDialog, type PublicationImagesPlan } from './components/PublicationImagesDialog';
+import { buildExportPages, type ExportPage } from './utils/exportPages';
 import type { ElectronicPdfExportSecrets } from './utils/electronicPdfSettings';
 import { writeElectronicPdf } from './utils/pdfExportFinalizer';
 import { APP_LANGUAGES, getPublicationLanguage, localizeAppError } from './i18n';
@@ -295,6 +300,10 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [getProjectSnapshot, setSelectedObject, showConversation]);
   const [electronicPdfProgress, setElectronicPdfProgress] = useState<ElectronicPdfProgress | null>(null);
   const [webPublicationProgress, setWebPublicationProgress] = useState<PublicationExportProgress | null>(null);
+  const [imagePublicationPlan, setImagePublicationPlan] = useState<PublicationImagesPlan | null>(null);
+  const [watermarkOptions, setWatermarkOptions] = useState<PublicationWatermarkOptions>({ enabled: false, fixedCode: '', note: '' });
+  const [isWatermarkSettingsOpen, setIsWatermarkSettingsOpen] = useState(false);
+  const [isWatermarkVerificationOpen, setIsWatermarkVerificationOpen] = useState(false);
   const [isElectronicPdfExportOpen, setIsElectronicPdfExportOpen] = useState(false);
   const [isPublicationMetadataOpen, setIsPublicationMetadataOpen] = useState(false);
   const [isMissingMetadataPromptOpen, setIsMissingMetadataPromptOpen] = useState(false);
@@ -879,11 +888,25 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     viewport.scrollTo((viewport.scrollWidth - viewport.clientWidth) / 2, (viewport.scrollHeight - viewport.clientHeight) / 2);
   }, [activeWorkspaceId, canvasCanPan]);
 
+  const showPublicationExportSuccess = useCallback(async (
+    message: string, code: string | undefined, projectTitle: string, format: PublicationWatermarkFormat,
+  ) => {
+    if (code) {
+      message += `\n${t('watermark.exportedCode', { code })}`;
+      try {
+        await rememberPublicationWatermark(code, { projectTitle, format, note: watermarkOptions.note });
+      } catch {
+        message += `\n${t('watermark.recordFailed')}`;
+      }
+    }
+    alert(message);
+  }, [t, watermarkOptions.note]);
+
   const performElectronicPdfExport = useCallback(async (
     electronicPdfSettings: ElectronicPdfSettings,
     secrets: ElectronicPdfExportSecrets,
   ) => {
-    if (!activeProjectState || electronicPdfProgress || webPublicationProgress) return;
+    if (!activeProjectState || electronicPdfProgress || webPublicationProgress || imagePublicationPlan) return;
 
     const exportState: ProjectState = {
       ...activeProjectState,
@@ -905,16 +928,19 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
 
       setElectronicPdfProgress({ current: 0, total: getElectronicPdfPageCount(exportState) });
       await waitForProjectFonts(exportState);
-      const pdfBytes = await generateElectronicPdf(exportState, workspaceImageUrl, setElectronicPdfProgress);
+      const watermarkCode = await getPublicationWatermarkCode(watermarkOptions);
+      const pdfBytes = await generateElectronicPdf(exportState, workspaceImageUrl, setElectronicPdfProgress, watermarkCode);
       await writeElectronicPdf(filePath, pdfBytes, electronicPdfSettings, secrets);
-      alert(t('export.electronicSuccess', { path: filePath }));
+      const success = t('export.electronicSuccess', { path: filePath });
+      await showPublicationExportSuccess(success, watermarkCode, exportState.project_name, 'pdf');
     } catch (error) {
       logger.error('Electronic PDF export failed', error);
       alert(t('export.electronicFailure', { error: localizeAppError(error) }));
     } finally {
       setElectronicPdfProgress(null);
     }
-  }, [activeProjectState, assets.workspaceId, electronicPdfProgress, getProjectSnapshot, t, webPublicationProgress, workspaceImageUrl]);
+  }, [activeProjectState, assets.workspaceId, electronicPdfProgress, getProjectSnapshot, imagePublicationPlan, showPublicationExportSuccess, t,
+    watermarkOptions, webPublicationProgress, workspaceImageUrl]);
 
   const requestPublicationExport = useCallback((exportAction: () => void) => {
     if (!activeProjectState) return;
@@ -927,12 +953,12 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [activeProjectState]);
 
   const handleExportElectronicPdf = useCallback(() => {
-    if (electronicPdfProgress || webPublicationProgress) return;
+    if (electronicPdfProgress || webPublicationProgress || imagePublicationPlan) return;
     requestPublicationExport(() => setIsElectronicPdfExportOpen(true));
-  }, [electronicPdfProgress, requestPublicationExport, webPublicationProgress]);
+  }, [electronicPdfProgress, imagePublicationPlan, requestPublicationExport, webPublicationProgress]);
 
   const handleExportWebPublication = useCallback(() => {
-    if (!projectState || isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress) return;
+    if (!projectState || isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress || imagePublicationPlan) return;
     requestPublicationExport(() => {
       void (async () => {
         const exportState = projectState;
@@ -955,14 +981,17 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
 
           setWebPublicationProgress({ current: 0, total: pageCount });
           await waitForProjectFonts(exportState);
+          const watermarkCode = await getPublicationWatermarkCode(watermarkOptions);
           const result = await exportWebPublication({
             projectState: exportState,
             imageSources: images,
             resolveImageSource: workspaceImageUrl,
             targetPath: filePath,
+            watermarkCode,
             onProgress: setWebPublicationProgress,
           });
-          alert(t('export.webPublicationSuccess', { path: result.path }));
+          const success = t('export.webPublicationSuccess', { path: result.path });
+          await showPublicationExportSuccess(success, watermarkCode, exportState.project_name, 'web');
         } catch (error) {
           logger.error('Web publication export failed', error);
           alert(t('export.webPublicationFailure', { error: localizeAppError(error) }));
@@ -971,7 +1000,8 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         }
       })();
     });
-  }, [assets.workspaceId, electronicPdfProgress, getProjectSnapshot, images, isElectronicPdfExportOpen, projectState, requestPublicationExport, t, webPublicationProgress, workspaceImageUrl]);
+  }, [assets.workspaceId, electronicPdfProgress, getProjectSnapshot, imagePublicationPlan, images, isElectronicPdfExportOpen,
+    projectState, requestPublicationExport, showPublicationExportSuccess, t, watermarkOptions, webPublicationProgress, workspaceImageUrl]);
 
   const getMenuStoryPage = useCallback((request: PageImageMenuTarget) => {
     const target = getMenuPageTarget(request);
@@ -981,31 +1011,36 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
     return { ...target, state, page: buildStoryPages(state, state.visible_images.map(workspaceImageUrl), workspaceImageUrl)[target.index] };
   }, [getMenuPageTarget, resolvedContentLanguage, workspaceImageUrl]);
 
-  const handleExportImage = useCallback(async (request: PageImageMenuTarget) => {
-    const target = getMenuStoryPage(request);
-    if (!target) return;
-    let canvas: HTMLCanvasElement | undefined;
-    try {
-      const filePath = await save({
-        filters: [{ name: t('common.imageFile'), extensions: ['png'] }],
-        defaultPath: `page_${target.index + 1}.png`,
-      });
-      if (!filePath) return;
-      const current = getProjectSnapshot();
-      if (current?.workspace_id !== target.snapshot.workspace_id || current.state.last_modified !== target.snapshot.state.last_modified) throw new Error('STALE_PROJECT_STATE');
-      await waitForProjectFonts(target.state);
-      canvas = await renderStoryPageToCanvas(target.page, undefined, undefined, true);
-      const blob = await new Promise<Blob | null>(resolve => canvas!.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error(t('errors.canvasUnavailable'));
-      if (getProjectSnapshot()?.workspace_id !== target.snapshot.workspace_id) throw new Error('PROJECT_WORKSPACE_CHANGED');
-      await writeFile(filePath, new Uint8Array(await blob.arrayBuffer()));
-    } catch (error) {
-      logger.error('Image export failed', error);
-      alert(t('export.imageFailure', { error: localizeAppError(error) }));
-    } finally {
-      if (canvas) canvas.width = canvas.height = 0;
+  const publicationBusy = Boolean(isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress || imagePublicationPlan);
+  const openImagePublication = useCallback((request?: PageImageMenuTarget) => {
+    if (publicationBusy) return;
+    const target = request ? getMenuPageTarget(request) : undefined;
+    if (request && !target) return;
+    const snapshot = target?.snapshot ?? getProjectSnapshot();
+    if (!snapshot) return;
+    const project = resolveProjectLanguageState(snapshot.state, resolvedContentLanguage);
+    const sources = project.visible_images.map(workspaceImageUrl);
+    const pages = buildStoryPages(project, sources, workspaceImageUrl).map(story => ({
+      kind: 'story' as const, exportIndex: story.index, width: story.width, height: story.height, story,
+    }));
+    const currentIndex = target?.index ?? selectedIdx;
+    const current = currentIndex === null ? undefined : pages[currentIndex];
+    if (!pages.length && !current) {
+      alert(t('export.noPages'));
+      return;
     }
-  }, [getMenuStoryPage, getProjectSnapshot, t]);
+    const electronic: ExportPage[] = request ? [] : buildExportPages(project, sources, 'electronic', workspaceImageUrl);
+    const electronicPages = electronic.length && (electronic.length !== pages.length
+      || electronic.some(page => page.kind === 'copyright')) ? electronic : undefined;
+    const story = current?.story;
+    let currentLabel: string | undefined;
+    if (story) {
+      currentLabel = story.role === 'cover' ? t('studio.cover') : story.role === 'title' ? t('studio.titlePage')
+        : isBackCoverPage(project, story.index) ? t('studio.backCover')
+          : t('studio.page', { number: story.index - Number(hasStoryTitle(project.global_script || '')) });
+    }
+    setImagePublicationPlan({ workspaceId: snapshot.workspace_id, project, pages, electronicPages, current, currentLabel, single: Boolean(request) });
+  }, [getMenuPageTarget, getProjectSnapshot, publicationBusy, resolvedContentLanguage, selectedIdx, t, workspaceImageUrl]);
 
   const handleExportArtwork = useCallback(async (target: ArtworkTarget) => {
     const source = target.source;
@@ -1135,7 +1170,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
   }, [getProjectSnapshot, getSelectedPageId, selectRegionId, updateProjectState]);
 
   const localImportEnabled = isLoaded && activeTab === 'edit' && !isSaving && !showVersionHistory
-    && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen
+    && !isElectronicPdfExportOpen && !isPublicationMetadataOpen && !isMissingMetadataPromptOpen && !isWatermarkSettingsOpen && !isWatermarkVerificationOpen && !imagePublicationPlan
     && !isProjectConfigurationOpen && !appSettingsOpen;
   const readClipboardImage = useCallback((workspaceId: string) => readArtworkTransfer(() => invoke<ImageImportResult>('import_clipboard_image', { workspaceId })), [readArtworkTransfer]);
   const localImport = useLocalImageImport({
@@ -1390,8 +1425,12 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         exportElectronicPdf={handleExportElectronicPdf}
         electronicPdfProgress={electronicPdfProgress}
         exportWebPublication={handleExportWebPublication}
+        openImagePublication={openImagePublication}
         webPublicationProgress={webPublicationProgress}
-        isPublicationExportBusy={Boolean(isElectronicPdfExportOpen || electronicPdfProgress || webPublicationProgress)}
+        isPublicationExportBusy={publicationBusy}
+        markPublications={watermarkOptions.enabled}
+        openWatermarkSettings={() => setIsWatermarkSettingsOpen(true)}
+        openWatermarkVerification={() => setIsWatermarkVerificationOpen(true)}
         openPublicationMetadata={() => setIsPublicationMetadataOpen(true)}
         hasPublicationMetadata={hasPublicationMetadata(activeProjectState?.publication_metadata)}
         openProjectConfiguration={() => setIsProjectConfigurationOpen(true)}
@@ -1410,7 +1449,7 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
             pageActivity={pageActivity}
             selectedIdx={selectedIdx}
             selectPageId={selectPageId}
-            handleExportImage={handleExportImage}
+            handleExportImage={openImagePublication}
             handleCopyToClipboard={handleCopyToClipboard}
             getPageMenuInfo={getPageMenuInfo}
             handleCopyArtwork={target => { void handleCopyArtwork(target); }}
@@ -1786,6 +1825,18 @@ function EditorScreenContent({ ai, models, assets }: EditorScreenProps) {
         />
       )}
 
+      {isWatermarkSettingsOpen && <PublicationWatermarkSettingsDialog options={watermarkOptions}
+        onApply={options => { setWatermarkOptions(options); setIsWatermarkSettingsOpen(false); }}
+        onClose={() => setIsWatermarkSettingsOpen(false)} />}
+      {isWatermarkVerificationOpen && <PublicationWatermarkDialog onClose={() => setIsWatermarkVerificationOpen(false)} />}
+      {imagePublicationPlan && <PublicationImagesDialog plan={imagePublicationPlan} watermark={watermarkOptions}
+        isCurrent={() => getProjectSnapshot()?.workspace_id === imagePublicationPlan.workspaceId}
+        onClose={() => setImagePublicationPlan(null)}
+        onComplete={(result, kind) => {
+          setImagePublicationPlan(null);
+          void showPublicationExportSuccess(t('imageExport.success', { path: result.path }),
+            result.watermarkCode, imagePublicationPlan.project.project_name, kind);
+        }} />}
       <ElectronicPdfExportDialog
         open={isElectronicPdfExportOpen}
         settings={projectState?.electronic_pdf_settings}

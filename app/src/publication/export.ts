@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+import { encodeWatermarkedPublicationPage } from './watermark';
+import { base64ToBytes, bytesToBase64, canvasToWebpBytes } from './raster';
 import type { ProjectState } from '../project/model';
 import { waitForProjectFonts } from '../utils/fonts';
 import {
@@ -55,52 +57,13 @@ export interface ExportWebPublicationOptions {
   resolveImageSource?: (source: string) => string;
   targetPath: string;
   createdAt?: string;
+  watermarkCode?: string;
   onProgress?: (progress: PublicationExportProgress) => void;
 }
 
 export function getWebPublicationPageCount(projectState: ProjectState): number {
   const state = resolveProjectLanguageState(projectState, getDefaultProjectLanguage(projectState));
   return getElectronicStoryPageCount(projectState) + Number(shouldIncludeCopyrightPage(state, 'electronic'));
-}
-
-function canvasToPng(canvas: HTMLCanvasElement): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(blob => {
-      if (!blob || blob.type !== 'image/png') {
-        reject(new Error('PUBLICATION_WEBP_ENCODE_FAILED'));
-        return;
-      }
-      resolve(blob);
-    }, 'image/png');
-  });
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(value: string): Uint8Array {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
-async function canvasToWebpBytes(canvas: HTMLCanvasElement, lossless = false): Promise<Uint8Array> {
-  const pngBlob = await canvasToPng(canvas);
-  const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
-  const webpBase64 = await invoke<string>('encode_publication_webp', {
-    pngBase64: bytesToBase64(pngBytes),
-    ...(lossless && { lossless }),
-  });
-  return base64ToBytes(webpBase64);
 }
 
 function usesTextImage(page: StoryPage): boolean {
@@ -195,6 +158,7 @@ export async function exportWebPublication({
   imageSources,
   resolveImageSource,
   targetPath,
+  watermarkCode,
   createdAt = new Date().toISOString(),
   onProgress,
 }: ExportWebPublicationOptions): Promise<PublicationWriteResult> {
@@ -254,7 +218,9 @@ export async function exportWebPublication({
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, artworkCanvas.width, artworkCanvas.height);
     }
-    const artworkBytes = await canvasToWebpBytes(artworkCanvas);
+    const artworkBytes = watermarkCode && page
+      ? base64ToBytes(await encodeWatermarkedPublicationPage(artworkCanvas, watermarkCode, 'webp', page.role === 'cover', outputIndex + 1))
+      : await canvasToWebpBytes(artworkCanvas);
     pages.push({
       id: pageId,
       order: outputIndex,

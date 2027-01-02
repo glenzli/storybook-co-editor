@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import type { ProjectState } from '../project/model';
 import type { WorkspaceImageResolver } from '../project/instance';
 import i18n from '../i18n';
+import { encodeWatermarkedPublicationPage } from '../publication/watermark';
 import { buildExportPages, renderExportPageToCanvas } from './exportPages';
 import { applyPublicationMetadataToPdf } from './publicationMetadata';
 
@@ -25,6 +26,7 @@ export async function generateElectronicPdf(
   projectState: ProjectState,
   resolveImageSource: WorkspaceImageResolver,
   onProgress?: (progress: ElectronicPdfProgress) => void,
+  watermarkCode?: string,
 ): Promise<Uint8Array> {
   const imageSources = projectState.visible_images.map(resolveImageSource);
   const pages = buildExportPages(projectState, imageSources, 'electronic', resolveImageSource);
@@ -52,7 +54,10 @@ export async function generateElectronicPdf(
     if (page.kind === 'copyright') {
       pdf.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, pageWidth, pageHeight, undefined, 'FAST');
     } else {
-      pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, pageWidth, pageHeight, undefined, 'FAST');
+      const jpeg = watermarkCode
+        ? `data:image/jpeg;base64,${await encodeWatermarkedPublicationPage(canvas, watermarkCode, 'jpeg', page.story.role === 'cover', index + 1)}`
+        : canvas.toDataURL('image/jpeg', 0.92);
+      pdf.addImage(jpeg, 'JPEG', 0, 0, pageWidth, pageHeight, undefined, 'FAST');
     }
     onProgress?.({ current: index + 1, total: pages.length });
   }

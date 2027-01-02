@@ -12,6 +12,7 @@ mod decoration_raster;
 mod editor_context;
 mod editor_tools;
 mod illustration_notification;
+mod infer_local;
 mod instance_lock;
 mod keyboard_shortcuts;
 mod local_image_import;
@@ -28,6 +29,8 @@ mod project_storage;
 mod project_versions;
 mod publication_archive;
 mod publication_image;
+mod publication_images;
+mod publication_watermark;
 mod recent_projects;
 mod storyboard_assets;
 mod storyboard_chat;
@@ -176,6 +179,14 @@ pub fn run() {
             pdf_security::protect_pdf,
             publication_image::encode_publication_webp,
             publication_archive::write_publication_package,
+            publication_images::begin_publication_images,
+            publication_images::append_publication_image,
+            publication_images::finish_publication_images,
+            publication_images::abort_publication_images,
+            publication_watermark::check_publication_watermark,
+            publication_watermark::encode_watermarked_publication_image,
+            publication_watermark::verify_publication_watermark,
+            publication_watermark::records::remember_publication_watermark,
             greet
         ])
         .run(context)

@@ -22,6 +22,10 @@ fn encode_png_bytes(png: &[u8], lossless: bool) -> Result<Vec<u8>, String> {
     encode_webp(image, lossless)
 }
 
+pub(crate) fn encode_webp_image(image: image::DynamicImage) -> Result<Vec<u8>, String> {
+    encode_webp(image, false)
+}
+
 fn encode_webp(image: image::DynamicImage, lossless: bool) -> Result<Vec<u8>, String> {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 || width > MAX_WEBP_DIMENSION || height > MAX_WEBP_DIMENSION {

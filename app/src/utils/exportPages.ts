@@ -52,7 +52,7 @@ export function buildExportPages(
   return pages.map((page, exportIndex) => ({ ...page, exportIndex } as ExportPage));
 }
 
-export function renderExportPageToCanvas(page: ExportPage): Promise<HTMLCanvasElement> {
-  if (page.kind === 'story') return renderStoryPageToCanvas(page.story, undefined, undefined, true);
+export function renderExportPageToCanvas(page: ExportPage, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+  if (page.kind === 'story') return renderStoryPageToCanvas(page.story, undefined, signal, true);
   return Promise.resolve(renderPublicationPageToCanvas(page.publication));
 }

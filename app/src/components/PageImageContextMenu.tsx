@@ -189,8 +189,8 @@ export function PageImageContextMenu({
           onClick={() => run(() => onSetBlank(target))}>
           <File size={14} aria-hidden="true" />{t('sidebar.setBlank')}
         </button>}
-        {onExportPage && <button type="button" role="menuitem" data-page-export disabled={!canCopyPage}
-          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
+        {onExportPage && <button type="button" role="menuitem" data-page-export
+          className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted"
           onClick={() => run(() => onExportPage(target))}>
           <Download size={14} aria-hidden="true" />{t('layout.exportPage')}
         </button>}

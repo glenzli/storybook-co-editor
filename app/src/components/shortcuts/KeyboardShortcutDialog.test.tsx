@@ -68,7 +68,8 @@ describe('shortcut settings and action labels', () => {
     const markup = renderToStaticMarkup(<EditorHeader projectState={null} isDirty currentProjectPath={null}
       activeTab="edit" setActiveTab={action} undo={action} redo={action} canUndo canRedo
       saveProject={action} saveProjectAs={action} closeProject={action} openProject={action} openNewWindow={action}
-      exportElectronicPdf={action} exportWebPublication={action} isPublicationExportBusy={false}
+      exportElectronicPdf={action} exportWebPublication={action} openImagePublication={action} isPublicationExportBusy={false}
+      markPublications={false} openWatermarkSettings={action} openWatermarkVerification={action}
       openPublicationMetadata={action} hasPublicationMetadata={false} openProjectConfiguration={action}
       openAppSettings={action} />);
     const newWindow = markup.match(/<button[^>]*data-storybook-new-window[^>]*>/)?.[0];
